@@ -47,6 +47,9 @@ export default {
         {
           android: {
             useLegacyPackaging: process.env.EAS_BUILD_PROFILE !== "production",
+            enableMinifyInReleaseBuilds: true,
+            enableShrinkResourcesInReleaseBuilds: true,
+            extraProguardRules: "-keepattributes *Annotation*\n-keepclassmembers class * { @android.webkit.JavascriptInterface <methods>; }\n-keep class com.reactnativecommunity.webview.** { *; }",
           },
         },
       ],
