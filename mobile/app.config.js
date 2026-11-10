@@ -42,6 +42,14 @@ export default {
           photosPermission: "Bulao needs access to your photos to upload profile and work images.",
         },
       ],
+      [
+        "expo-build-properties",
+        {
+          android: {
+            useLegacyPackaging: process.env.EAS_BUILD_PROFILE !== "production",
+          },
+        },
+      ],
     ],
     android: {
       package: "in.bulao.app",
