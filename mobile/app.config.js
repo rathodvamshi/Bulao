@@ -49,7 +49,7 @@ export default {
             useLegacyPackaging: process.env.EAS_BUILD_PROFILE !== "production",
             enableMinifyInReleaseBuilds: true,
             enableShrinkResourcesInReleaseBuilds: true,
-            extraProguardRules: "-keepattributes *Annotation*\n-keepclassmembers class * { @android.webkit.JavascriptInterface <methods>; }\n-keep class com.reactnativecommunity.webview.** { *; }",
+            extraProguardRules: "-keepattributes *Annotation*\n-keepclassmembers class * { @android.webkit.JavascriptInterface <methods>; }\n-keep class com.reactnativecommunity.webview.** { *; }\n-keep class com.swmansion.rnscreens.** { *; }\n-keep class expo.modules.notifications.** { *; }\n-keep class expo.modules.securestore.** { *; }\n-keep class expo.modules.imagepicker.** { *; }\n-keep class expo.modules.location.** { *; }",
           },
         },
       ],
