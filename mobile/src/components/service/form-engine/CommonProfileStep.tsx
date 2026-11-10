@@ -1,6 +1,6 @@
 import React from "react";
 import { View, Text, StyleSheet, Pressable } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import type { ProviderCommonProfile } from "@bulao/domain";
 import { AppTextInput } from "../../AppTextInput";
 

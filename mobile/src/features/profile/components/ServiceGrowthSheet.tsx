@@ -1,6 +1,6 @@
 import React from "react";
 import { View, Modal, Pressable, ScrollView, StyleSheet, Share, Platform } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import { router } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { ServiceItem } from "../types";

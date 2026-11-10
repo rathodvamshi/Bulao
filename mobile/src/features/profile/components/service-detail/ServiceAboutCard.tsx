@@ -8,7 +8,7 @@ import {
   UIManager,
   LayoutAnimation,
 } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 
 // Enable smooth LayoutAnimation on Android for the Legacy Architecture only.
 // Guard against New Architecture (Fabric) where this call is a no-op and

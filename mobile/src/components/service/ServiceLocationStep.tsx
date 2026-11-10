@@ -16,7 +16,7 @@ import {
   useWindowDimensions,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import * as ExpoLocation from "expo-location";
 import { UniversalMap, UniversalMapHandle } from "../map/UniversalMap";
 import { useQuery } from "@tanstack/react-query";

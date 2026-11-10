@@ -23,7 +23,7 @@ import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context"
 import { StatusBar } from "expo-status-bar";
 import { LinearGradient } from "expo-linear-gradient";
 import { BlurView } from "expo-blur";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { JobCompletionConfirmationSheet, type CompletionInteraction } from "../src/components/JobCompletionConfirmationSheet";
@@ -88,11 +88,11 @@ type FindWorkFeedItem =
   | { kind: "empty"; id: "empty-state" };
 
 const APP_STATUS_FILTERS = [
-  { id: "all", label: "All" },
-  { id: "PENDING", label: "Pending" },
-  { id: "ACCEPTED", label: "Accepted" },
-  { id: "COMPLETED", label: "History" },
-  { id: "CANCELLED", label: "Cancelled" },
+  { id: "all", label: "All", icon: "apps-outline" },
+  { id: "PENDING", label: "Pending", icon: "time-outline" },
+  { id: "ACCEPTED", label: "Accepted", icon: "checkmark-circle-outline" },
+  { id: "COMPLETED", label: "History", icon: "archive-outline" },
+  { id: "CANCELLED", label: "Cancelled", icon: "close-circle-outline" },
 ] as const;
 
 function useReduceMotion() {
@@ -263,11 +263,97 @@ function JobCardSkeleton({ reduceMotion }: { reduceMotion: boolean }) {
   );
 }
 
+function ApplicationCardSkeleton({ reduceMotion }: { reduceMotion: boolean }) {
+  const shimmerX = useRef(new Animated.Value(-120)).current;
+  const [cardWidth, setCardWidth] = useState(0);
+
+  useEffect(() => {
+    if (reduceMotion || !cardWidth) return;
+    shimmerX.setValue(-120);
+    const shimmer = Animated.loop(
+      Animated.timing(shimmerX, {
+        toValue: cardWidth + 120,
+        duration: 1500,
+        easing: Easing.linear,
+        useNativeDriver: true,
+      }),
+    );
+    shimmer.start();
+    return () => shimmer.stop();
+  }, [cardWidth, reduceMotion, shimmerX]);
+
+  return (
+    <View style={styles.applicationSkeletonCard}>
+      <View
+        onLayout={(event) => setCardWidth(event.nativeEvent.layout.width)}
+        style={styles.applicationSkeletonInner}
+        accessible={false}
+        accessibilityElementsHidden
+        importantForAccessibility="no-hide-descendants"
+      >
+        <View style={styles.applicationSkeletonProvider}>
+          <View style={styles.applicationSkeletonAvatar} />
+          <View style={styles.applicationSkeletonIdentity}>
+            <View style={[styles.applicationSkeletonBlock, styles.applicationSkeletonName]} />
+            <View style={[styles.applicationSkeletonBlock, styles.applicationSkeletonVerified]} />
+          </View>
+          <View style={[styles.applicationSkeletonBlock, styles.applicationSkeletonPay]} />
+        </View>
+        <View style={styles.applicationSkeletonDivider} />
+        <View style={styles.applicationSkeletonTitleRow}>
+          <View style={[styles.applicationSkeletonBlock, styles.applicationSkeletonTitle]} />
+          <View style={[styles.applicationSkeletonBlock, styles.applicationSkeletonStatus]} />
+        </View>
+        <View style={styles.applicationSkeletonLocation}>
+          <View style={styles.applicationSkeletonLocationIcon} />
+          <View style={[styles.applicationSkeletonBlock, styles.applicationSkeletonArea]} />
+          <View style={[styles.applicationSkeletonBlock, styles.applicationSkeletonCategory]} />
+        </View>
+        <View style={styles.applicationSkeletonDetails}>
+          {[0, 1, 2].map((item) => (
+            <View key={item} style={styles.applicationSkeletonDetailCell}>
+              <View style={[styles.applicationSkeletonBlock, styles.applicationSkeletonDetailLabel]} />
+              <View style={[styles.applicationSkeletonBlock, styles.applicationSkeletonDetailValue]} />
+            </View>
+          ))}
+        </View>
+        <View style={styles.applicationSkeletonActions}>
+          <View style={[styles.applicationSkeletonBlock, styles.applicationSkeletonAction]} />
+          <View style={[styles.applicationSkeletonBlock, styles.applicationSkeletonAction]} />
+        </View>
+        <View pointerEvents="none" style={styles.applicationSkeletonShimmerClip}>
+          {!reduceMotion ? (
+            <Animated.View style={[styles.applicationSkeletonShimmerBand, { transform: [{ translateX: shimmerX }] }]}>
+              <LinearGradient
+                colors={["rgba(255,255,255,0)", "rgba(255,255,255,0.72)", "rgba(255,255,255,0)"]}
+                start={{ x: 0, y: 0 }}
+                end={{ x: 1, y: 0 }}
+                style={StyleSheet.absoluteFill}
+              />
+            </Animated.View>
+          ) : null}
+        </View>
+      </View>
+    </View>
+  );
+}
+
 function formatApplicationStart(startsAt?: number) {
   if (!startsAt || !Number.isFinite(startsAt)) return null;
   const date = new Date(startsAt * 1000);
   if (Number.isNaN(date.getTime())) return null;
   return date.toLocaleString("en-IN", { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+}
+
+function formatClockTime(value?: string | null) {
+  if (!value || !/^\d{1,2}:\d{2}$/.test(value)) return null;
+  const [hourText, minuteText] = value.split(":");
+  const hour = Number(hourText);
+  const minute = Number(minuteText);
+  if (hour > 23 || minute > 59) return null;
+  const period = hour >= 12 ? "PM" : "AM";
+  const hour12 = hour % 12 || 12;
+  return `${hour12}:${minuteText} ${period}`;
 }
 
 interface CategoryRailProps {
@@ -746,6 +832,51 @@ export default function FindWork() {
   const [appsRefreshing, setAppsRefreshing] = useState(false);
   const [appsError, setAppsError] = useState<string | null>(null);
   const [selectedAppFilter, setSelectedAppFilter] = useState<string>("all");
+  useEffect(() => {
+    let cancelled = false;
+    const missingTimes = applications
+      .filter((item) => item.status === "COMPLETED" && item.jobId && (!item.startTime || !item.endTime))
+      .slice(0, historyLimit);
+    if (missingTimes.length === 0) return;
+
+    void Promise.allSettled(
+      missingTimes.map(async (item) => ({
+        itemId: item.id,
+        job: await api<Job>(`/jobs/${encodeURIComponent(item.jobId!)}`),
+      })),
+    ).then((results) => {
+      if (cancelled) return;
+      const timesByApplication = new Map<string, Pick<Job, "startTime" | "endTime">>();
+      for (const result of results) {
+        if (result.status === "fulfilled" && result.value.job.startTime && result.value.job.endTime) {
+          timesByApplication.set(result.value.itemId, {
+            startTime: result.value.job.startTime,
+            endTime: result.value.job.endTime,
+          });
+        }
+      }
+      if (timesByApplication.size === 0) return;
+      setApplications((current) => {
+        let changed = false;
+        const updated = current.map((item) => {
+          const times = timesByApplication.get(item.id);
+          if (!times || (item.startTime === times.startTime && item.endTime === times.endTime)) return item;
+          changed = true;
+          return { ...item, ...times };
+        });
+        return changed ? updated : current;
+      });
+    });
+
+    return () => { cancelled = true; };
+  }, [applications, historyLimit]);
+  const [appsFilterLoading, setAppsFilterLoading] = useState(false);
+  useEffect(() => {
+    if (activeTab !== "applications") return;
+    setAppsFilterLoading(true);
+    const timer = setTimeout(() => setAppsFilterLoading(false), 360);
+    return () => clearTimeout(timer);
+  }, [activeTab, selectedAppFilter]);
   useEffect(() => {
     if (notificationApplicationId) {
       setActiveTab("applications");
@@ -1551,7 +1682,7 @@ export default function FindWork() {
 
           {/* Status Filter Chips */}
           <View style={styles.appFilterBar}>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ paddingHorizontal: 16, gap: 8 }}>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ paddingHorizontal: 16, gap: 9 }}>
               {APP_STATUS_FILTERS.map((f) => {
                 const isSelected = selectedAppFilter === f.id;
                 const count = getStatusCount(f.id);
@@ -1563,16 +1694,19 @@ export default function FindWork() {
                     accessibilityRole="button"
                     accessibilityState={{ selected: isSelected }}
                   >
+                    <Ionicons
+                      name={f.icon}
+                      size={15}
+                      color={isSelected ? "#FFFFFF" : "#688174"}
+                    />
                     <Text style={[styles.appFilterChipText, isSelected && styles.appFilterChipTextSelected]}>
                       {f.label}
                     </Text>
-                    {count > 0 && (
-                      <View style={[styles.appFilterCountBadge, isSelected && styles.appFilterCountBadgeSelected]}>
-                        <Text style={[styles.appFilterCountText, isSelected && styles.appFilterCountTextSelected]}>
-                          {count}
-                        </Text>
-                      </View>
-                    )}
+                    <View style={[styles.appFilterCountBadge, isSelected && styles.appFilterCountBadgeSelected]}>
+                      <Text style={[styles.appFilterCountText, isSelected && styles.appFilterCountTextSelected]}>
+                        {count}
+                      </Text>
+                    </View>
                   </Pressable>
                 );
               })}
@@ -1581,12 +1715,11 @@ export default function FindWork() {
 
           {/* Applications List */}
           <View style={styles.content}>
-            {appsLoading && applications.length === 0 ? (
-              <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
-                <ActivityIndicator size="large" color={colors.green} />
-                <Text style={{ marginTop: 12, fontSize: 14, color: colors.muted }}>
-                  Loading your applications...
-                </Text>
+            {(appsLoading && applications.length === 0) || appsFilterLoading ? (
+              <View style={styles.applicationSkeletonList}>
+                <ApplicationCardSkeleton reduceMotion={reduceMotion} />
+                <ApplicationCardSkeleton reduceMotion={reduceMotion} />
+                <ApplicationCardSkeleton reduceMotion={reduceMotion} />
               </View>
             ) : appsError && applications.length === 0 ? (
               <View style={styles.emptyState}>
@@ -1658,6 +1791,14 @@ export default function FindWork() {
                   // Extract date & time matching JobCard format
                   let dateDisplay = "Flexible";
                   let timeDisplay = "Anytime";
+                  let historyTimeDisplay = "Anytime";
+                  const startTimeDisplay = formatClockTime(item.startTime);
+                  const endTimeDisplay = formatClockTime(item.endTime);
+                  if (startTimeDisplay && endTimeDisplay) {
+                    historyTimeDisplay = `${startTimeDisplay} – ${endTimeDisplay}`;
+                  } else if (startTimeDisplay) {
+                    historyTimeDisplay = startTimeDisplay;
+                  }
                   if (item.startsAt && Number.isFinite(item.startsAt)) {
                     const d = new Date(item.startsAt * 1000);
                     if (!Number.isNaN(d.getTime())) {
@@ -1785,22 +1926,47 @@ export default function FindWork() {
                       </View>
 
                       {/* Location Capsule Row (matches JobCard location row) */}
-                      <View style={styles.appLocationRow}>
-                        <View style={styles.appLocationIcon}>
-                          <Ionicons name="location" size={15} color="#176B58" />
-                        </View>
-                        <Text style={styles.appLocationText} numberOfLines={1}>
-                          {item.area || "Worksite location"}
-                        </Text>
-                        <View style={styles.appCategoryPill}>
-                          <Text style={styles.appCategoryPillText} numberOfLines={1}>
-                            {item.roleName || item.categoryName || "Work"}
-                          </Text>
-                        </View>
+                      <View style={[styles.appLocationRow, isCompleted && styles.historyLocationGrid]}>
+                        {isCompleted ? (
+                          <>
+                            <View style={styles.historyLocationCell}>
+                              <View style={styles.appLocationIcon}>
+                                <Ionicons name="location" size={15} color="#176B58" />
+                              </View>
+                              <View style={styles.historyLocationCopy}>
+                                <Text style={styles.historyLocationLabel}>LOCATION</Text>
+                                <Text style={styles.historyLocationValue} numberOfLines={1}>
+                                  {item.area || "Worksite location"}
+                                </Text>
+                              </View>
+                            </View>
+                            <View style={styles.historyLocationDivider} />
+                            <View style={styles.historyCategoryCell}>
+                              <Text style={styles.historyLocationLabel}>CATEGORY</Text>
+                              <Text style={styles.historyLocationValue} numberOfLines={1}>
+                                {item.roleName || item.categoryName || "Work"}
+                              </Text>
+                            </View>
+                          </>
+                        ) : (
+                          <>
+                            <View style={styles.appLocationIcon}>
+                              <Ionicons name="location" size={15} color="#176B58" />
+                            </View>
+                            <Text style={styles.appLocationText} numberOfLines={1}>
+                              {item.area || "Worksite location"}
+                            </Text>
+                            <View style={styles.appCategoryPill}>
+                              <Text style={styles.appCategoryPillText} numberOfLines={1}>
+                                {item.roleName || item.categoryName || "Work"}
+                              </Text>
+                            </View>
+                          </>
+                        )}
                       </View>
 
                       {/* 3-Column Info Grid (matches JobCard info grid) */}
-                      <View style={styles.appInfoGrid}>
+                      <View style={[styles.appInfoGrid, isCompleted && styles.historyDateTimeGrid]}>
                         <View style={styles.appInfoCell}>
                           <Text style={styles.appInfoLabel}>DATE</Text>
                           <Text style={styles.appInfoValue} numberOfLines={1}>
@@ -1810,17 +1976,17 @@ export default function FindWork() {
                         <View style={styles.appInfoDivider} />
                         <View style={styles.appInfoCell}>
                           <Text style={styles.appInfoLabel}>TIME</Text>
-                          <Text style={styles.appInfoValue} numberOfLines={1}>
-                            {timeDisplay}
+                          <Text style={[styles.appInfoValue, isCompleted && styles.historyTimeValue]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.82}>
+                            {isCompleted ? historyTimeDisplay : timeDisplay}
                           </Text>
                         </View>
-                        <View style={styles.appInfoDivider} />
-                        <View style={styles.appInfoCell}>
+                        {!isCompleted ? <View style={styles.appInfoDivider} /> : null}
+                        {!isCompleted ? <View style={styles.appInfoCell}>
                           <Text style={styles.appInfoLabel}>CATEGORY</Text>
                           <Text style={styles.appInfoValue} numberOfLines={1}>
                             {item.categoryName || item.roleName || "General"}
                           </Text>
-                        </View>
+                        </View> : null}
                       </View>
 
                       {/* Contact Unlocked Card (when accepted / in-progress) with direct Call button */}
@@ -1939,18 +2105,18 @@ export default function FindWork() {
                       ) : null}
 
                       {/* Action Buttons Row (The two essential options for My Work) */}
-                      <View style={styles.appCardActions}>
+                      <View style={[styles.appCardActions, isCompleted && styles.historyActions]}>
                         {/* Option 1: Job details & directions */}
                         {item.jobId && (
                           <View style={{ flex: 1 }}>
                             <Pressable
-                              style={styles.viewJobBtn}
+                              style={[styles.viewJobBtn, isCompleted && styles.historyJobBtn]}
                               onPress={() => router.push(`/jobs/${item.jobId}`)}
                               accessibilityRole="button"
                             >
                               <Ionicons name="navigate-outline" size={15} color="#176B58" />
                               <Text style={styles.viewJobBtnText} numberOfLines={1}>
-                                {isAccepted || isCompleted ? "Job details & directions" : "View job details"}
+                                {isCompleted ? "Job details" : isAccepted ? "Job details & directions" : "View job details"}
                               </Text>
                             </Pressable>
                           </View>
@@ -1987,51 +2153,21 @@ export default function FindWork() {
 
                         {/* Completed records can be removed from this user's history. */}
                         {(isCancelled || isWithdrawn || isCompleted) && (
-                          <View style={{ flex: 1 }}>
+                          <View style={isCompleted ? styles.historyActionSlot : { flex: 1 }}>
                             <Pressable
-                              style={styles.deleteAppBtn}
+                              style={[styles.deleteAppBtn, isCompleted && styles.historyRemoveBtn]}
                               onPress={() => setDeletingApp(item)}
                               accessibilityRole="button"
                               accessibilityLabel={isCompleted ? "Remove completed job from history" : "Delete application"}
                             >
                               <Ionicons name="trash-outline" size={15} color="#DC2626" />
-                              <Text style={styles.deleteAppBtnText} numberOfLines={1}>{isCompleted ? "Remove from history" : "Delete"}</Text>
+                              <Text style={styles.deleteAppBtnText} numberOfLines={1}>{isCompleted ? "Remove" : "Delete"}</Text>
                             </Pressable>
                           </View>
                         )}
 
-                        {isCompleted && (item.receivedRating || item.myRating) ? (
-                        <View style={styles.historyRatingBox}>
-                          {item.receivedRating ? (
-                            <View style={styles.historyRatingItem}>
-                              <View style={styles.historyRatingStarsRow}>
-                                <Ionicons name="star" size={13} color="#F59E0B" />
-                                <Text style={styles.historyRatingVal}>{item.receivedRating}★ from employer</Text>
-                              </View>
-                              {item.receivedFeedback ? (
-                                <Text style={styles.historyFeedbackText} numberOfLines={2}>
-                                  "{item.receivedFeedback}"
-                                </Text>
-                              ) : null}
-                            </View>
-                          ) : null}
-                          {item.myRating ? (
-                            <View style={[styles.historyRatingItem, Boolean(item.receivedRating) && styles.historyRatingItemBorder]}>
-                              <View style={styles.historyRatingStarsRow}>
-                                <Ionicons name="star" size={13} color="#087653" />
-                                <Text style={styles.historyRatingVal}>You rated {item.myRating}★</Text>
-                              </View>
-                              {item.myFeedback ? (
-                                <Text style={styles.historyFeedbackText} numberOfLines={2}>
-                                  "{item.myFeedback}"
-                                </Text>
-                              ) : null}
-                            </View>
-                          ) : null}
-                        </View>
-                      ) : null}
                       {isCompleted && !item.reviewed && (
-                          <View style={{ flex: 1 }}>
+                          <View style={styles.historyActionSlot}>
                             <Pressable
                               style={styles.rateBtn}
                               onPress={() => router.push({ pathname: "/requests/[id]", params: { id: item.id, kind: item.kind } })}
@@ -2043,6 +2179,28 @@ export default function FindWork() {
                           </View>
                         )}
                       </View>
+                      {isCompleted && (item.receivedRating || item.myRating) ? (
+                        <View style={styles.historyRatingBox}>
+                          {item.receivedRating ? (
+                            <View style={styles.historyRatingItem}>
+                              <View style={styles.historyRatingStarsRow}>
+                                <Ionicons name="star" size={13} color="#F59E0B" />
+                                <Text style={styles.historyRatingVal}>Employer · {item.receivedRating}★</Text>
+                              </View>
+                              {item.receivedFeedback ? <Text style={styles.historyFeedbackText} numberOfLines={1}>{item.receivedFeedback}</Text> : null}
+                            </View>
+                          ) : null}
+                          {item.myRating ? (
+                            <View style={[styles.historyRatingItem, Boolean(item.receivedRating) && styles.historyRatingItemBorder]}>
+                              <View style={styles.historyRatingStarsRow}>
+                                <Ionicons name="star" size={13} color="#087653" />
+                                <Text style={styles.historyRatingVal}>You · {item.myRating}★</Text>
+                              </View>
+                              {item.myFeedback ? <Text style={styles.historyFeedbackText} numberOfLines={1}>{item.myFeedback}</Text> : null}
+                            </View>
+                          ) : null}
+                        </View>
+                      ) : null}
                     </View>
                   );
                 }}
@@ -2628,33 +2786,75 @@ const styles = StyleSheet.create({
     paddingBottom: 5,
   },
   appsScreenTitle: {
-    fontSize: 25,
+    fontSize: 23,
     fontWeight: "900",
     color: "#0D2318",
     letterSpacing: -0.4,
   },
+  applicationSkeletonList: {
+    flex: 1,
+    paddingHorizontal: 16,
+    paddingTop: 10,
+    gap: 12,
+    overflow: "hidden",
+  },
+  applicationSkeletonCard: {
+    backgroundColor: "#FFFFFF",
+    borderRadius: 22,
+    borderWidth: 1,
+    borderColor: "#E3EBE6",
+    padding: 8,
+    ...Platform.select({
+      ios: { shadowColor: "#0D2318", shadowOffset: { width: 0, height: 3 }, shadowOpacity: 0.055, shadowRadius: 9 },
+      android: { elevation: 2 },
+    }),
+  },
+  applicationSkeletonInner: { position: "relative", overflow: "hidden" },
+  applicationSkeletonProvider: { minHeight: 38, flexDirection: "row", alignItems: "center", gap: 8, marginBottom: 8 },
+  applicationSkeletonAvatar: { width: 30, height: 30, borderRadius: 15, backgroundColor: "#E1EAE4" },
+  applicationSkeletonIdentity: { flex: 1, gap: 4 },
+  applicationSkeletonBlock: { backgroundColor: "#E5ECE7", borderRadius: 5 },
+  applicationSkeletonName: { width: 100, height: 10 },
+  applicationSkeletonVerified: { width: 72, height: 7 },
+  applicationSkeletonPay: { width: 102, height: 30, borderRadius: 12, backgroundColor: "#EAF1EC" },
+  applicationSkeletonDivider: { width: "48%", height: 1, borderRadius: 1, backgroundColor: "#E2ECE5", marginBottom: 9 },
+  applicationSkeletonTitleRow: { minHeight: 28, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 8 },
+  applicationSkeletonTitle: { width: "58%", height: 17, borderRadius: 5 },
+  applicationSkeletonStatus: { width: 76, height: 23, borderRadius: 12, backgroundColor: "#EAF3ED" },
+  applicationSkeletonLocation: { minHeight: 34, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 9, marginBottom: 8, borderRadius: 13, backgroundColor: "#F3F7F4" },
+  applicationSkeletonLocationIcon: { width: 22, height: 22, borderRadius: 9, backgroundColor: "#DDE9E1" },
+  applicationSkeletonArea: { flex: 1, height: 9 },
+  applicationSkeletonCategory: { width: 62, height: 20, borderRadius: 10 },
+  applicationSkeletonDetails: { minHeight: 46, flexDirection: "row", alignItems: "center", paddingVertical: 4, marginBottom: 7, borderBottomWidth: 1, borderBottomColor: "#EEF2EF" },
+  applicationSkeletonDetailCell: { flex: 1, gap: 6, paddingHorizontal: 4 },
+  applicationSkeletonDetailLabel: { width: 38, height: 6, borderRadius: 3 },
+  applicationSkeletonDetailValue: { width: "76%", height: 9, borderRadius: 4 },
+  applicationSkeletonActions: { minHeight: 40, flexDirection: "row", alignItems: "center", gap: 9 },
+  applicationSkeletonAction: { flex: 1, height: 36, borderRadius: 13, backgroundColor: "#EEF3EF" },
+  applicationSkeletonShimmerClip: { ...StyleSheet.absoluteFillObject, overflow: "hidden" },
+  applicationSkeletonShimmerBand: { position: "absolute", top: 0, bottom: 0, width: 120 },
   appFilterBar: {
     paddingVertical: 8,
   },
   appFilterChip: {
-    height: 36,
+    height: 42,
     paddingHorizontal: 14,
-    borderRadius: 18,
+    borderRadius: 21,
     backgroundColor: "#FFFFFF",
     borderWidth: 1,
-    borderColor: "#D8E5DD",
+    borderColor: "#DCE8E0",
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     gap: 6,
     ...Platform.select({
-      ios: { shadowColor: "#0D2318", shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.04, shadowRadius: 3 },
-      android: { elevation: 1 },
+      ios: { shadowColor: "#0D2318", shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.025, shadowRadius: 2 },
+      android: { elevation: 0 },
     }),
   },
   appFilterChipSelected: {
-    backgroundColor: "#103F34",
-    borderColor: "#103F34",
+    backgroundColor: "#176B58",
+    borderColor: "#176B58",
     ...Platform.select({
       ios: { shadowColor: "#0B2B23", shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.16, shadowRadius: 6 },
       android: { elevation: 3 },
@@ -2670,11 +2870,11 @@ const styles = StyleSheet.create({
     fontWeight: "800",
   },
   appFilterCountBadge: {
-    minWidth: 18,
-    height: 18,
-    paddingHorizontal: 5,
-    borderRadius: 9,
-    backgroundColor: "#EAF3ED",
+    minWidth: 21,
+    height: 21,
+    paddingHorizontal: 6,
+    borderRadius: 10.5,
+    backgroundColor: "#F0F5F1",
     alignItems: "center",
     justifyContent: "center",
   },
@@ -2959,38 +3159,43 @@ const styles = StyleSheet.create({
     color: "#FFFFFF",
   },
   historyRatingBox: {
-    backgroundColor: "#F8FAF9",
-    borderRadius: 8,
+    backgroundColor: "#F4F8F5",
+    borderRadius: 13,
     borderWidth: 1,
-    borderColor: "#E2E8F0",
-    padding: 10,
-    marginTop: 8,
-    gap: 6,
+    borderColor: "#E1EBE4",
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    marginTop: 7,
   },
   historyRatingItem: {
-    gap: 2,
+    minHeight: 27,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
   },
   historyRatingItemBorder: {
     borderTopWidth: 1,
-    borderTopColor: "#E2E8F0",
-    paddingTop: 6,
+    borderTopColor: "#E1EBE4",
   },
   historyRatingStarsRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
+    flexShrink: 0,
   },
   historyRatingVal: {
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: "700",
-    color: "#0F172A",
+    color: "#244437",
   },
   historyFeedbackText: {
-    fontSize: 12,
-    color: "#475569",
-    fontStyle: "italic",
-    lineHeight: 16,
+    flex: 1,
+    fontSize: 11,
+    color: "#718078",
+    textAlign: "right",
   },
+  historyTimeValue: { fontSize: 11, letterSpacing: -0.25 },
   loadMoreContainer: {
     alignItems: "center",
     justifyContent: "center",
@@ -3209,6 +3414,24 @@ const styles = StyleSheet.create({
     borderRadius: 13,
     backgroundColor: "#F3F7F4",
   },
+  historyLocationGrid: {
+    minHeight: 53,
+    flexDirection: "row",
+    paddingHorizontal: 9,
+    paddingVertical: 7,
+    gap: 10,
+    borderWidth: 1,
+    borderColor: "#E7EEE9",
+    backgroundColor: "#F8FAF8",
+    borderRadius: 12,
+  },
+  historyLocationCell: { flex: 1.2, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 7 },
+  historyLocationCopy: { flex: 1, minWidth: 0, gap: 2 },
+  historyLocationLabel: { fontSize: 8, lineHeight: 10, fontWeight: "800", color: "#87958D", letterSpacing: 0.65 },
+  historyLocationValue: { color: "#243C30", fontSize: 11.5, lineHeight: 15, fontWeight: "700" },
+  historyLocationDivider: { width: 1, alignSelf: "stretch", backgroundColor: "#E1E9E3" },
+  historyCategoryCell: { flex: 0.8, minWidth: 0, justifyContent: "center", gap: 2 },
+  historyDateTimeGrid: { minHeight: 38, paddingVertical: 2, marginBottom: 5 },
   appLocationIcon: {
     width: 22,
     height: 22,
@@ -3428,6 +3651,10 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: "#EEF2EF",
   },
+  historyActions: { gap: 7, paddingTop: 7 },
+  historyActionSlot: { flex: 1, minWidth: 0 },
+  historyJobBtn: { minHeight: 35, paddingHorizontal: 9, borderRadius: 12 },
+  historyRemoveBtn: { minHeight: 35, paddingHorizontal: 9, borderRadius: 12 },
   viewJobBtn: {
     minHeight: 38,
     paddingHorizontal: 12,

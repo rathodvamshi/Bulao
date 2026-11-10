@@ -1,7 +1,7 @@
 import { useContext } from "react";
 import { AppFontsContext, appFontFamily } from "../../src/components/AppText";
 import { Tabs } from "expo-router";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import { View, ActivityIndicator } from "react-native";
 import { colors } from "../../src/components/ui";
 import { useRequireAuth } from "../../src/auth";

@@ -8,7 +8,7 @@ import {
   Alert,
 } from "react-native";
 import { router } from "expo-router";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import { AppPressable as Pressable } from "../AppPressable";
 import { AppImage } from "../AppImage";
 import type { ApplicationItem, ServiceRequestItem } from "../../api/types";

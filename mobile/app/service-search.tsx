@@ -16,7 +16,7 @@ import {
   Keyboard,
   } from "react-native";
 import { useState, useMemo, useEffect, useRef } from "react";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import { router, useLocalSearchParams } from "expo-router";
 import { useQuery } from "@tanstack/react-query";
 import { useSafeAreaInsets } from "react-native-safe-area-context";

@@ -10,7 +10,7 @@ import {
   View,
   useWindowDimensions,
 } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import type { Category } from "../../api/types";
 import { AppImage as Image } from '../AppImage';
 import { useAppAsset } from '../../api/assets';

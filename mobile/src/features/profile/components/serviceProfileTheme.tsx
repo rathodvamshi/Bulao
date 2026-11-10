@@ -1,5 +1,5 @@
 import { Text as NativeText, Platform, type TextProps } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import type { ServiceItem } from "../types";
 
 export const serviceTheme = {

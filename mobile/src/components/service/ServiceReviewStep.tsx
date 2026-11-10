@@ -12,7 +12,7 @@ import {
   View,
   useWindowDimensions,
 } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import { UniversalMap } from "../map/UniversalMap";
 import { useAuth } from "../../auth";
 import type { ServiceMode } from "./ServicePhotosContactStep";

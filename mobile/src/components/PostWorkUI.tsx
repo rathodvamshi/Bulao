@@ -14,7 +14,7 @@ import {
   useWindowDimensions,
   LayoutChangeEvent,
 } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import { colors } from "./ui";
 import { verifyCustomName } from "../utils/nameVerification";
 import { usePostWorkStore } from "../features/post-work/store";

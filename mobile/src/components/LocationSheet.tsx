@@ -20,7 +20,7 @@ import {
   Easing,
   PanResponder,
 } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import { router, usePathname } from "expo-router";
 import * as Location from "expo-location";
 import { useLocation } from "../store/location";

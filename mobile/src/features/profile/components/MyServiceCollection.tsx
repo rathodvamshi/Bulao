@@ -1,7 +1,7 @@
 import { AppImage as Image } from '../../../components/AppImage';
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { View, Pressable, StyleSheet, Animated, Easing, AccessibilityInfo } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import { router } from "expo-router";
 import { ServiceGrowthSheet } from "./ServiceGrowthSheet";
 import { ServiceRequestsModal } from "../../../components/service/ServiceRequestsModal";

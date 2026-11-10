@@ -13,7 +13,7 @@ import { loginStyles as styles } from "../src/features/auth/loginStyles";
 import { loginTheme, loginError, OTP_LENGTH } from "../src/features/auth/loginTheme";
 import { dismissLoginKeyboard, traceLogin } from "../src/features/auth/loginDiagnostics";
 import { useRouter, useLocalSearchParams } from "expo-router";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import { useAuth } from "../src/auth";
 import type { SessionData } from "../src/auth";
 import { saveSession } from "../src/auth/authStorage";

@@ -187,6 +187,8 @@ export type ApplicationItem = {
   payUnit: string;
   area: string;
   startsAt?: number;
+  startTime?: string;
+  endTime?: string;
   otherId: string;
   otherName: string;
   otherPhone?: string | null;

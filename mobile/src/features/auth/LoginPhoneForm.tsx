@@ -1,6 +1,6 @@
 import React, { useContext, useEffect, useRef, useState } from "react";
 import { View, TextInput, TouchableOpacity, ActivityIndicator, Animated, Easing, Keyboard } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import { LoginFontContext, LoginText as Text } from "./LoginText";
 import { AppTextInput } from "../../components/AppTextInput";
 import { loginTheme, OTP_LENGTH } from "./loginTheme";

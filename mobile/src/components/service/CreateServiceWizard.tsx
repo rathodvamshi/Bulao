@@ -9,7 +9,7 @@ import {
   TextInput,
   ActivityIndicator,
 } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import { router, useLocalSearchParams } from "expo-router";
 import type { Location, CategoryFormSchema, ServiceOffering, ProviderCommonProfile } from "@bulao/domain";
 import { CATEGORY_SCHEMAS } from "@bulao/domain";

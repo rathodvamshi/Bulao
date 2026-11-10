@@ -17,7 +17,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { UniversalMap, UniversalMapHandle } from "../../src/components/map/UniversalMap";
 import * as ExpoLocation from "expo-location";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import { colors } from "../../src/components/ui";
 import { useLocation } from "../../src/store/location";
 import {

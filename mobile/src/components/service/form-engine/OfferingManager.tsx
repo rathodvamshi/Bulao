@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { View, Text, StyleSheet, Pressable, Modal, ScrollView } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import type { ServiceOffering, PricingModelType } from "@bulao/domain";
 import { AppTextInput } from "../../AppTextInput";
 

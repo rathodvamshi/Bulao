@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { Animated, View, Text, Pressable, StyleSheet } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import { colors } from "../../../components/ui";
 import type { CommonProfileData, SeekerRoleData } from "../types";
 
