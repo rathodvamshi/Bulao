@@ -40,7 +40,7 @@
     "production": {
       "autoIncrement": true,
       "env": {
-        "EXPO_PUBLIC_API_BASE_URL": "https://bulao-api-staging.codecheck369.workers.dev/api/v1",
+        "EXPO_PUBLIC_API_BASE_URL": "https://bulao-api-production.codecheck369.workers.dev/api/v1",
         "EXPO_PUBLIC_EAS_PROJECT_ID": "a50c7b67-2355-4fc9-bc4b-0e4eb8b948ac"
       }
     }

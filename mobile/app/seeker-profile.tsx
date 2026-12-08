@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useRef } from "react";
 import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import { router, useFocusEffect } from "expo-router";
 import Ionicons from "@expo/vector-icons/Ionicons";
@@ -6,8 +6,14 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { api } from "../src/api/client";
 import { useAuth } from "../src/auth";
+import {
+  CACHE_TIERS,
+  queryKeys,
+  queryScopeId,
+  shouldShowSkeleton,
+} from "../src/api/queryConfig";
 import { Button, colors, Failure } from "../src/components/ui";
-import { ProfileScreenSkeleton } from "../src/components/SkeletonLoader";
+import { ProfileIdentityCardSkeleton } from "../src/components/TabScreenSkeletons";
 import { ProviderBottomNav } from "../src/components/provider/ProviderBottomNav";
 import { PageTransition } from "../src/components/PageTransition";
 import { CommonIdentityCard } from "../src/features/profile/components/CommonIdentityCard";
@@ -39,6 +45,7 @@ export default function SeekerProfileScreen() {
   const client = useQueryClient();
   const token = auth.session?.token || null;
   const userId = auth.user?.id || auth.session?.userId || null;
+  const scopeId = queryScopeId(userId, token);
   const handleSeekerTabChange = useCallback((tab: "findWork" | "applications" | "profile") => {
     if (tab === "profile") return;
     router.replace({
@@ -48,24 +55,35 @@ export default function SeekerProfileScreen() {
   }, []);
 
   const meQuery = useQuery<CommonProfileData>({
-    queryKey: ["me", userId || token],
+    queryKey: queryKeys.me(scopeId),
     enabled: !!token,
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
     queryFn: () => api<CommonProfileData>("/users/me"),
   });
 
+  const resolvedScopeId = queryScopeId(userId || meQuery.data?.id, token);
+  const skipMountAnimation = useRef(
+    client.getQueryData(queryKeys.me(scopeId)) !== undefined ||
+      client.getQueryData(queryKeys.profiles(resolvedScopeId, "seeker")) !== undefined,
+  ).current;
+
   const detailQuery = useQuery<SeekerProfileResponse>({
-    queryKey: ["profiles", userId || meQuery.data?.id, "seeker"],
+    queryKey: queryKeys.profiles(resolvedScopeId, "seeker"),
     enabled: !!token && !!(userId || meQuery.data?.id),
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
     queryFn: () => api<SeekerProfileResponse>(`/profiles/${userId || meQuery.data!.id}?role=seeker`),
   });
 
   useFocusEffect(
     useCallback(() => {
-      const targetId = userId || meQuery.data?.id;
-      if (targetId) {
-        void client.invalidateQueries({ queryKey: ["profiles", targetId, "seeker"] });
-      }
-    }, [userId, meQuery.data?.id, client]),
+      if (!token) return;
+      void Promise.allSettled([
+        client.refetchQueries({ queryKey: queryKeys.me(scopeId), stale: true }),
+        client.refetchQueries({ queryKey: queryKeys.profiles(resolvedScopeId, "seeker"), stale: true }),
+      ]);
+    }, [client, resolvedScopeId, scopeId, token]),
   );
 
   const profile = useMemo<CommonProfileData>(() => ({
@@ -112,17 +130,9 @@ export default function SeekerProfileScreen() {
     );
   }
 
-  if (meQuery.isPending && !meQuery.data) {
-    return <View style={styles.screen}><PageTransition style={{ flex: 1 }}><ProfileScreenSkeleton /></PageTransition><ProviderBottomNav active="profile" variant="seeker" seekerActive="profile" onSeekerTabChange={handleSeekerTabChange} /></View>;
-  }
-
-  if (meQuery.isError) {
-    return <View style={[styles.screen, { paddingTop: insets.top + 20 }]}><PageTransition style={styles.errorContent}><Failure error={meQuery.error} retry={() => void meQuery.refetch()} /></PageTransition><ProviderBottomNav active="profile" variant="seeker" seekerActive="profile" onSeekerTabChange={handleSeekerTabChange} /></View>;
-  }
-
   return (
     <View style={styles.screen}>
-      <PageTransition style={{ flex: 1 }}>
+      <PageTransition skipAnimation={skipMountAnimation} style={{ flex: 1 }}>
         <View style={[styles.header, { paddingTop: Math.max(insets.top + 8, 16) }]}>
           <View style={styles.headerCopy}>
             <Text style={styles.kicker}>YOUR ACCOUNT</Text>
@@ -137,8 +147,9 @@ export default function SeekerProfileScreen() {
           contentContainerStyle={styles.content}
           refreshControl={<RefreshControl refreshing={meQuery.isRefetching || detailQuery.isRefetching} onRefresh={refresh} colors={["#075B43"]} tintColor="#075B43" />}
         >
-          <CommonIdentityCard profile={profile} />
-          <SeekerProfileView data={seekerData} profile={profile} isOwner />
+          {meQuery.isError && !meQuery.data ? <Failure error={meQuery.error} retry={() => void meQuery.refetch()} /> : null}
+          {shouldShowSkeleton(meQuery.isPending, meQuery.data) ? <ProfileIdentityCardSkeleton /> : <CommonIdentityCard profile={profile} />}
+          <SeekerProfileView data={seekerData} profile={profile} isOwner loading={shouldShowSkeleton(detailQuery.isPending, detailQuery.data)} />
         </ScrollView>
       </PageTransition>
       <ProviderBottomNav active="profile" variant="seeker" seekerActive="profile" onSeekerTabChange={handleSeekerTabChange} />

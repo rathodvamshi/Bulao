@@ -15,13 +15,19 @@ import {
   LayoutAnimation,
   Easing,
 } from "react-native";
-import { router, useLocalSearchParams } from "expo-router";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
+import { keepPreviousData, useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { api } from "../src/api/client";
 import { useAuth } from "../src/auth";
 import { invalidateJobLifecycleQueries } from "../src/api/jobLifecycleCache";
+import {
+  CACHE_TIERS,
+  queryKeys,
+  queryScopeId,
+  shouldShowSkeleton,
+} from "../src/api/queryConfig";
 import { getExactRoleIcon } from "../src/utils/nameVerification";
 import { ProviderBottomNav } from "../src/components/provider/ProviderBottomNav";
 import { dash } from "../src/components/provider/palette";
@@ -433,18 +439,22 @@ export default function ActivityScreen() {
 
   const [historyLimit, setHistoryLimit] = useState(15);
   const [hiddenHistoryJobIds, setHiddenHistoryJobIds] = useState<Set<string>>(new Set());
+  const scopeId = queryScopeId(userId, token);
 
   const {
     data: jobs,
-    isLoading: isJobsLoading,
+    isPending: isJobsPending,
     error: jobsError,
     refetch: refetchJobs,
     isRefetching: isJobsRefetching,
   } = useQuery<Job[]>({
-    queryKey: ["provider-recent-jobs", userId],
+    queryKey: queryKeys.providerRecentJobs(scopeId),
     queryFn: () => api<Job[]>("/jobs/provider/recent"),
     enabled: !!token && !!userId,
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
   });
+  const isJobsLoading = shouldShowSkeleton(isJobsPending, jobs);
 
   const isHistorySelected = selectedFilter === "completed" || selectedFilter === "history";
 
@@ -453,13 +463,32 @@ export default function ActivityScreen() {
     total: number;
     hasMore: boolean;
   }>({
-    queryKey: ["provider-job-history", userId, historyLimit],
+    queryKey: queryKeys.providerJobHistory(scopeId, historyLimit),
     queryFn: () =>
       api<{ items: Job[]; total: number; hasMore: boolean }>(
         `/jobs/provider/history?limit=${historyLimit}&offset=0`,
       ),
     enabled: !!token && !!userId && isHistorySelected,
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
+    placeholderData: keepPreviousData,
   });
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!token || !userId) return;
+      void client.refetchQueries({
+        queryKey: queryKeys.providerRecentJobs(scopeId),
+        stale: true,
+      });
+      if (isHistorySelected) {
+        void client.refetchQueries({
+          queryKey: queryKeys.providerJobHistory(scopeId, historyLimit),
+          stale: true,
+        });
+      }
+    }, [client, historyLimit, isHistorySelected, scopeId, token, userId]),
+  );
 
   const refetch = useCallback(async () => {
     await refetchJobs();
@@ -623,7 +652,7 @@ export default function ActivityScreen() {
     return filteredJobs;
   }, [filteredJobs, selectedFilter, historyLimit]);
 
-  const isHistoryLoading = isHistorySelected && historyQuery.isLoading && mergedHistoryJobs.length === 0;
+  const isHistoryLoading = isHistorySelected && shouldShowSkeleton(historyQuery.isPending, historyQuery.data) && mergedHistoryJobs.length === 0;
   const isScreenLoading = isJobsLoading || isHistoryLoading;
   const isScreenError = Boolean(jobsError) || (isHistorySelected && Boolean(historyQuery.error) && mergedHistoryJobs.length === 0);
 
@@ -1132,7 +1161,7 @@ export default function ActivityScreen() {
                   </View>
 
                   <View style={styles.cardFooterActions}>
-                    <View style={styles.actionBtnCol}>
+                    {!isJobCompleted(job) && <View style={styles.actionBtnCol}>
                       <Pressable
                         accessibilityRole="button"
                         accessibilityLabel="View applications for this job"
@@ -1158,7 +1187,7 @@ export default function ActivityScreen() {
                           )}
                         </View>
                       </Pressable>
-                    </View>
+                    </View>}
 
                     <View style={styles.actionBtnCol}>
                       <Pressable

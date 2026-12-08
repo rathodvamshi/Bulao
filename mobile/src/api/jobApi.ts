@@ -1,4 +1,4 @@
-import { apiClient } from "./apiClient";
+import { api } from "./client";
 import type { Job } from "./types";
 
 export interface SearchJobsParams {
@@ -34,6 +34,6 @@ export const jobApi = {
     if (params.q?.trim()) searchParams.append("q", params.q.trim());
     if (params.cursor) searchParams.append("cursor", params.cursor);
 
-    return apiClient.get<SearchJobsResult>(`/jobs?${searchParams.toString()}`, token);
+    return api<SearchJobsResult>(`/jobs?${searchParams.toString()}`, undefined, "GET", token);
   },
 };

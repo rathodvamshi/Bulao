@@ -9,8 +9,7 @@ function storage(env: Env) {
   if (
     !env.CLOUDINARY_API_KEY ||
     !env.CLOUDINARY_API_SECRET ||
-    !env.CLOUDINARY_CLOUD_NAME ||
-    !env.CLOUDINARY_UPLOAD_PRESET
+    !env.CLOUDINARY_CLOUD_NAME
   )
     throw new ApiError(
       "PROVIDER_UNAVAILABLE",
@@ -21,7 +20,7 @@ function storage(env: Env) {
     cloudName: env.CLOUDINARY_CLOUD_NAME,
     apiKey: env.CLOUDINARY_API_KEY,
     secret: env.CLOUDINARY_API_SECRET,
-    preset: env.CLOUDINARY_UPLOAD_PRESET,
+    preset: env.CLOUDINARY_UPLOAD_PRESET || "",
   });
 }
 export const images = new Hono<AppEnv>();
@@ -52,8 +51,19 @@ images.post("/authorize", async (c) => {
   return ok(c, authorized);
 });
 images.post("/confirm", async (c) => {
-  const { assetId, purpose } = z
-    .object({ assetId: z.string().max(200), purpose: z.enum(["profile", "service"]).default("profile") })
+  const { assetId, purpose, proof } = z
+    .object({
+      assetId: z.string().max(200),
+      purpose: z.enum(["profile", "service"]).default("profile"),
+      proof: z
+        .object({
+          version: z.number().int().positive(),
+          format: z.string().max(16),
+          bytes: z.number().int().positive(),
+          signature: z.string().max(128),
+        })
+        .optional(),
+    })
     .parse(await c.req.json());
   const intent = await c.env.DB.prepare(
     "SELECT asset_id FROM image_intents WHERE asset_id=? AND user_id=? AND expires_at>?",
@@ -61,7 +71,7 @@ images.post("/confirm", async (c) => {
     .bind(assetId, c.get("userId"), now())
     .first();
   if (!intent) throw new ApiError("INVALID_IMAGE", 403);
-  const asset = await storage(c.env).verifyAsset(c.get("userId"), assetId);
+  const asset = await storage(c.env).verifyAsset(c.get("userId"), assetId, proof);
   const writes = [c.env.DB.prepare(`
     INSERT INTO uploaded_image_assets(id,user_id,purpose,thumbnail_url,medium_url,full_url,created_at)
     VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET

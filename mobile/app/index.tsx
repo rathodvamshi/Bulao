@@ -14,6 +14,7 @@ import { View, Text, TouchableOpacity, ActivityIndicator, StyleSheet } from "rea
 import { useAuth } from "../src/auth";
 import { markStartupMilestone } from "../src/utils/startupMetrics";
 import { BulaoWordmark } from "../src/components/BulaoWordmark";
+import { useLocation, isValidLocation } from "../src/store/location";
 
 const COLORS = {
   green: "#176B58",
@@ -27,15 +28,26 @@ export default function Index() {
   const [hasNavigated, setHasNavigated] = useState(false);
   const auth = useAuth();
   const rootNavigationState = useRootNavigationState();
+  const localLocation = useLocation((state) => state.location);
+  const activeUserId = useLocation((state) => state.activeUserId);
+  const confirmedUserId = useLocation((state) => state.confirmedUserId);
+  const [locationCheck, setLocationCheck] = useState<"idle" | "checking" | "required" | "ready">("idle");
+  const locationHydrated = useLocation((state) => state.hydrated);
+
+  useEffect(() => {
+    if (!locationHydrated || auth.status !== "authenticated" || !auth.user?.id || activeUserId !== auth.user.id) return;
+    setLocationCheck(confirmedUserId === auth.user.id && isValidLocation(localLocation) && localLocation.address?.trim()
+      ? "ready" : "required");
+  }, [locationHydrated, auth.status, auth.user?.id, activeUserId, localLocation, confirmedUserId]);
 
   // Wait for navigation to be ready
   const navigationReady = rootNavigationState?.key != null;
 
   useEffect(() => {
-    if (navigationReady && auth.status !== 'bootstrapping') {
+    if (navigationReady && auth.status !== 'bootstrapping' && locationCheck !== "idle" && locationCheck !== "checking") {
       markStartupMilestone('startup-prerequisites-ready');
     }
-  }, [navigationReady, auth.status]);
+  }, [navigationReady, auth.status, locationCheck]);
 
   useEffect(() => {
     // Don't navigate until everything is ready
@@ -44,8 +56,12 @@ export default function Index() {
       return;
     }
 
-    // Wait for auth bootstrap to complete
-    if (auth.status === 'bootstrapping') {
+    // Wait for auth bootstrap to complete (or stay on error retry card if bootstrap hit a network error)
+    if (auth.error && auth.status !== 'authenticated') {
+      return;
+    }
+
+    if (auth.status === 'bootstrapping' || (auth.status === 'authenticated' && (locationCheck === "idle" || locationCheck === "checking"))) {
       console.log('Index: Auth bootstrapping');
       return;
     }
@@ -58,7 +74,7 @@ export default function Index() {
       return;
     }
 
-    // Route based on auth status
+    // Account onboarding is required before any main-app route can be entered.
     if (auth.status === 'authenticated') {
       const needsName = !auth.user?.name || auth.user.name.trim() === "" || auth.user.name.trim().toLowerCase() === "user";
       if (needsName) {
@@ -66,9 +82,10 @@ export default function Index() {
         setHasNavigated(true);
         router.replace('/auth?step=name');
       } else {
-        console.log('Index: Authenticated, routing to tabs');
+        const route = locationCheck === "ready" ? "/(tabs)" : "/location-onboarding";
+        console.log('Index: Authenticated, routing to', route);
         setHasNavigated(true);
-        router.replace('/(tabs)');
+        router.replace(route);
       }
     } else if (auth.status === 'unauthenticated') {
       console.log('Index: Unauthenticated, routing to auth');
@@ -76,18 +93,7 @@ export default function Index() {
       router.replace('/auth');
     }
     // If error, stay on this screen to show error + retry
-  }, [navigationReady, auth.status, auth.user?.name, hasNavigated]);
-
-  // Splash complete - show bootstrap status
-  if (auth.status === 'bootstrapping') {
-    return (
-      <View style={styles.container}>
-        <BulaoWordmark size={34} color={COLORS.green} withSignal />
-        <ActivityIndicator color={COLORS.green} size="large" />
-        <Text style={styles.loadingText}>Getting Bulao ready…</Text>
-      </View>
-    );
-  }
+  }, [navigationReady, auth.status, auth.user?.name, locationCheck, hasNavigated]);
 
   // Network error during bootstrap
   if (auth.error && auth.status !== 'authenticated') {
@@ -122,6 +128,17 @@ export default function Index() {
             <Text style={styles.continueButtonText}>Continue to Login</Text>
           </TouchableOpacity>
         </View>
+      </View>
+    );
+  }
+
+  // Splash complete - show bootstrap status
+  if (auth.status === 'bootstrapping') {
+    return (
+      <View style={styles.container}>
+        <BulaoWordmark size={34} color={COLORS.green} withSignal />
+        <ActivityIndicator color={COLORS.green} size="large" />
+        <Text style={styles.loadingText}>Getting Bulao ready…</Text>
       </View>
     );
   }

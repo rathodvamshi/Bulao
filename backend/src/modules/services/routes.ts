@@ -43,6 +43,7 @@ services.get("/:id", async (c) => ok(c, (await readServices(c, { id: c.req.param
 services.post("/:id/ratings", requireAuth, async (c) => {
   const serviceId = c.req.param("id");
   const customerId = c.get("userId");
+  await rateLimit(c.env.DB, `service-rating:${customerId}`, 20, 3600);
   const body = await c.req.json();
 
   const { stars, feedback, images } = z.object({
@@ -70,7 +71,7 @@ services.post("/:id/ratings", requireAuth, async (c) => {
   // Check for completed interaction
   let completed = await c.env.DB.prepare("SELECT id FROM interactions WHERE service_id=? AND worker_id=? AND status='COMPLETED' LIMIT 1").bind(serviceId, customerId).first();
   if (!completed) {
-    if (c.env.APP_ENV !== "production") {
+    if (c.env.APP_ENV === "development") {
       // In development mode, auto-create a mock completed interaction so testing can proceed smoothly
       const mockInterId = crypto.randomUUID();
       const mockTs = Math.floor(Date.now() / 1000);
@@ -104,18 +105,17 @@ services.post("/:id/ratings", requireAuth, async (c) => {
         updated_at = excluded.updated_at
     `).bind(ratingId, serviceId, service.providerId, customerId, stars, feedback, nowTs, nowTs).run();
 
-    // Manage review images transactionally
+    // Manage review images transactionally via single D1 batch
     try {
-      await c.env.DB.prepare("DELETE FROM service_review_images WHERE review_id = ?").bind(ratingId).run();
-      if (images.length > 0) {
-        for (let i = 0; i < images.length; i++) {
-          const imgId = crypto.randomUUID();
-          await c.env.DB.prepare(`
-            INSERT INTO service_review_images (id, review_id, image_url, sort_order, created_at)
-            VALUES (?, ?, ?, ?, ?)
-          `).bind(imgId, ratingId, images[i], i, nowTs).run();
-        }
-      }
+      const statements = [
+        c.env.DB.prepare("DELETE FROM service_review_images WHERE review_id = ?").bind(ratingId),
+        ...images.map((imageUrl, idx) =>
+          c.env.DB.prepare(
+            "INSERT INTO service_review_images (id, review_id, image_url, sort_order, created_at) VALUES (?, ?, ?, ?, ?)",
+          ).bind(crypto.randomUUID(), ratingId, imageUrl, idx, nowTs),
+        ),
+      ];
+      await c.env.DB.batch(statements);
     } catch (imgErr) {
       console.warn("[Review images persistence notice]:", imgErr);
     }
@@ -252,6 +252,7 @@ services.delete("/:id/ratings/:ratingId", requireAuth, async (c) => {
   const serviceId = c.req.param("id");
   const ratingId = c.req.param("ratingId");
   const customerId = c.get("userId");
+  await rateLimit(c.env.DB, `service-rating:${customerId}`, 20, 3600);
 
   const rating = await c.env.DB.prepare(
     "SELECT id, customer_id FROM service_ratings WHERE id=? AND service_id=?"
@@ -274,6 +275,7 @@ services.delete("/:id/ratings/:ratingId", requireAuth, async (c) => {
 services.post("/:id/ratings/:ratingId/report", requireAuth, async (c) => {
   const ratingId = c.req.param("ratingId");
   const reporterId = c.get("userId");
+  await rateLimit(c.env.DB, `report:${reporterId}`, 10, 3600);
   const body = await c.req.json().catch(() => ({}));
   const reason = String(body.reason || "Inappropriate customer review content").trim();
 
@@ -300,6 +302,7 @@ services.post("/", requireAuth, async (c) => {
   const raw = await c.req.json();
   const input = serviceSchema.parse(raw);
   if (input.pricingModel !== "visit_quote" && input.basePricePaise === undefined) throw new ApiError("VALIDATION_ERROR", 400, "Provide the service price.");
+  await rateLimit(c.env.DB, `service-write:${c.get("userId")}`, 20, 3600);
   const db = drizzle(c.env.DB);
 
   let category = await db
@@ -478,6 +481,7 @@ services.patch("/:id", requireAuth, async (c) => {
   const id = c.req.param("id");
   const input = patchServiceSchema.parse(await c.req.json());
   const userId = c.get("userId");
+  await rateLimit(c.env.DB, `service-write:${userId}`, 60, 3600);
 
   const existing = await c.env.DB.prepare("SELECT user_id as userId, pricing_model as pricingModel, base_price_paise as basePricePaise FROM service_profiles WHERE id = ? AND archived_at IS NULL").bind(id).first<any>();
 
@@ -565,6 +569,7 @@ services.delete("/:id", requireAuth, async (c) => {
   const id = c.req.param("id");
   const db = drizzle(c.env.DB);
   const userId = c.get("userId");
+  await rateLimit(c.env.DB, `service-write:${userId}`, 60, 3600);
 
   const existing = await db
     .select()
@@ -584,6 +589,7 @@ services.delete("/:id", requireAuth, async (c) => {
 services.post("/:id/action", requireAuth, async (c) => {
   const id = c.req.param("id");
   const userId = c.get("userId");
+  await rateLimit(c.env.DB, `service-write:${userId}`, 60, 3600);
   const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
   const rawAction = String(body.action || body.next || body.status || "").trim().toLowerCase();
 

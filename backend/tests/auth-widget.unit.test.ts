@@ -6,6 +6,8 @@ const repo = vi.hoisted(() => ({
   createUserSession: vi.fn(),
   findActiveSession: vi.fn(),
   consumeRollingRateLimits: vi.fn(),
+  findPhoneOwners: vi.fn(async () => []),
+  areSamePhoneNumber: vi.fn(() => false),
 }));
 vi.mock("../src/modules/auth/repository", () => repo);
 const phone = "919999999991";
@@ -36,7 +38,7 @@ describe("widget login through the complete application router", () => {
     expect(response.status).toBe(200);
     const { data } = await response.json();
     expect(data.token).toMatch(/^[a-f0-9]{64}$/);
-    expect(repo.createUserSession).toHaveBeenCalledWith(env.DB, phone, await hash(data.token), expect.any(Number), data.expiresAt);
+    expect(repo.createUserSession).toHaveBeenCalledWith(env.DB, `+${phone}`, await hash(data.token), expect.any(Number), data.expiresAt);
     expect(fetch).toHaveBeenCalledWith("https://api.msg91.com/api/v5/widget/verifyAccessToken", expect.objectContaining({
       method: "POST", headers: { "Content-Type": "application/json", authkey: env.MSG91_AUTH_KEY },
       body: JSON.stringify({ "access-token": proof }), redirect: "manual",

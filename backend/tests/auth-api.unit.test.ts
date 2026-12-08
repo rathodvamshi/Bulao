@@ -6,6 +6,7 @@ import { consumeAuthEvents } from "../src/modules/auth/audit";
 const repo = vi.hoisted(() => ({
   createUserSession: vi.fn(),
   findActiveSession: vi.fn(),
+  extendSessionExpiry: vi.fn(),
   revokeSession: vi.fn(),
   writeAuthEvent: vi.fn(),
   consumeRollingRateLimits: vi.fn(),
@@ -20,8 +21,11 @@ const repo = vi.hoisted(() => ({
   consumeOtpChallenge: vi.fn(),
   markOtpChallengeFailed: vi.fn(),
   recordOtpDelivery: vi.fn(),
+  updateOtpChallengePayload: vi.fn(),
   updateOtpDeliveryByProviderId: vi.fn(),
   updateUserPhone: vi.fn(),
+  findPhoneOwners: vi.fn(async () => []),
+  areSamePhoneNumber: vi.fn(() => false),
   cleanupExpiredOtpRecords: vi.fn(),
 }));
 vi.mock("../src/modules/auth/repository", () => repo);
@@ -282,5 +286,48 @@ describe("auth API, session and audit contracts with repository calls replaced",
     expect(await authFingerprint(secret, `phone:${phone}`)).not.toBe(await authFingerprint(secret, `ip:${phone}`));
     expect(await authFingerprint(secret, phone)).not.toBe(await authFingerprint(secret + "different", phone));
     await expect(authFingerprint("short", phone)).rejects.toMatchObject({ code: "PROVIDER_UNAVAILABLE" });
+  });
+
+  it("extends session expiry on /me when remaining lifetime is below refresh threshold", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    repo.findActiveSession.mockResolvedValueOnce({
+      id: "user",
+      name: "Asha",
+      area: "Pune",
+      expiresAt: nowSec + 5 * 86400,
+    });
+    const res = await request("me", undefined, { Authorization: "Bearer active-token-000001" });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { data: { expiresAt: number } };
+    expect(repo.extendSessionExpiry).toHaveBeenCalledTimes(1);
+    expect(body.data.expiresAt).toBeGreaterThanOrEqual(nowSec + 29 * 86400);
+  });
+
+  it("does not extend session expiry on /me when remaining lifetime is fresh", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    repo.findActiveSession.mockResolvedValueOnce({
+      id: "user",
+      name: "Asha",
+      area: "Pune",
+      expiresAt: nowSec + 25 * 86400,
+    });
+    const res = await request("me", undefined, { Authorization: "Bearer fresh-token-00000001" });
+    expect(res.status).toBe(200);
+    expect(repo.extendSessionExpiry).not.toHaveBeenCalled();
+  });
+
+  it("rejects empty or oversized bearer tokens without hitting D1", async () => {
+    const res = await request("me", undefined, { Authorization: "Bearer    " });
+    expect(res.status).toBe(401);
+    expect(repo.findActiveSession).not.toHaveBeenCalled();
+  });
+
+  it("requires admin auth to create categories or roles", async () => {
+    const catRes = await app.request("https://api.example.test/api/v1/categories", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: "fake", name: "Fake" }),
+    }, env, { waitUntil: () => {}, passThroughOnException() {} } as never);
+    expect(catRes.status).toBe(401);
   });
 });

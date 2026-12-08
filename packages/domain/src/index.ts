@@ -22,6 +22,8 @@ export const jobSchema = locationSchema.extend({
   endTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).default("17:00"),
   paidWhen: z.enum(["after", "daily", "weekly", "monthly"]).default("after"),
   extras: z.array(z.string().trim().min(1).max(60)).max(10).default([]),
+  repostedFromJobId: z.string().min(1).max(100).optional(),
+  formData: z.record(z.string(), z.unknown()).optional(),
 });
 export const savedPlaceSchema = locationSchema.extend({
   label: z.string().trim().min(1).max(40),
@@ -36,7 +38,7 @@ const isCleanServiceLabel = (value: string) => {
     !/^(test|asdf|qwerty|none|n\/a|na|xxx+)$/i.test(normalized);
 };
 export const serviceSchema = locationSchema.extend({
-  wizardState: z.record(z.unknown()).optional(),
+  wizardState: z.record(z.string(), z.unknown()).optional(),
   categoryId: z.string().min(1),
   radiusKm: z.number().min(1).max(50),
   experience: z.number().int().min(0).max(70),
@@ -169,6 +171,33 @@ export function formatDirectPhone(phone?: string | null): string {
   return clean;
 }
 
+/** Returns a strict 10-digit Indian phone string when valid, or null otherwise. */
+export function tenDigitPhone(phone?: string | null): string | null {
+  const digits = formatDirectPhone(phone);
+  return digits.length === 10 ? digits : null;
+}
+
 
 export * from "./services/types";
 export * from "./services/taxonomy";
+
+/** Selected coordinates are independent of the human-readable neighbourhood. */
+export const locationMetadataSchema = z.object({
+  source: z.enum(["gps", "search", "manual", "legacy"]).default("legacy"),
+  accuracyMeters: z.number().finite().nonnegative().max(100000).nullable().default(null),
+  capturedAt: z.number().int().nonnegative().nullable().default(null),
+  city: z.string().trim().max(100).nullable().default(null),
+  placeId: z.string().trim().max(160).nullable().default(null),
+});
+export type LocationMetadata = z.infer<typeof locationMetadataSchema>;
+export const MAX_WORK_RADIUS_KM = 50;
+export const workAreaSchema = locationSchema.extend({
+  address: z.string().trim().min(2).max(500),
+  radiusKm: z.number().finite().min(1).max(MAX_WORK_RADIUS_KM),
+  enabled: z.boolean(),
+});
+export type WorkArea = z.infer<typeof workAreaSchema> & { updatedAt?: number };
+export function validCoordinates(latitude: unknown, longitude: unknown): boolean {
+  return typeof latitude === "number" && Number.isFinite(latitude) && Math.abs(latitude) <= 90 &&
+    typeof longitude === "number" && Number.isFinite(longitude) && Math.abs(longitude) <= 180;
+}

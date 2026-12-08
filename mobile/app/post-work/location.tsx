@@ -16,10 +16,16 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { UniversalMap, UniversalMapHandle } from "../../src/components/map/UniversalMap";
-import * as ExpoLocation from "expo-location";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { colors } from "../../src/components/ui";
-import { useLocation } from "../../src/store/location";
+import { locationApi } from "../../src/api/locationApi";
+import {
+  detectCurrentLocation,
+  isValidDetectableCoordinate,
+  normalizeLongitude,
+  openDeviceLocationSettings,
+  reverseGeocodePoint,
+} from "../../src/utils/locationDetection";
 import {
   PostWorkHeader,
   StageProgressIndicator,
@@ -600,8 +606,17 @@ export const PostWorkLocationScreen = React.forwardRef<PostWorkLocationHandle, P
   const [tracksViewChanges, setTracksViewChanges] = useState(true);
 
   const mapRef = useRef<UniversalMapHandle>(null);
-  const searchTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const searchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const initialGpsAttempted = useRef(false);
+  const pinRequestId = useRef(0);
+  const searchRequestId = useRef(0);
+  const suppressNextAnimate = useRef(false);
+
+  useEffect(() => () => {
+    pinRequestId.current += 1;
+    searchRequestId.current += 1;
+    if (searchTimeoutRef.current) clearTimeout(searchTimeoutRef.current);
+  }, []);
 
   useEffect(() => {
     setTracksViewChanges(true);
@@ -657,6 +672,10 @@ export const PostWorkLocationScreen = React.forwardRef<PostWorkLocationHandle, P
   }, []);
 
   useEffect(() => {
+    if (suppressNextAnimate.current) {
+      suppressNextAnimate.current = false;
+      return;
+    }
     if (selectedPlace) {
       animateToCoordinate(selectedPlace.latitude, selectedPlace.longitude);
     }
@@ -665,75 +684,42 @@ export const PostWorkLocationScreen = React.forwardRef<PostWorkLocationHandle, P
   // ── Core GPS Detection Logic ──────────────────────────────
   const detectAndApplyLocation = useCallback(
     async (silent = false) => {
+      setLoadingGps(true);
+      setGeocoding(true);
+      const requestId = ++pinRequestId.current;
       try {
-        const { status } = await ExpoLocation.requestForegroundPermissionsAsync();
-        if (status !== "granted") {
+        const result = await detectCurrentLocation();
+        if (requestId !== pinRequestId.current) return;
+        if (!result.ok) {
           if (!silent) {
-            Alert.alert(
-              "Permission Required",
-              "Please enable Location access in device settings to detect your current location."
-            );
+            if (result.settingsAction) {
+              Alert.alert(
+                result.settingsAction === "permission" ? "Location Permission Needed" : "Device Location Turned Off",
+                result.message,
+                [
+                  { text: "Cancel", style: "cancel" },
+                  { text: "Open Settings", onPress: () => void openDeviceLocationSettings(result.settingsAction) },
+                ]
+              );
+            } else {
+              Alert.alert("GPS Unavailable", result.message);
+            }
           }
           return;
         }
 
-        setLoadingGps(true);
-        setGeocoding(true);
-
-        const pos = await ExpoLocation.getCurrentPositionAsync({
-          accuracy: ExpoLocation.Accuracy.High,
-        });
-
-        const { latitude, longitude } = pos.coords;
-        if (
-          !Number.isFinite(latitude) ||
-          !Number.isFinite(longitude) ||
-          latitude < -90 || latitude > 90 ||
-          longitude < -180 || longitude > 180
-        ) {
-          throw new Error("Invalid location coordinates");
-        }
-
-        // Move to valid coordinates immediately; reverse geocoding only fills in the label.
         setSelectedPlace({
-          locality: "Current Location",
-          address: "Current Location",
-          latitude,
-          longitude,
+          locality: result.location.area,
+          address: result.location.address,
+          latitude: result.location.latitude,
+          longitude: result.location.longitude,
         });
         setLocationConfirmed(true);
-
-        const results = await ExpoLocation.reverseGeocodeAsync({
-          latitude,
-          longitude,
-        });
-
-        const geo = results[0];
-        const area = geo?.subregion || geo?.district || geo?.name || "Current Location";
-        const city = geo?.city || "Hyderabad";
-        const locality = `${area}, ${city}`;
-        const street = [geo?.streetNumber, geo?.street].filter(Boolean).join(" ");
-        const formatted = [street, area, city, geo?.region]
-          .filter(Boolean)
-          .join(", ");
-
-        setSelectedPlace({
-          locality: area,
-          address: formatted || locality,
-          latitude,
-          longitude,
-        });
-        setLocationConfirmed(true);
-      } catch {
-        if (!silent) {
-          Alert.alert(
-            "GPS Unavailable",
-            "Could not detect location. You can search or tap on the map to pin your location."
-          );
-        }
       } finally {
-        setLoadingGps(false);
-        setGeocoding(false);
+        if (requestId === pinRequestId.current) {
+          setLoadingGps(false);
+          setGeocoding(false);
+        }
       }
     },
     []
@@ -742,20 +728,24 @@ export const PostWorkLocationScreen = React.forwardRef<PostWorkLocationHandle, P
   useEffect(() => {
     if (initialGpsAttempted.current || hasSavedWorksite) return;
     initialGpsAttempted.current = true;
-    void detectAndApplyLocation(false);
+    void detectAndApplyLocation(true);
   }, [detectAndApplyLocation, hasSavedWorksite]);
 
   // ── GPS Button Manual Trigger ─────────────────────────────
   const handleDetectGPS = () => {
-    detectAndApplyLocation(false);
+    void detectAndApplyLocation(false);
   };
 
   // ── Tap Map to Move Pin ───────────────────────────────────
   const handleMapTap = async (latitude: number, longitude: number, placeName?: string) => {
+    if (!Number.isFinite(longitude)) return;
+    longitude = normalizeLongitude(longitude);
+    if (!isValidDetectableCoordinate(latitude, longitude)) return;
     Keyboard.dismiss();
     setShowResultsList(false);
 
-    // 1. Immediately move the pin and update coordinates with zero lag
+    const requestId = ++pinRequestId.current;
+    suppressNextAnimate.current = true;
     setSelectedPlace((prev) => ({
       ...prev,
       locality: placeName || prev.locality || "Pinned Location",
@@ -766,35 +756,26 @@ export const PostWorkLocationScreen = React.forwardRef<PostWorkLocationHandle, P
     setGeocoding(true);
 
     try {
-      const results = await ExpoLocation.reverseGeocodeAsync({
-        latitude,
-        longitude,
+      const resolved = await reverseGeocodePoint(latitude, longitude, {
+        preferredArea: placeName,
+        source: "manual",
       });
-      const geo = results[0];
-      const area =
-        placeName ||
-        geo?.subregion ||
-        geo?.district ||
-        geo?.name ||
-        geo?.city ||
-        "Pinned Location";
-      const city = geo?.city || "Hyderabad";
-      const locality = `${area}, ${city}`;
-      const street = [geo?.streetNumber, geo?.street].filter(Boolean).join(" ");
-      const formatted = [street, area, city, geo?.region]
-        .filter(Boolean)
-        .join(", ");
-
-      setSelectedPlace({
-        locality: area,
-        address: formatted || locality,
-        latitude,
-        longitude,
-      });
+      if (requestId !== pinRequestId.current) return;
+      if (resolved) {
+        suppressNextAnimate.current = true;
+        setSelectedPlace({
+          locality: resolved.area,
+          address: resolved.address,
+          latitude: resolved.latitude,
+          longitude: resolved.longitude,
+        });
+      }
     } catch {
       // Retain coordinates even if reverse geocoding is unavailable
     } finally {
-      setGeocoding(false);
+      if (requestId === pinRequestId.current) {
+        setGeocoding(false);
+      }
     }
   };
 
@@ -808,10 +789,11 @@ export const PostWorkLocationScreen = React.forwardRef<PostWorkLocationHandle, P
       return;
     }
 
+    const requestId = ++searchRequestId.current;
     setIsSearching(true);
     setShowResultsList(true);
 
-    // 1. Instant local match across curated Hyderabad database (0ms latency!)
+    // 1. Instant local match across curated hubs (0ms latency)
     const localMatches = HYDERABAD_HUBS.filter(
       (item) =>
         item.title.toLowerCase().includes(q) ||
@@ -819,69 +801,31 @@ export const PostWorkLocationScreen = React.forwardRef<PostWorkLocationHandle, P
         item.locality.toLowerCase().includes(q)
     );
 
-    // Set local matches immediately so the UI responds instantaneously
     setSearchResults(deduplicateSuggestions(localMatches));
 
-    // 2. Query ExpoLocation geocoder in background for additional street-level addresses
+    // 2. Query nationwide Nominatim search in background
+    if (q.length < 3) {
+      setIsSearching(false);
+      return;
+    }
     try {
-      const queryWithCity = q.includes("hyderabad") ? q : `${q}, Hyderabad`;
-      const geocoded = await ExpoLocation.geocodeAsync(queryWithCity);
-
-      if (geocoded && geocoded.length > 0) {
-        const topResults = geocoded.slice(0, 3);
-        const extraItems: SearchSuggestion[] = [];
-
-        for (let i = 0; i < topResults.length; i++) {
-          const item = topResults[i];
-          if (!item) continue;
-          const duplicate = localMatches.some(
-            (m) =>
-              Math.abs(m.latitude - item.latitude) < 0.003 &&
-              Math.abs(m.longitude - item.longitude) < 0.003
-          );
-          if (duplicate) continue;
-
-          try {
-            const rev = await ExpoLocation.reverseGeocodeAsync({
-              latitude: item.latitude,
-              longitude: item.longitude,
-            });
-            const geo = rev[0];
-            const area = geo?.subregion || geo?.district || geo?.name || text.trim();
-            const city = geo?.city || "Hyderabad";
-            const locality = `${area}, ${city}`;
-            const subtitle = [geo?.street, area, city, geo?.region]
-              .filter(Boolean)
-              .join(", ");
-
-            extraItems.push({
-              id: `geo-${i}-${item.latitude}`,
-              title: area,
-              subtitle: subtitle || locality,
-              locality: area,
-              latitude: item.latitude,
-              longitude: item.longitude,
-            });
-          } catch {
-            extraItems.push({
-              id: `geo-${i}-${item.latitude}`,
-              title: text.trim(),
-              subtitle: "Hyderabad, Telangana",
-              locality: text.trim(),
-              latitude: item.latitude,
-              longitude: item.longitude,
-            });
-          }
-        }
-
-        if (extraItems.length > 0) {
-          setSearchResults(deduplicateSuggestions([...localMatches, ...extraItems]));
-        }
-      }
+      const remoteMatches = await locationApi.searchLocation(text.trim());
+      if (requestId !== searchRequestId.current) return;
+      const mappedRemote: SearchSuggestion[] = remoteMatches.map((item, idx) => ({
+        id: item.placeId || `osm-${idx}-${item.latitude.toFixed(5)}-${item.longitude.toFixed(5)}`,
+        title: item.name,
+        subtitle: item.address,
+        locality: item.name,
+        latitude: item.latitude,
+        longitude: item.longitude,
+      }));
+      setSearchResults(deduplicateSuggestions([...localMatches, ...mappedRemote]));
     } catch {
       // Keep localMatches already displayed
     } finally {
-      setIsSearching(false);
+      if (requestId === searchRequestId.current) {
+        setIsSearching(false);
+      }
     }
   };
 
@@ -889,6 +833,8 @@ export const PostWorkLocationScreen = React.forwardRef<PostWorkLocationHandle, P
     setSearchQuery(text);
     const q = text.trim().toLowerCase();
     if (!q) {
+      searchRequestId.current += 1;
+      setIsSearching(false);
       setSearchResults(deduplicateSuggestions(HYDERABAD_HUBS.slice(0, 10)));
       setShowResultsList(true);
       return;
@@ -908,8 +854,8 @@ export const PostWorkLocationScreen = React.forwardRef<PostWorkLocationHandle, P
       clearTimeout(searchTimeoutRef.current);
     }
     searchTimeoutRef.current = setTimeout(() => {
-      executeSearch(text);
-    }, 300);
+      void executeSearch(text);
+    }, 350);
   };
 
   const handleSelectSearchResult = (item: SearchSuggestion) => {
@@ -946,11 +892,6 @@ export const PostWorkLocationScreen = React.forwardRef<PostWorkLocationHandle, P
       savedPlaceIdStore || undefined,
       storeWorkMode || "home"
     );
-    useLocation.getState().setLocation({
-      latitude: selectedPlace.latitude,
-      longitude: selectedPlace.longitude,
-      area: selectedPlace.locality || selectedPlace.address || "Current Location",
-    });
 
     return true;
   };

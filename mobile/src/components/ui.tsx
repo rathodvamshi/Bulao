@@ -7,6 +7,8 @@ import {
   StyleSheet,
   ActivityIndicator,
   Platform,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
   type RefreshControlProps,
 } from "react-native";
 import type { ReactNode } from "react";
@@ -29,6 +31,8 @@ export const colors = {
   muted: "#3D5246",       // Dark enough to read on white or light backgrounds
   mutedLight: "#6B8275",  // For placeholders only
   paper: "#F4F7F3",       // Off-white green-tinted background
+  oatMilk: "#F8FAF5",     // Pale sage off-white home background
+  oatMilkDark: "#EEE5D4", // Original Oat Milk swatch
   white: "#FFFFFF",
   line: "#C8D8CE",
   lime: "#C8E87A",
@@ -43,13 +47,19 @@ export function Screen({
   title,
   back = false,
   backgroundImage,
+  backgroundColor,
   refreshControl,
+  onScroll,
+  overlay,
 }: {
   refreshControl?: React.ReactElement<RefreshControlProps>;
+  onScroll?: (event: NativeSyntheticEvent<NativeScrollEvent>) => void;
+  overlay?: ReactNode;
   children: ReactNode;
   title?: string;
   back?: boolean;
   backgroundImage?: string;
+  backgroundColor?: string;
 }) {
   const { pageGutter } = useResponsiveLayout();
   const content = (
@@ -58,6 +68,8 @@ export function Screen({
       contentContainerStyle={[s.screen, { paddingHorizontal: pageGutter }]}
       showsVerticalScrollIndicator={false}
       refreshControl={refreshControl}
+      onScroll={onScroll}
+      scrollEventThrottle={16}
     >
       {back && (
         <Pressable
@@ -76,20 +88,24 @@ export function Screen({
       {children}
     </ScrollView>
   );
+  const viewport = overlay ? (
+    <View style={{ flex: 1 }}>
+      {content}
+      {overlay}
+    </View>
+  ) : content;
 
   return (
     <SafeAreaView
-      style={{ flex: 1, backgroundColor: colors.paper }}
+      style={{ flex: 1, backgroundColor: backgroundColor ?? colors.paper }}
       edges={["top", "left", "right"]}
     >
       {backgroundImage ? (
         <View style={{ flex: 1 }}>
           <AppImage assetId={backgroundImage} style={StyleSheet.absoluteFill} resizeMode="cover" />
-          {content}
+          {viewport}
         </View>
-      ) : (
-        content
-      )}
+      ) : viewport}
     </SafeAreaView>
   );
 }

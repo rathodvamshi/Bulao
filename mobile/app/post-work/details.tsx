@@ -13,6 +13,7 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { colors } from "../../src/components/ui";
+import { generateSuggestedJobTitle } from "../../src/utils/titleGenerator";
 import {
   PostWorkHeader,
   StageProgressIndicator,
@@ -51,7 +52,6 @@ import {
   CREATIVE_PROFICIENCY,
   CREATIVE_GOALS,
   validateSubcategoryAnswers,
-  generateDynamicJobTitle,
   generateDynamicJobDescription,
 } from "../../src/features/post-work/dynamicCategories";
 
@@ -120,6 +120,7 @@ interface SingleSelectChipsProps {
   options: readonly string[] | string[];
   value?: string;
   onSelect: (val: string) => void;
+  layout?: "chips" | "grid";
   customValue?: string;
   onCustomChange?: (val: string) => void;
   customPlaceholder?: string;
@@ -129,22 +130,33 @@ function SingleSelectChips({
   options,
   value,
   onSelect,
+  layout = "chips",
   customValue,
   onCustomChange,
   customPlaceholder,
 }: SingleSelectChipsProps) {
   return (
     <View style={chipStyles.container}>
-      <View style={chipStyles.wrapRow}>
+      <View style={layout === "grid" ? chipStyles.singleGrid : chipStyles.wrapRow}>
         {options.map((opt) => {
           const isSelected = value === opt;
           return (
             <Pressable
               key={opt}
               onPress={() => onSelect(isSelected ? "" : opt)}
-              style={[chipStyles.chip, isSelected && chipStyles.chipActive]}
+              accessibilityRole="radio"
+              accessibilityState={{ checked: isSelected }}
+              style={[
+                chipStyles.chip,
+                layout === "grid" && chipStyles.singleChipGrid,
+                isSelected && chipStyles.chipActive,
+              ]}
             >
-              {isSelected && (
+              {layout === "grid" ? (
+                <View style={[chipStyles.singleCheck, isSelected && chipStyles.singleCheckActive]}>
+                  {isSelected && <Ionicons name="checkmark" size={11} color="#FFFFFF" />}
+                </View>
+              ) : isSelected && (
                 <Ionicons
                   name="checkmark-circle"
                   size={15}
@@ -155,6 +167,7 @@ function SingleSelectChips({
               <Text
                 style={[
                   chipStyles.chipText,
+                  layout === "grid" && chipStyles.singleChipTextGrid,
                   isSelected && chipStyles.chipTextActive,
                 ]}
               >
@@ -495,6 +508,8 @@ export const PostWorkDetailsScreen = React.forwardRef<PostWorkDetailsHandle, Pos
     categoryName,
     role,
     roleName,
+    title: savedTitle,
+    titleSource,
     dynamicAnswers: savedAnswers,
     workMode: storeWorkMode,
     setDynamicAnswers,
@@ -502,6 +517,7 @@ export const PostWorkDetailsScreen = React.forwardRef<PostWorkDetailsHandle, Pos
     setLocation,
     setCategoryDetails,
     setTitle,
+    resetToSuggestedTitle,
     resetFlow,
   } = usePostWorkStore();
 
@@ -629,9 +645,10 @@ export const PostWorkDetailsScreen = React.forwardRef<PostWorkDetailsHandle, Pos
 
   // Compute live generated title and description preview
   const liveTitle = useMemo(() => {
-    return generateDynamicJobTitle(category, role, answers);
-  }, [category, role, answers]);
+    return generateSuggestedJobTitle(category, categoryName, role, roleName, undefined, answers);
+  }, [category, categoryName, role, roleName, answers]);
   const previewTitle = liveTitle.replace(/^wanted:\s*/i, "").trim();
+  const currentTitle = titleSource === "manual" ? savedTitle : previewTitle;
 
   const liveDescription = useMemo(() => {
     return generateDynamicJobDescription(
@@ -643,8 +660,8 @@ export const PostWorkDetailsScreen = React.forwardRef<PostWorkDetailsHandle, Pos
 
   // Keep parent store in sync with answers for title generation
   useEffect(() => {
-    setTitle(liveTitle, "auto");
-  }, [liveTitle, setTitle]);
+    if (titleSource === "auto" && savedTitle !== liveTitle) setTitle(liveTitle, "auto");
+  }, [liveTitle, savedTitle, setTitle, titleSource]);
 
   const validateAndSave = (): boolean => {
     const validation = validateSubcategoryAnswers(subcatId, answers);
@@ -686,8 +703,6 @@ export const PostWorkDetailsScreen = React.forwardRef<PostWorkDetailsHandle, Pos
       teachingFormat: modeForFormat as "home" | "online" | "center" | "flexible",
       specialRequirements: answers.additionalRequirements ? [answers.additionalRequirements] : [],
     });
-
-    setTitle(liveTitle, "auto");
 
     // If online class is selected, no location selection is needed
     if (answers.teachingMode === "online") {
@@ -777,7 +792,7 @@ export const PostWorkDetailsScreen = React.forwardRef<PostWorkDetailsHandle, Pos
       >
         <View style={screenStyles.stickyTitleAccent} />
         <Text style={screenStyles.stickyPreviewTitle} numberOfLines={1} ellipsizeMode="tail">
-          {previewTitle}
+          {currentTitle}
         </Text>
       </Animated.View>
 
@@ -824,10 +839,37 @@ export const PostWorkDetailsScreen = React.forwardRef<PostWorkDetailsHandle, Pos
           </View>
           <View style={screenStyles.previewCopy}>
           <View style={screenStyles.previewHeader}>
-              <Text style={screenStyles.previewLabel}>Suggested job title</Text>
-              <Text style={screenStyles.autoGeneratedHint}>AUTO</Text>
+              <Text style={screenStyles.previewLabel}>Job title</Text>
+              {titleSource === "auto" && <Text style={screenStyles.autoGeneratedHint}>SUGGESTED</Text>}
             </View>
-            <Text style={screenStyles.previewTitleText}>{previewTitle}</Text>
+            <TextInput
+              accessibilityLabel="Job title. Edit the suggested title directly."
+              accessibilityHint="The suggested title is selected so you can replace it or edit it."
+              value={currentTitle}
+              onChangeText={(value) => setTitle(value.slice(0, 72), "manual")}
+              autoFocus
+              selectTextOnFocus
+              maxLength={72}
+              returnKeyType="done"
+              blurOnSubmit
+              placeholder="Your job title"
+              placeholderTextColor="#C2D8CD"
+              style={screenStyles.previewTitleText}
+            />
+            <View style={screenStyles.titleEditFooter}>
+              <Text style={screenStyles.titleEditHint}>{titleSource === "manual" ? "You can edit this title anytime" : "Suggested title · tap to edit"}</Text>
+              <Text style={screenStyles.titleEditCount}>{currentTitle.length}/72</Text>
+            </View>
+            {titleSource === "manual" && currentTitle.trim() !== previewTitle.trim() ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => resetToSuggestedTitle(previewTitle)}
+                style={screenStyles.useSuggestionButton}
+              >
+                <Ionicons name="refresh-outline" size={13} color={colors.greenLight} />
+                <Text style={screenStyles.useSuggestionText}>Use suggested title</Text>
+              </Pressable>
+            ) : null}
           </View>
         </View>
 
@@ -910,6 +952,7 @@ export const PostWorkDetailsScreen = React.forwardRef<PostWorkDetailsHandle, Pos
                 options={COLLEGE_COURSES}
                 value={answers.collegeCourse}
                 onSelect={(val) => updateField("collegeCourse", val)}
+                layout="grid"
                 customValue={answers.customCollegeCourse}
                 onCustomChange={(val) => updateField("customCollegeCourse", val)}
                 customPlaceholder="Type degree name (e.g. B.Tech Mechanical, B.Sc Nursing)..."
@@ -927,6 +970,7 @@ export const PostWorkDetailsScreen = React.forwardRef<PostWorkDetailsHandle, Pos
                 options={COLLEGE_BRANCHES}
                 value={answers.collegeBranch}
                 onSelect={(val) => updateField("collegeBranch", val)}
+                layout="grid"
                 customValue={answers.customCollegeBranch}
                 onCustomChange={(val) => updateField("customCollegeBranch", val)}
                 customPlaceholder="Type branch or specialization..."
@@ -944,6 +988,7 @@ export const PostWorkDetailsScreen = React.forwardRef<PostWorkDetailsHandle, Pos
                 options={COLLEGE_SEMESTERS}
                 value={answers.collegeSemester}
                 onSelect={(val) => updateField("collegeSemester", val)}
+                layout="grid"
               />
             </SectionCard>
 
@@ -1541,11 +1586,46 @@ const screenStyles = StyleSheet.create({
     borderRadius: 5,
   },
   previewTitleText: {
+    width: "100%",
     fontSize: 14,
     fontWeight: "800",
     color: colors.white,
     lineHeight: 18,
     letterSpacing: -0.2,
+    padding: 0,
+    marginTop: 1,
+    borderWidth: 0,
+  },
+  titleEditFooter: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    marginTop: 5,
+  },
+  titleEditHint: {
+    flex: 1,
+    fontSize: 10,
+    lineHeight: 14,
+    color: "#D1E6DA",
+  },
+  titleEditCount: {
+    fontSize: 10,
+    color: "#B7D2C3",
+    fontVariant: ["tabular-nums"],
+  },
+  useSuggestionButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    alignSelf: "flex-start",
+    gap: 5,
+    marginTop: 6,
+    paddingVertical: 3,
+  },
+  useSuggestionText: {
+    color: colors.greenLight,
+    fontSize: 11,
+    fontWeight: "700",
   },
   errorBox: {
     flexDirection: "row",
@@ -1729,12 +1809,20 @@ const chipStyles = StyleSheet.create({
     flexWrap: "wrap",
     gap: 8,
   },
+  singleGrid: {
+    width: "100%",
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "space-between",
+    columnGap: 8,
+    rowGap: 8,
+  },
   multiGrid: {
     flexDirection: "row",
     flexWrap: "wrap",
-    justifyContent: "flex-start",
-    columnGap: 7,
-    rowGap: 7,
+    justifyContent: "space-between",
+    columnGap: 8,
+    rowGap: 8,
   },
   chip: {
     flexDirection: "row",
@@ -1749,6 +1837,38 @@ const chipStyles = StyleSheet.create({
   chipActive: {
     backgroundColor: "#03402D",
     borderColor: "#03402D",
+  },
+  singleChipGrid: {
+    width: "48%",
+    minHeight: 48,
+    alignItems: "center",
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    borderRadius: 11,
+    gap: 8,
+  },
+  singleCheck: {
+    width: 17,
+    height: 17,
+    flexShrink: 0,
+    borderRadius: 9,
+    borderWidth: 1.2,
+    borderColor: "#94A3B8",
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#FFFFFF",
+  },
+  singleCheckActive: {
+    backgroundColor: "#03402D",
+    borderColor: "#03402D",
+  },
+  singleChipTextGrid: {
+    flex: 1,
+    flexShrink: 1,
+    minWidth: 0,
+    fontSize: 12,
+    lineHeight: 17,
+    flexWrap: "wrap",
   },
   chipIcon: {
     marginRight: 5,
@@ -1773,12 +1893,12 @@ const chipStyles = StyleSheet.create({
     gap: 6,
   },
   multiChipGrid: {
-    width: "31.5%",
-    minHeight: 40,
-    paddingHorizontal: 7,
-    paddingVertical: 6,
-    borderRadius: 9,
-    gap: 5,
+    width: "48%",
+    minHeight: 48,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    borderRadius: 11,
+    gap: 8,
   },
   multiChipActive: {
     backgroundColor: "#ECFDF5",
@@ -1806,8 +1926,9 @@ const chipStyles = StyleSheet.create({
   multiChipTextGrid: {
     flex: 1,
     flexShrink: 1,
-    fontSize: 11.5,
-    lineHeight: 14,
+    minWidth: 0,
+    fontSize: 12,
+    lineHeight: 17,
     flexWrap: "wrap",
   },
   multiChipTextActive: {

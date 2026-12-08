@@ -113,6 +113,8 @@ export const jobs = sqliteTable(
     payPaise: integer("pay_paise").notNull(),
     payUnit: text("pay_unit").notNull(),
     submissionKey: text("submission_key"),
+    repostedFromJobId: text("reposted_from_job_id"),
+    formData: text("form_data", { mode: "json" }).$type<Record<string, unknown> | null>(),
     title: text("title").notNull().default(""),
     experience: text("experience").notNull().default("any"),
     address: text("address").notNull().default(""),
@@ -489,6 +491,13 @@ export const userLocations = sqliteTable(
     isDefault: integer("is_default", { mode: "boolean" }).notNull().default(false),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at"),
+    lastUsedAt: integer("last_used_at"),
+    source: text("source").notNull().default("legacy"),
+    accuracyMeters: real("accuracy_meters"),
+    capturedAt: integer("captured_at"),
+    city: text("city"),
+    placeId: text("place_id"),
+    // address_key is generated and indexed by migration 0036; never client supplied.
   },
   (t) => [index("user_locations_user_id").on(t.userId)],
 );
@@ -537,3 +546,12 @@ export const serviceCategorySchemas = sqliteTable("service_category_schemas", {
   schemaJson: text("schema_json").notNull(),
   updatedAt: integer("updated_at").notNull(),
 });
+
+export const workerLocationPreferences = sqliteTable("worker_location_preferences", {
+  userId: text("user_id").primaryKey().references(() => users.id),
+  area: text("area").notNull(), address: text("address").notNull(),
+  latitude: real("latitude").notNull(), longitude: real("longitude").notNull(),
+  radiusKm: real("radius_km").notNull(),
+  enabled: integer("enabled", { mode: "boolean" }).notNull().default(false),
+  updatedAt: integer("updated_at").notNull(),
+}, (t) => [index("worker_location_geo").on(t.enabled,t.latitude,t.longitude,t.userId)]);

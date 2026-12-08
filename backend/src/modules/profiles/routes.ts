@@ -3,6 +3,7 @@ import type { AppEnv } from "../../config/env";
 import { ApiError, ok } from "../../middleware/errors";
 import { identify } from "../auth/session";
 import { assertUnblocked } from "../trust/permissions";
+import { fetchPublicActiveJobsForProvider } from "../jobs/routes";
 export const profiles = new Hono<AppEnv>();
 profiles.get("/:id", async (c) => {
   const id = c.req.param("id");
@@ -76,7 +77,7 @@ profiles.get("/:id", async (c) => {
            AND i.status='COMPLETED' AND i.owner_confirmed_at IS NOT NULL AND i.worker_confirmed_at IS NOT NULL`,
       ).bind(id, id),
       c.env.DB.prepare(
-        `SELECT r.id, r.stars, r.body, r.created_at AS createdAt, u.name AS author,
+        `SELECT r.id, r.stars, r.body, r.created_at AS createdAt, u.id AS authorId, u.name AS author, u.photo_url AS authorPhotoUrl,
           COALESCE(NULLIF(j.title, ''), roles.name, 'Completed job') AS jobTitle
          FROM reviews r JOIN users u ON u.id=r.author_id
          JOIN interactions i ON i.id=r.interaction_id
@@ -122,7 +123,7 @@ profiles.get("/:id", async (c) => {
         ).bind(id),
         c.env.DB.prepare(
           `SELECT sr.id, sr.stars, sr.feedback AS body, sr.created_at AS createdAt,
-             u.name AS author, COALESCE(cats.name, 'Verified Service') AS jobTitle
+             u.id AS authorId, u.name AS author, u.photo_url AS authorPhotoUrl, COALESCE(cats.name, 'Verified Service') AS jobTitle
            FROM service_ratings sr
            JOIN users u ON u.id=sr.customer_id
            LEFT JOIN service_profiles sp ON sp.id=sr.service_id
@@ -169,7 +170,7 @@ profiles.get("/:id", async (c) => {
          AND i.status='COMPLETED' AND i.owner_confirmed_at IS NOT NULL AND i.worker_confirmed_at IS NOT NULL`,
     ).bind(id, id),
     c.env.DB.prepare(
-      `SELECT r.id, r.stars, r.body, r.created_at AS createdAt, u.name AS author,
+      `SELECT r.id, r.stars, r.body, r.created_at AS createdAt, u.id AS authorId, u.name AS author, u.photo_url AS authorPhotoUrl,
          COALESCE(NULLIF(j.title, ''), roles.name, 'Verified Work') AS jobTitle
        FROM reviews r
        JOIN users u ON u.id = r.author_id
@@ -204,53 +205,9 @@ profiles.get("/:id", async (c) => {
   }
 
   // Active jobs currently open and hiring by this provider
-  const hasUser = Boolean(user?.id);
-  const activeJobsSql = `
-    SELECT
-      j.id,
-      j.owner_id AS ownerId,
-      j.role_id AS roleId,
-      j.category_id AS categoryId,
-      COALESCE(NULLIF(j.title, ''), r.name, 'Job') AS title,
-      COALESCE(r.name, 'Worker') AS roleName,
-      COALESCE(r.icon, '💼') AS roleIcon,
-      COALESCE(cat.name, 'General') AS categoryName,
-      COALESCE(cat.icon, '📋') AS categoryIcon,
-      j.area,
-      j.latitude,
-      j.longitude,
-      j.starts_at AS startsAt,
-      j.ends_at AS endsAt,
-      COALESCE(j.duration, 'one') AS duration,
-      COALESCE(j.hours, 'full') AS hours,
-      COALESCE(j.start_time, '09:00') AS startTime,
-      COALESCE(j.end_time, '17:00') AS endTime,
-      j.workers,
-      j.pay_paise AS payPaise,
-      j.pay_unit AS payUnit,
-      COALESCE(j.details, '') AS details,
-      j.status,
-      j.created_at AS createdAt,
-      (SELECT COUNT(*) FROM interactions i WHERE i.job_id=j.id AND i.kind='job' AND i.status IN ('ACCEPTED','IN_PROGRESS','COMPLETED')) AS acceptedCount,
-      MAX(0, j.workers - (SELECT COUNT(*) FROM interactions i WHERE i.job_id=j.id AND i.kind='job' AND i.status IN ('ACCEPTED','IN_PROGRESS','COMPLETED'))) AS remainingWorkers
-      ${hasUser ? ", (SELECT status FROM interactions i WHERE i.job_id=j.id AND i.worker_id=? AND i.kind='job' LIMIT 1) AS myApplicationStatus" : ""}
-    FROM jobs j
-    LEFT JOIN roles r ON r.id = j.role_id
-    LEFT JOIN categories cat ON cat.id = j.category_id
-    WHERE j.owner_id = ?
-      AND UPPER(j.status) = 'PUBLISHED'
-      AND j.deleted_at IS NULL
-      AND j.archived_at IS NULL
-      AND (j.duration = 'ongoing' OR (j.ends_at IS NOT NULL AND j.ends_at >= unixepoch() - 86400) OR (j.ends_at IS NULL AND j.starts_at >= unixepoch() - 86400 * 3))
-      AND (SELECT COUNT(*) FROM interactions i WHERE i.job_id=j.id AND i.kind='job' AND i.status IN ('ACCEPTED','IN_PROGRESS','COMPLETED')) < j.workers
-    ORDER BY j.starts_at ASC, j.created_at DESC
-    LIMIT 20
-  `;
-  const activeJobsBinds = hasUser ? [user!.id, id] : [id];
   let activeJobs: any[] = [];
   try {
-    const activeJobsResult = await c.env.DB.prepare(activeJobsSql).bind(...activeJobsBinds).all();
-    activeJobs = activeJobsResult?.results ?? [];
+    activeJobs = await fetchPublicActiveJobsForProvider(c.env.DB, id, user?.id);
   } catch (error) {
     console.warn(`[Profile active jobs query] [${c.get("requestId")}] Could not query active jobs:`, error);
   }

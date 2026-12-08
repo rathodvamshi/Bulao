@@ -29,6 +29,8 @@ export function LoginHero({ width, step, keyboardOpen }: Props) {
       <Image
         assetId="login-hero"
         priority="high"
+        maxWidth={900}
+        transition={0}
         accessible={false}
         accessibilityElementsHidden
         importantForAccessibility="no-hide-descendants"

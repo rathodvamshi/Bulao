@@ -105,6 +105,7 @@ export type Job = {
   paidWhen?: string;
   extras?: string[];
   details: string;
+  formData?: Record<string, unknown> | string | null;
   status: string;
   ownerName: string;
   ownerPhone?: string | null;
@@ -248,6 +249,12 @@ export type AppNotification = {
   title: string;
   message: string;
   data?: any;
+  searchMetadata?: {
+    title?: string | null;
+    location?: string | null;
+    price?: string | number | null;
+    ownerName?: string | null;
+  };
   read: boolean;
   createdAt: number;
   recipientRole?: "seeker" | "provider";

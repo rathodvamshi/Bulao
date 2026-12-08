@@ -7,6 +7,7 @@ import {
   generateDynamicJobTitle,
   generateDynamicJobDescription,
 } from "../../mobile/src/features/post-work/dynamicCategories";
+import { generateSuggestedJobTitle } from "../../mobile/src/utils/titleGenerator";
 
 describe("Bulao — Dynamic Post Job System Specification Tests", () => {
   it("defines Tuition and Education & Training as distinct main categories", () => {
@@ -49,7 +50,7 @@ describe("Bulao — Dynamic Post Job System Specification Tests", () => {
     expect(valid.valid).toBe(true);
 
     const title = generateDynamicJobTitle("tuition", "school-tuition", answers);
-    expect(title).toContain("Experienced Male Tutor for Class 10 (Mathematics)");
+    expect(title).toBe("CBSE Class 10 Tutor · Mathematics +2 subjects");
 
     const desc = generateDynamicJobDescription("Tuition", "School Tuition", answers, "Manikonda");
     expect(desc).toContain("Category: Tuition → School Tuition");
@@ -78,7 +79,7 @@ describe("Bulao — Dynamic Post Job System Specification Tests", () => {
     expect(valid.valid).toBe(true);
 
     const title = generateDynamicJobTitle("tuition", "college-tuition", answers);
-    expect(title).toBe("Need a Tutor for B.Tech / B.E. (Data Structures & Algorithms)");
+    expect(title).toBe("Online B.Tech Tutor · CSE · Data Structures & Algorithms");
 
     const desc = generateDynamicJobDescription("Tuition", "College & University Tuition", answers);
     expect(desc).toContain("Category: Tuition → College & University Tuition");
@@ -101,7 +102,7 @@ describe("Bulao — Dynamic Post Job System Specification Tests", () => {
     expect(valid.valid).toBe(true);
 
     const title = generateDynamicJobTitle("education-training", "competitive-exams", answers);
-    expect(title).toBe("Looking for NEET Coach (Physics)");
+    expect(title).toBe("Hybrid NEET Coach · Physics");
 
     const desc = generateDynamicJobDescription("Education & Training", "Competitive Exam Coaching", answers, "Tolichowki");
     expect(desc).toContain("• Examination: NEET");
@@ -123,7 +124,7 @@ describe("Bulao — Dynamic Post Job System Specification Tests", () => {
     expect(valid.valid).toBe(true);
 
     const title = generateDynamicJobTitle("education-training", "computer-it-courses", answers);
-    expect(title).toBe("Looking for a Python Programming Trainer");
+    expect(title).toBe("Online Python Programming Trainer");
 
     const desc = generateDynamicJobDescription("Education & Training", "Computer & IT Courses", answers);
     expect(desc).toContain("Category: Education & Training → Computer & IT Courses");
@@ -146,7 +147,7 @@ describe("Bulao — Dynamic Post Job System Specification Tests", () => {
     expect(valid.valid).toBe(true);
 
     const title = generateDynamicJobTitle("education-training", "vocational-skills", answers);
-    expect(title).toBe("Need a Trainer for Tally with GST");
+    expect(title).toBe("Tally with GST Trainer");
   });
 
   it("Case 6: User posts Languages & Creative Skills", () => {
@@ -161,7 +162,7 @@ describe("Bulao — Dynamic Post Job System Specification Tests", () => {
     expect(valid.valid).toBe(true);
 
     const title = generateDynamicJobTitle("education-training", "languages-creative", answers);
-    expect(title).toBe("Need an Instructor for Spoken English & Communication");
+    expect(title).toBe("Online Spoken English & Communication Instructor");
   });
 
   it("Case 11: Changing subcategory cleanses incompatible answers without retaining hidden data", () => {
@@ -195,10 +196,103 @@ describe("Bulao — Dynamic Post Job System Specification Tests", () => {
     expect(valid.valid).toBe(true);
 
     const title = generateDynamicJobTitle("tuition", "school-tuition", answers);
-    expect(title).toContain("Sanskrit");
+    expect(title).toBe("State Open Board Class 10 Tutor · Sanskrit");
 
     const desc = generateDynamicJobDescription("Tuition", "School Tuition", answers);
     expect(desc).toContain("• Subject(s): Sanskrit");
     expect(desc).toContain("• Syllabus / Board: State Open Board");
+  });
+
+  it("sorts non-consecutive grade selections without implying a continuous range", () => {
+    const title = generateDynamicJobTitle("tuition", "school-tuition", {
+      schoolClasses: ["Class 10", "Class 9", "Class 3"],
+      schoolSubjects: ["Mathematics"],
+    });
+    expect(title).toBe("Classes 3, 9 & 10 Tutor · Mathematics");
+  });
+
+  it("compresses consecutive grade selections into an accurate range", () => {
+    const title = generateDynamicJobTitle("tuition", "school-tuition", {
+      schoolClasses: ["Class 10", "Class 8", "Class 9"],
+      schoolSubjects: ["Physics"],
+    });
+    expect(title).toBe("Classes 8–10 Tutor · Physics");
+  });
+
+  it("uses the all-subjects choice instead of listing conflicting subject selections", () => {
+    const title = generateDynamicJobTitle("tuition", "school-tuition", {
+      schoolClasses: ["Class 6"],
+      schoolSubjects: ["Mathematics", "All Subjects", "Science"],
+    });
+    expect(title).toBe("Class 6 Tutor · All Subjects");
+  });
+
+  it("uses the custom course text when the college course is Other", () => {
+    const title = generateDynamicJobTitle("tuition", "college-tuition", {
+      collegeCourse: "Other",
+      customCollegeCourse: "Diploma in Hotel Management",
+      collegeSubjects: ["Other"],
+      customCollegeSubject: "Food Production",
+    });
+    expect(title).toBe("Diploma in Hotel Management Tutor · Food Production");
+  });
+
+  it("uses custom exam focus and does not include empty Other values", () => {
+    const title = generateDynamicJobTitle("education-training", "competitive-exams", {
+      examName: "Other",
+      customExamName: "NATA",
+      examFocus: ["Other"],
+      customExamFocus: "Drawing and aptitude",
+    });
+    expect(title).toBe("NATA Coach · Drawing and aptitude");
+  });
+
+  it("keeps generated titles short and excludes non-title preference details", () => {
+    const title = generateDynamicJobTitle("tuition", "school-tuition", {
+      schoolClasses: ["Class 1", "Class 3", "Class 5", "Class 7", "Class 9"],
+      schoolBoard: "SSC / State Board",
+      schoolSubjects: ["Mathematics", "Physics", "Chemistry", "Biology", "English"],
+      tutorGender: "female",
+      tutorExperience: "10+",
+    });
+    expect(title.length).toBeLessThanOrEqual(68);
+    expect(title).not.toMatch(/female|10\+/i);
+    expect(title).toContain("SSC");
+    expect(title).toContain("Tutor");
+  });
+
+  it("builds a grounded fallback title for a generic skilled-work category", () => {
+    expect(generateSuggestedJobTitle("construction", "Construction", "mason", "Mason", { tradeSpecialty: "Brickwork" }))
+      .toBe("Mason Needed · Brickwork");
+  });
+
+  it("builds a short title for home and cleaning work", () => {
+    expect(generateSuggestedJobTitle("household", "Household Services", "cleaner", "Home Cleaner", { taskType: "Deep Cleaning" }))
+      .toBe("Home Cleaner Needed · Deep Cleaning");
+  });
+
+  it("uses the selected delivery detail for a transport role", () => {
+    expect(generateSuggestedJobTitle("transport", "Transport", "driver", "Delivery Driver", { vehicleType: "Two wheeler" }))
+      .toBe("Delivery Driver Needed · Two wheeler");
+  });
+
+  it("uses task details for food and kitchen work", () => {
+    expect(generateSuggestedJobTitle("food", "Food Services", "cook", "Cook", { taskType: "Party Catering" }))
+      .toBe("Cook Needed · Party Catering");
+  });
+
+  it("uses the specialty for home repair and trade roles", () => {
+    expect(generateSuggestedJobTitle("electrical", "Electrical Work", "electrician", "Electrician", { tradeSpecialty: "Fan Installation" }))
+      .toBe("Electrician Needed · Fan Installation");
+  });
+
+  it("uses the selected custom role for other categories without inventing details", () => {
+    expect(generateSuggestedJobTitle("other", "Other", "other-role", "Personal Assistant"))
+      .toBe("Personal Assistant Needed");
+  });
+
+  it("uses a safe role fallback instead of a generic provider title for unknown categories", () => {
+    expect(generateSuggestedJobTitle("other", "Other", "other-role", "Other"))
+      .toBe("Local Work Needed");
   });
 });

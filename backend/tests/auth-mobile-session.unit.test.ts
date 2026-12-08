@@ -1,9 +1,13 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { createSession } from "../../mobile/src/auth/authApi";
-import { completeLogin } from "../../mobile/src/auth/authService";
+import { bootstrapAuth, completeLogin } from "../../mobile/src/auth/authService";
 import { api, setAuthTokenGetter, setAuthExpiredHandler } from "../../mobile/src/api/client";
 
-const storage = vi.hoisted(() => ({ saveSession: vi.fn() }));
+const storage = vi.hoisted(() => ({
+  saveSession: vi.fn(),
+  getSession: vi.fn(),
+  clearSession: vi.fn(),
+}));
 vi.mock("../../mobile/src/auth/authStorage", () => storage);
 beforeEach(() => {
   vi.resetAllMocks();
@@ -47,4 +51,28 @@ it("does not log out a new login when an older session request finishes with 401
   finish(Response.json({ success: false, error: { code: "AUTH_REQUIRED" } }, { status: 401 }));
   await expect(pending).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
   expect(logout).not.toHaveBeenCalled();
+});
+it("preserves stored session during offline bootstrap instead of forcing logout", async () => {
+  const stored = { token: "saved-token", expiresAt: Math.floor(Date.now() / 1000) + 86400, userId: "user-1" };
+  storage.getSession.mockResolvedValueOnce(stored);
+  vi.mocked(fetch).mockRejectedValueOnce(new TypeError("Network request failed"));
+  const result = await bootstrapAuth();
+  expect(result.status).toBe("network_error");
+  if (result.status === "network_error") {
+    expect(result.session).toEqual(stored);
+  }
+  expect(storage.clearSession).not.toHaveBeenCalled();
+});
+it("syncs extended expiresAt from backend during bootstrap", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const stored = { token: "saved-token", expiresAt: nowSec + 5 * 86400, userId: "user-1" };
+  const extendedAt = nowSec + 30 * 86400;
+  storage.getSession.mockResolvedValueOnce(stored);
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({
+    success: true,
+    data: { id: "user-1", name: "Asha", area: "Pune", phone: "+919999999991", expiresAt: extendedAt },
+  }));
+  const result = await bootstrapAuth();
+  expect(result.status).toBe("authenticated");
+  expect(storage.saveSession).toHaveBeenCalledWith({ ...stored, expiresAt: extendedAt });
 });

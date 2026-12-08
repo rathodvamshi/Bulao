@@ -4,6 +4,7 @@ import {
   Text,
   Pressable,
   ActivityIndicator,
+  Animated,
   ScrollView,
   StyleSheet,
   Modal,
@@ -11,18 +12,23 @@ import {
   useWindowDimensions,
   Platform,
   RefreshControl,
-  AppState,
   Vibration,
 } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { BlurView } from "expo-blur";
 import { router, useFocusEffect } from "expo-router";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { api } from "../../api/client";
 import { invalidateJobLifecycleQueries } from "../../api/jobLifecycleCache";
 import { getNotificationInbox } from "../../api/notifications";
+import {
+  CACHE_TIERS,
+  queryKeys,
+  queryScopeId,
+  shouldShowSkeleton,
+} from "../../api/queryConfig";
 import { useAuth } from "../../auth";
 import { useLocation } from "../../store/location";
 import { Skeleton } from "../SkeletonLoader";
@@ -268,7 +274,7 @@ export default function ProviderDashboard() {
   const [period, setPeriod] = useState<Period>("month");
   const [periodOpen, setPeriodOpen] = useState(false);
   const [menuJob, setMenuJob] = useState<RecentJob | null>(null);
-  const [headerTint, setHeaderTint] = useState(0);
+  const headerTintAnim = useRef(new Animated.Value(0)).current;
   const [navVisible, setNavVisible] = useState(true);
   const [completionPrompt, setCompletionPrompt] = useState<CompletionInteraction | null>(null);
   const [completionBusy, setCompletionBusy] = useState(false);
@@ -279,6 +285,7 @@ export default function ProviderDashboard() {
 
   const token = auth.session?.token || null;
   const userId = auth.user?.id || auth.session?.userId || null;
+  const scopeId = queryScopeId(userId, token);
   const client = useQueryClient();
 
   useEffect(() => {
@@ -287,27 +294,31 @@ export default function ProviderDashboard() {
   }, [userId]);
 
   // AppState awareness: Pause background intervals when app is hidden; immediately sync when resuming
-  const [appActive, setAppActive] = useState(AppState.currentState === "active");
 
   const me = useQuery({
-    queryKey: ["me", userId || token],
+    queryKey: queryKeys.me(scopeId),
     enabled: !!token,
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
     queryFn: () =>
       api<{ id: string; name: string; area: string; photoUrl: string | null }>("/users/me"),
   });
 
   const statsQuery = useQuery<ProviderStats>({
-    queryKey: ["provider-stats", userId, period],
+    queryKey: queryKeys.providerStats(scopeId, period),
     queryFn: () => api<ProviderStats>(`/jobs/provider/stats?period=${period}`),
     enabled: !!token && !!userId,
-    staleTime: 30000,
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
+    placeholderData: keepPreviousData,
   });
 
   const jobsQuery = useQuery<RecentJob[]>({
-    queryKey: ["provider-recent-jobs", userId],
+    queryKey: queryKeys.providerRecentJobs(scopeId),
     queryFn: () => api<RecentJob[]>("/jobs/provider/recent"),
     enabled: !!token && !!userId,
-    staleTime: 30000,
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
   });
 
   const action = useMutation({
@@ -324,53 +335,35 @@ export default function ProviderDashboard() {
   });
 
   const notificationsQuery = useQuery({
-    queryKey: ["provider-notifications", userId],
+    queryKey: queryKeys.notifications(scopeId, "provider", "work"),
     queryFn: () => getNotificationInbox("provider", "work"),
     enabled: !!token && !!userId,
-    staleTime: 30000,
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
   });
 
   // The interaction row is authoritative, so stale notification history cannot
   // reopen a completion or review prompt after its state has changed.
   const completionActivityQuery = useQuery({
-    queryKey: ["provider-completion-activity", userId],
+    queryKey: queryKeys.providerCompletionActivity(scopeId),
     queryFn: () => api<{ interactions: CompletionInteraction[] }>("/applications/completion-pending?role=provider"),
     enabled: !!token && !!userId,
-    staleTime: 30000,
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
   });
 
-  // Auto-sync when app resumes from background
-  useEffect(() => {
-    const sub = AppState.addEventListener("change", (state) => {
-      const isActive = state === "active";
-      setAppActive(isActive);
-      if (isActive && token && userId) {
-        dismissedCompletionIds.current.clear();
-        void Promise.allSettled([
-          client.invalidateQueries({ queryKey: ["provider-recent-jobs", userId] }),
-          client.invalidateQueries({ queryKey: ["provider-stats", userId] }),
-          client.invalidateQueries({ queryKey: ["provider-notifications", userId] }),
-          client.invalidateQueries({ queryKey: ["provider-completion-activity", userId] }),
-          client.invalidateQueries({ queryKey: ["me"] }),
-        ]);
-      }
-    });
-    return () => sub.remove();
-  }, [token, userId, client]);
-
-  // Auto-refresh queries only once when screen comes into tab focus
+  // Reset dismissed prompts on return; query freshness is managed centrally.
   useFocusEffect(
     useCallback(() => {
       if (!token || !userId) return;
       dismissedCompletionIds.current.clear();
       void Promise.allSettled([
-        client.invalidateQueries({ queryKey: ["provider-recent-jobs", userId] }),
-        client.invalidateQueries({ queryKey: ["provider-stats", userId] }),
-        client.invalidateQueries({ queryKey: ["provider-notifications", userId] }),
-        client.invalidateQueries({ queryKey: ["provider-completion-activity", userId] }),
-        client.invalidateQueries({ queryKey: ["me"] }),
+        client.refetchQueries({ queryKey: queryKeys.providerRecentJobs(scopeId), stale: true }),
+        client.refetchQueries({ queryKey: ["provider-stats", scopeId], stale: true }),
+        client.refetchQueries({ queryKey: queryKeys.notifications(scopeId, "provider", "work"), stale: true }),
+        client.refetchQueries({ queryKey: queryKeys.providerCompletionActivity(scopeId), stale: true }),
       ]);
-    }, [token, userId, client])
+    }, [token, userId, scopeId, client])
   );
 
   // Manual pull-to-refresh state and handler (with throttle & haptics)
@@ -380,10 +373,10 @@ export default function ProviderDashboard() {
     setRefreshing(true);
     try {
       await Promise.allSettled([
-        client.refetchQueries({ queryKey: ["provider-recent-jobs", userId] }),
-        client.refetchQueries({ queryKey: ["provider-stats", userId] }),
-        client.refetchQueries({ queryKey: ["provider-notifications", userId] }),
-        client.refetchQueries({ queryKey: ["provider-completion-activity", userId] }),
+        client.refetchQueries({ queryKey: queryKeys.providerRecentJobs(scopeId) }),
+        client.refetchQueries({ queryKey: ["provider-stats", scopeId] }),
+        client.refetchQueries({ queryKey: queryKeys.notifications(scopeId, "provider", "work") }),
+        client.refetchQueries({ queryKey: queryKeys.providerCompletionActivity(scopeId) }),
         client.refetchQueries({ queryKey: ["me"] }),
       ]);
       dismissedCompletionIds.current.clear();
@@ -443,7 +436,7 @@ export default function ProviderDashboard() {
 
   const unread = !notificationsQuery.isError && (notificationsQuery.data?.unreadCount ?? 0) > 0;
   const jobsPosted = statsQuery.data?.jobsPosted ?? 0;
-  const isNewProvider = !jobsQuery.isLoading && (jobsQuery.data?.length ?? 0) === 0 && jobsPosted === 0;
+  const isNewProvider = !jobsQuery.isPending && !statsQuery.isPending && (jobsQuery.data?.length ?? 0) === 0 && jobsPosted === 0;
 
   const rankedJobs = useMemo(() => {
     const list = (jobsQuery.data || []).filter((job) => !isCompletedJob(job));
@@ -455,14 +448,14 @@ export default function ProviderDashboard() {
   const sidePad = Math.max(pad, (width - contentWidth) / 2);
   const locationLabel = location?.area || "Choose area";
   const headerRowWidth = width - 2 * sidePad;
-  const locationStart = Math.round(brandSize * 3.4) + 8;
+  const locationStart = Math.round(brandSize * 3.6) + 10;
   const locationEnd = headerRowWidth - 48;
   const availableLocationWidth = Math.max(84, locationEnd - locationStart);
   const locationPillWidth = Math.min(
     availableLocationWidth,
-    Math.min(210, Math.max(96, 84 + Array.from(locationLabel).length * 7)),
+    Math.min(216, Math.max(108, 102 + Array.from(locationLabel).length * 7.5)),
   );
-  const locationPillLeft = locationStart + Math.max(0, (availableLocationWidth - locationPillWidth) / 2);
+  const locationPillLeft = locationStart + Math.max(0, (availableLocationWidth - locationPillWidth) * 0.25);
 
   return (
     <View style={styles.screen}>
@@ -483,8 +476,9 @@ export default function ProviderDashboard() {
         }
         onScroll={(e) => {
           const y = e.nativeEvent.contentOffset.y;
-          setHeaderTint(Math.min(1, Math.max(0, y / 90)));
-          setHeroVisible(y < heroH - headerHeight);
+          headerTintAnim.setValue(Math.min(1, Math.max(0, y / 90)));
+          const nextHeroVisible = y < heroH - headerHeight;
+          setHeroVisible((prev) => (prev === nextHeroVisible ? prev : nextHeroVisible));
 
           // Auto-hide bottom navbar when scrolling down, smooth reveal when scrolling up
           const clampedY = Math.max(0, y);
@@ -527,8 +521,8 @@ export default function ProviderDashboard() {
         <View style={{ paddingHorizontal: sidePad, marginTop: 10 }}>
           <OverviewSection
             stats={statsQuery.data}
-            loading={statsQuery.isLoading}
-            error={statsQuery.isError}
+            loading={shouldShowSkeleton(statsQuery.isPending, statsQuery.data)}
+            error={statsQuery.isError && !statsQuery.data}
             period={period}
             onOpenPeriod={() => setPeriodOpen(true)}
             compactText={compactText}
@@ -538,8 +532,8 @@ export default function ProviderDashboard() {
 
         <View style={[styles.recentJobsSection, { paddingHorizontal: sidePad }]}>
           <RecentJobs
-            loading={jobsQuery.isLoading}
-            error={jobsQuery.isError}
+            loading={shouldShowSkeleton(jobsQuery.isPending, jobsQuery.data)}
+            error={jobsQuery.isError && !jobsQuery.data}
             jobs={rankedJobs}
             isNewProvider={isNewProvider}
             onOpenMenu={setMenuJob}
@@ -549,14 +543,20 @@ export default function ProviderDashboard() {
       </ScrollView>
 
       <View pointerEvents="box-none" style={[styles.header, { paddingTop: insets.top + 6 }]}>
-        {headerTint > 0.08 ? (
-          <View
-            style={[
-              StyleSheet.absoluteFill,
-              { backgroundColor: `rgba(248,250,247,${0.55 + headerTint * 0.38})` },
-            ]}
-          />
-        ) : null}
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            StyleSheet.absoluteFill,
+            {
+              backgroundColor: "rgb(248,250,247)",
+              opacity: headerTintAnim.interpolate({
+                inputRange: [0, 0.08, 1],
+                outputRange: [0, 0.58, 0.93],
+                extrapolate: "clamp",
+              }),
+            },
+          ]}
+        />
 
         <View style={[styles.headerRow, { marginHorizontal: sidePad }]}>
           <View style={styles.headerLeft}>

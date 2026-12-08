@@ -16,6 +16,11 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import { useAuth } from "../../auth";
+import {
+  CACHE_TIERS,
+  queryScopeId,
+  shouldShowSkeleton,
+} from "../../api/queryConfig";
 import type { ServiceRequestItem } from "../../api/types";
 import { CancellationModal } from "../CancellationModal";
 import { AppPressable as Pressable } from "../AppPressable";
@@ -43,7 +48,8 @@ export function ServiceRequestsModal({
   serviceTitle,
 }: ServiceRequestsModalProps) {
   const insets = useSafeAreaInsets();
-  const { session } = useAuth();
+  const { session, user } = useAuth();
+  const scopeId = queryScopeId(user?.id || session?.userId, session?.token);
   const queryClient = useQueryClient();
   const [filter, setFilter] = useState("All");
   const [actionId, setActionId] = useState<string | null>(null);
@@ -60,13 +66,14 @@ export function ServiceRequestsModal({
   }, [visible, serviceId, session?.token]);
 
   const requestsQuery = useQuery({
-    queryKey: ["service-requests", serviceId, session?.token],
+    queryKey: ["service-requests", serviceId, scopeId],
     queryFn: () =>
       api<ServiceRequestItem[]>(
         `/applications?kind=service&role=provider&serviceId=${encodeURIComponent(serviceId!)}`,
       ),
     enabled: visible && !!serviceId && !!session?.token,
-    staleTime: 5000,
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
   });
 
   const requests = useMemo(() => {
@@ -279,7 +286,7 @@ export function ServiceRequestsModal({
             onRefresh={() => requestsQuery.refetch()}
             ListEmptyComponent={
               <View style={styles.empty}>
-                {requestsQuery.isLoading ? (
+                {shouldShowSkeleton(requestsQuery.isPending, requestsQuery.data) ? (
                   <ActivityIndicator color={green} size="large" />
                 ) : (
                   <Ionicons
@@ -289,7 +296,7 @@ export function ServiceRequestsModal({
                   />
                 )}
                 <Text style={styles.emptyTitle}>
-                  {requestsQuery.isLoading
+                  {shouldShowSkeleton(requestsQuery.isPending, requestsQuery.data)
                     ? "Loading requests…"
                     : filter === "All"
                       ? "No requests received yet"

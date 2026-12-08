@@ -1,8 +1,7 @@
 import { create } from "zustand";
-import { generateSmartTitle, CategoryDetails } from "../../utils/titleGenerator";
+import { generateSuggestedJobTitle, type CategoryDetails } from "../../utils/titleGenerator";
 import {
   DynamicJobAnswers,
-  generateDynamicJobTitle,
   sanitizeAnswersForSubcategory,
   SubcategoryId,
 } from "./dynamicCategories";
@@ -89,6 +88,7 @@ export type PostWorkState = {
 
   // Editing mode
   editingJobId: string | null;
+  repostedFromJobId: string | null;
 
   // Current step (1 to 7)
   currentStep: number;
@@ -97,7 +97,7 @@ export type PostWorkState = {
   setCategory: (id: string, name: string) => void;
   setRole: (id: string, name: string) => void;
   setTitle: (title: string, source?: "auto" | "manual") => void;
-  resetToSuggestedTitle: () => void;
+  resetToSuggestedTitle: (suggestedTitle?: string) => void;
   setCategoryDetails: (details: Partial<CategoryDetails>) => void;
   setDynamicAnswers: (answers: Partial<DynamicJobAnswers>) => void;
   setLanguages: (languages: string[]) => void;
@@ -163,11 +163,13 @@ export type PostWorkState = {
   prevStep: () => void;
   goToStep: (step: number) => void;
   initForEdit: (job: any) => void;
+  initForRepost: (job: any) => void;
   resetFlow: () => void;
 };
 
 const initialState = {
   editingJobId: null as string | null,
+  repostedFromJobId: null as string | null,
   category: "",
   categoryName: "",
   role: "",
@@ -226,8 +228,7 @@ export const usePostWorkStore = create<PostWorkState>((set, get) => ({
       const newRoleName = categoryChanged ? "" : state.roleName;
 
       const suggested = newRole
-        ? generateDynamicJobTitle(id, newRole, newDynamicAnswers) ||
-          generateSmartTitle(id, name, newRole, newRoleName, newCategoryDetails)
+        ? generateSuggestedJobTitle(id, name, newRole, newRoleName, newCategoryDetails, newDynamicAnswers)
         : "";
       const title = state.titleSource === "auto" ? suggested : state.title || suggested;
 
@@ -249,15 +250,9 @@ export const usePostWorkStore = create<PostWorkState>((set, get) => ({
         id as SubcategoryId,
         state.dynamicAnswers
       );
-      const suggested =
-        generateDynamicJobTitle(state.category, id, sanitizedAnswers) ||
-        generateSmartTitle(
-          state.category,
-          state.categoryName,
-          id,
-          name,
-          state.categoryDetails
-        );
+      const suggested = generateSuggestedJobTitle(
+        state.category, state.categoryName, id, name, state.categoryDetails, sanitizedAnswers,
+      );
       const title = state.titleSource === "auto" ? suggested : state.title || suggested;
 
       return {
@@ -275,9 +270,9 @@ export const usePostWorkStore = create<PostWorkState>((set, get) => ({
         ...state.dynamicAnswers,
         ...partialAnswers,
       };
-      const suggested =
-        generateDynamicJobTitle(state.category, state.role, merged) ||
-        state.suggestedTitle;
+      const suggested = generateSuggestedJobTitle(
+        state.category, state.categoryName, state.role, state.roleName, state.categoryDetails, merged,
+      );
       const title = state.titleSource === "auto" ? suggested : state.title || suggested;
 
       return {
@@ -293,21 +288,21 @@ export const usePostWorkStore = create<PostWorkState>((set, get) => ({
       titleSource: source,
     }),
 
-  resetToSuggestedTitle: () =>
-    set((state) => ({
-      title: state.suggestedTitle,
-      titleSource: "auto",
-    })),
+  resetToSuggestedTitle: (suggestedTitle) =>
+    set((state) => {
+      const nextSuggested = suggestedTitle?.trim() || state.suggestedTitle;
+      return {
+        suggestedTitle: nextSuggested,
+        title: nextSuggested,
+        titleSource: "auto",
+      };
+    }),
 
   setCategoryDetails: (newDetails) =>
     set((state) => {
       const updatedDetails = { ...state.categoryDetails, ...newDetails };
-      const suggested = generateSmartTitle(
-        state.category,
-        state.categoryName,
-        state.role,
-        state.roleName,
-        updatedDetails
+      const suggested = generateSuggestedJobTitle(
+        state.category, state.categoryName, state.role, state.roleName, updatedDetails, state.dynamicAnswers,
       );
       const title = state.titleSource === "auto" ? suggested : state.title || suggested;
 
@@ -357,12 +352,8 @@ export const usePostWorkStore = create<PostWorkState>((set, get) => ({
       const updatedCatDetails = categoryDetails
         ? { ...state.categoryDetails, ...categoryDetails }
         : state.categoryDetails;
-      const suggested = generateSmartTitle(
-        state.category,
-        state.categoryName,
-        state.role,
-        state.roleName,
-        updatedCatDetails
+      const suggested = generateSuggestedJobTitle(
+        state.category, state.categoryName, state.role, state.roleName, updatedCatDetails, state.dynamicAnswers,
       );
 
       return {
@@ -497,6 +488,11 @@ export const usePostWorkStore = create<PostWorkState>((set, get) => ({
     set({ currentStep: Math.max(1, Math.min(7, step)) }),
 
   initForEdit: (job: any) => {
+    let savedForm: Record<string, any> = {};
+    if (job.formData && typeof job.formData === "object") savedForm = job.formData;
+    else if (typeof job.formData === "string") {
+      try { savedForm = JSON.parse(job.formData); } catch { savedForm = {}; }
+    }
     const rawExtras: string[] = Array.isArray(job.extras)
       ? job.extras
       : typeof job.extras === "string"
@@ -564,7 +560,16 @@ export const usePostWorkStore = create<PostWorkState>((set, get) => ({
     const categoryName = job.categoryName || "";
     const roleName = job.roleName || job.title || "";
     const title = job.customTitle || job.title || "";
-    const description = job.details || job.description || "";
+    const hasSavedDescription = typeof savedForm.description === "string";
+    let description: string = hasSavedDescription ? String(savedForm.description) : (job.description || job.details || "");
+    if (!hasSavedDescription && description) {
+      description = description
+        .replace(/^\s*\[[^\]]*\]\s*/s, "")
+        .replace(/^\s*Category\s*:[^\n]*\n?/gim, "")
+        .replace(/^\s*Gender preference\s*:[^\n]*\n?/gim, "")
+        .replace(/^\s*Interested providers can connect through Bulao\.?\s*$/gim, "")
+        .trim();
+    }
     const locality = job.area || job.locality || "";
     const address = job.address || "";
 
@@ -576,43 +581,161 @@ export const usePostWorkStore = create<PostWorkState>((set, get) => ({
       categoryDetails = job.metadata;
     }
 
+    const legacyFields = new Map<string, string>();
+    const rawJobDetails = String(job.details || "");
+    const header = rawJobDetails.match(/^\s*\[([^\]]*)\]/)?.[1];
+    if (header) {
+      for (const part of header.split(/\s*•\s*/)) {
+        const separator = part.indexOf(":");
+        if (separator > 0) legacyFields.set(part.slice(0, separator).trim().toLowerCase(), part.slice(separator + 1).trim());
+      }
+    }
+    for (const line of rawJobDetails.split(/\r?\n/)) {
+      const match = line.match(/^\s*[•·]?\s*([^:\n]{2,48}):\s*(.+)\s*$/);
+      if (match?.[1] && match[2]) legacyFields.set(match[1].trim().toLowerCase(), match[2].trim());
+    }
+    const readLegacy = (key: string) => legacyFields.get(key) || "";
+    const splitLegacy = (value: string) => value.split(/\s*,\s*/).map((part) => part.trim()).filter(Boolean);
+    const legacyDynamic: DynamicJobAnswers = {};
+    const legacyCategoryDetails: CategoryDetails = { ...categoryDetails };
+    const schoolClasses = readLegacy("class");
+    if (schoolClasses) legacyDynamic.schoolClasses = splitLegacy(schoolClasses);
+    const schoolBoard = readLegacy("syllabus / board") || readLegacy("board");
+    if (schoolBoard) { legacyDynamic.schoolBoard = schoolBoard; legacyCategoryDetails.board = schoolBoard; }
+    const subjects = readLegacy("subject(s)") || readLegacy("subject / focus") || readLegacy("subjects");
+    if (subjects) {
+      const selected = splitLegacy(subjects);
+      if (roleId === "college-tuition") legacyDynamic.collegeSubjects = selected;
+      else if (categoryId === "tuition" || roleId === "school-tuition") legacyDynamic.schoolSubjects = selected;
+      else legacyDynamic.examFocus = selected;
+      legacyCategoryDetails.subjects = selected;
+    }
+    if (readLegacy("course / qualification")) legacyDynamic.collegeCourse = readLegacy("course / qualification");
+    if (readLegacy("branch / specialization")) legacyDynamic.collegeBranch = readLegacy("branch / specialization");
+    if (readLegacy("semester / year")) legacyDynamic.collegeSemester = readLegacy("semester / year");
+    if (readLegacy("examination")) legacyDynamic.examName = readLegacy("examination");
+    if (readLegacy("target year")) legacyDynamic.targetYear = readLegacy("target year");
+    if (readLegacy("current level")) legacyDynamic.prepLevel = readLegacy("current level");
+    if (readLegacy("course / technology")) legacyDynamic.itCourse = readLegacy("course / technology");
+    if (readLegacy("skill level")) legacyDynamic.itSkillLevel = readLegacy("skill level");
+    if (readLegacy("learning goal")) legacyDynamic.itLearningGoal = readLegacy("learning goal");
+    if (readLegacy("skill / course")) legacyDynamic.vocationalSkill = readLegacy("skill / course");
+    if (readLegacy("learning objective")) legacyDynamic.vocationalObjective = readLegacy("learning objective");
+    if (readLegacy("experience level")) legacyDynamic.vocationalExperience = readLegacy("experience level");
+    if (readLegacy("language / skill")) legacyDynamic.creativeSkill = readLegacy("language / skill");
+    if (readLegacy("proficiency level")) legacyDynamic.creativeProficiency = readLegacy("proficiency level");
+    if (readLegacy("learning goal") && roleId === "languages-creative") legacyDynamic.creativeGoal = readLegacy("learning goal");
+    const teachingMode = readLegacy("teaching mode").toLowerCase();
+    if (teachingMode) legacyDynamic.teachingMode = teachingMode.includes("online") ? "online" : teachingMode.includes("home") || teachingMode.includes("learner") ? "home" : teachingMode.includes("center") || teachingMode.includes("provider") ? "center" : "hybrid";
+    const timing = readLegacy("timings");
+    if (timing) {
+      legacyDynamic.preferredTiming = timing.split(" (")[0];
+      const times = timing.match(/\((\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})\)/);
+      if (times) { legacyDynamic.exactStartTime = times[1]; legacyDynamic.exactEndTime = times[2]; }
+    }
+    const preferredTutorGender = readLegacy("preferred tutor gender");
+    if (preferredTutorGender) {
+      const legacyTutorGenders: Array<"male" | "female"> = /male/i.test(preferredTutorGender)
+        ? (/(male).*female|female.*male/i.test(preferredTutorGender) ? ["male", "female"] : [/female/i.test(preferredTutorGender) ? "female" : "male"])
+        : [];
+      legacyDynamic.tutorGenders = legacyTutorGenders;
+      legacyDynamic.tutorGender = legacyDynamic.tutorGenders.length === 2 ? "both" : legacyDynamic.tutorGenders[0] || "any";
+    }
+    const maleTutorCount = Number(readLegacy("male tutors required"));
+    if (Number.isFinite(maleTutorCount) && maleTutorCount > 0) legacyDynamic.maleTutorCount = maleTutorCount;
+    const femaleTutorCount = Number(readLegacy("female tutors required"));
+    if (Number.isFinite(femaleTutorCount) && femaleTutorCount > 0) legacyDynamic.femaleTutorCount = femaleTutorCount;
+    const anyTutorCount = Number(readLegacy("tutors required (any gender)"));
+    if (Number.isFinite(anyTutorCount) && anyTutorCount > 0) legacyDynamic.anyTutorCount = anyTutorCount;
+    const tutorExperience = readLegacy("preferred experience");
+    if (tutorExperience) legacyDynamic.tutorExperience = tutorExperience.replace(/\s+years?$/i, "");
+    if (readLegacy("additional requirements")) legacyDynamic.additionalRequirements = readLegacy("additional requirements");
+    if (readLegacy("level")) legacyCategoryDetails.educationLevel = splitLegacy(readLegacy("level"));
+    if (readLegacy("stream")) legacyCategoryDetails.stream = readLegacy("stream");
+    if (readLegacy("exam") || readLegacy("examination")) legacyDynamic.examName = readLegacy("exam") || readLegacy("examination");
+    if (readLegacy("teaching format")) legacyCategoryDetails.teachingFormat = readLegacy("teaching format").toLowerCase() as CategoryDetails["teachingFormat"];
+    if (readLegacy("demo class")) legacyCategoryDetails.demoRequired = readLegacy("demo class").toLowerCase() as CategoryDetails["demoRequired"];
+    if (readLegacy("specialty")) legacyCategoryDetails.tradeSpecialty = readLegacy("specialty");
+    if (readLegacy("materials")) legacyCategoryDetails.materialsProvided = readLegacy("materials").toLowerCase() as CategoryDetails["materialsProvided"];
+    if (readLegacy("delivery")) legacyCategoryDetails.deliveryType = readLegacy("delivery");
+    if (readLegacy("vehicle")) legacyCategoryDetails.vehicleType = readLegacy("vehicle");
+    const legacyStudents = Number(readLegacy("students"));
+    if (Number.isFinite(legacyStudents) && legacyStudents > 0) legacyCategoryDetails.numberOfStudents = legacyStudents;
+    const headerWorkMode = readLegacy("work mode").toLowerCase();
+    const legacyWorkMode: WorkMode | "" = headerWorkMode.includes("online") || legacyDynamic.teachingMode === "online" ? "online" : headerWorkMode.includes("home") ? "home" : headerWorkMode.includes("center") ? "center" : headerWorkMode.includes("flexible") ? "flexible" : headerWorkMode ? "site" : "";
+    const payText = readLegacy("pay").toLowerCase();
+    const legacyPayMode: PayMode | "" = payText.includes("discuss") ? "discuss" : payText.includes("negotiable") ? "negotiable" : payText.includes("demo") ? "demo_first" : payText ? "fixed" : "";
+    const payBasisRaw = (readLegacy("pay").match(/\/\s*(hour|day|task|session|week|month|project|job)/i)?.[1] || rawPayUnit).toLowerCase();
+    const payBasisValue: PayBasis = payBasisRaw === "job" ? "task" : (["hour", "day", "task", "session", "week", "month", "project"].includes(payBasisRaw) ? payBasisRaw as PayBasis : "day");
+    const legacyScheduleValue = readLegacy("schedule").toLowerCase();
+    const legacyScheduleType: ScheduleType = legacyScheduleValue.includes("ongoing") || duration === "ongoing" ? "ongoing" : legacyScheduleValue.includes("fixed") || duration === "few" ? "fixed_duration" : "one_time";
+    if (!hasSavedDescription) {
+      const restoredLabels = new Set([
+        "class", "syllabus / board", "board", "subject(s)", "subject / focus", "subjects",
+        "teaching mode", "timings", "additional requirements", "level", "stream", "exam", "examination",
+        "course / qualification", "branch / specialization", "semester / year", "target year", "current level",
+        "course / technology", "skill level", "learning goal", "skill / course", "learning objective",
+        "experience level", "language / skill", "proficiency level", "preferred tutor gender",
+        "male tutors required", "female tutors required", "tutors required (any gender)", "preferred experience", "languages",
+        "teaching format", "demo class", "specialty", "materials", "delivery", "vehicle", "students",
+      ]);
+      description = description.split(/\r?\n/).filter((line) => {
+        const match = line.match(/^\s*[•·]?\s*([^:\n]{2,48}):\s*/);
+        return !match || !restoredLabels.has(match[1]!.trim().toLowerCase());
+      }).join("\n").trim();
+    }
+
     set({
       ...initialState,
+      ...savedForm,
       editingJobId: job.id || null,
-      category: categoryId,
-      categoryName,
-      role: roleId,
-      roleName,
-      title,
+      category: savedForm.category || categoryId,
+      categoryName: savedForm.categoryName || categoryName,
+      role: savedForm.role || roleId,
+      roleName: savedForm.roleName || roleName,
+      title: savedForm.title || title,
       suggestedTitle: title,
       titleSource: "manual",
-      categoryDetails,
-      workers,
-      genderType,
-      maleWorkers: workers,
-      femaleWorkers: 0,
-      experience,
-      experiences: [experience],
+      categoryDetails: savedForm.categoryDetails || legacyCategoryDetails,
+      dynamicAnswers: savedForm.dynamicAnswers || legacyDynamic,
+      workers: savedForm.workers || workers,
+      numberOfStudents: savedForm.numberOfStudents ?? legacyCategoryDetails.numberOfStudents ?? 1,
+      genderType: savedForm.genderType || genderType,
+      maleWorkers: savedForm.maleWorkers ?? workers,
+      femaleWorkers: savedForm.femaleWorkers ?? 0,
+      experience: savedForm.experience || experience,
+      experiences: savedForm.experiences || [experience],
+      languages: savedForm.languages || (readLegacy("languages") ? splitLegacy(readLegacy("languages")) : []),
       latitude: !isNaN(rawLat) ? rawLat : null,
       longitude: !isNaN(rawLng) ? rawLng : null,
-      locality,
-      address,
-      savedPlaceId: null,
-      startDate: !isNaN(startDate.getTime()) ? startDate : new Date(),
-      duration,
-      endDate: endDate && !isNaN(endDate.getTime()) ? endDate : null,
-      hours,
-      startTime: job.startTime || "09:00",
-      endTime: job.endTime || "17:00",
-      payAmount,
-      payUnit,
-      payWhen,
-      extras: rawExtras,
-      benefits: rawExtras,
-      photoUrl: null,
+      locality: savedForm.locality || locality,
+      address: savedForm.address || address,
+      savedPlaceId: savedForm.savedPlaceId || null,
+      startDate: savedForm.startDate ? new Date(savedForm.startDate) : (!isNaN(startDate.getTime()) ? startDate : new Date()),
+      duration: savedForm.duration || duration,
+      scheduleType: savedForm.scheduleType || legacyScheduleType,
+      endDate: savedForm.endDate ? new Date(savedForm.endDate) : (endDate && !isNaN(endDate.getTime()) ? endDate : null),
+      hours: savedForm.hours || hours,
+      startTime: savedForm.startTime || job.startTime || "09:00",
+      endTime: savedForm.endTime || job.endTime || "17:00",
+      payAmount: savedForm.payAmount || payAmount,
+      payUnit: savedForm.payUnit || payUnit,
+      payWhen: savedForm.payWhen || payWhen,
+      payBasis: savedForm.payBasis || payBasisValue,
+      payMode: savedForm.payMode || legacyPayMode,
+      paymentFrequency: savedForm.paymentFrequency || (payWhen === "after" ? "completion" : payWhen),
+      workMode: savedForm.workMode || legacyWorkMode,
+      extras: savedForm.extras || rawExtras,
+      benefits: savedForm.benefits || rawExtras,
+      photoUrl: savedForm.photoUrl || null,
       description,
       currentStep: 1,
     });
+  },
+
+  initForRepost: (job: any) => {
+    get().initForEdit(job);
+    set({ editingJobId: null, repostedFromJobId: String(job.id) });
   },
 
   resetFlow: () => set(initialState),

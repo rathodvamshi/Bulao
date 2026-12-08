@@ -22,8 +22,7 @@ export function PhoneStep({ phone, setPhone, error, loading, isValid, onContinue
 
   useEffect(() => {
     traceLogin("phone:mount");
-    const focusTimer = setTimeout(() => { inputRef.current?.focus(); }, 100);
-    return () => { traceLogin("phone:unmount"); clearTimeout(focusTimer); };
+    return () => { traceLogin("phone:unmount"); };
   }, []);
 
   useEffect(() => {

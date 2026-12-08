@@ -15,7 +15,7 @@ import {
   KeyboardAvoidingView,
   Platform,
 } from "react-native";
-import { router, useLocalSearchParams, useFocusEffect } from "expo-router";
+import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -24,8 +24,15 @@ import { api } from "../../src/api/client";
 import { useAuth } from "../../src/auth";
 import { formatDirectPhone } from "@bulao/domain";
 import { invalidateServiceQueries } from "../../src/api/serviceApi";
+import {
+  CACHE_TIERS,
+  queryKeys,
+  queryScopeId,
+  shouldShowSkeleton,
+} from "../../src/api/queryConfig";
 import { dash } from "../../src/components/provider/palette";
 import { AppImage as Image } from "../../src/components/AppImage";
+import { Skeleton, SkeletonCircle } from "../../src/components/SkeletonLoader";
 
 export type ConnectionReview = {
   id: string;
@@ -136,7 +143,8 @@ function getBadgeMeta(status: string) {
 export default function ConnectionDetail() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const insets = useSafeAreaInsets();
-  const { session } = useAuth();
+  const { session, user } = useAuth();
+  const scopeId = queryScopeId(user?.id || session?.userId, session?.token);
   const queryClient = useQueryClient();
   const [reviewSheetVisible, setReviewSheetVisible] = useState(false);
   const [reviewPromptSkipped, setReviewPromptSkipped] = useState(false);
@@ -145,29 +153,32 @@ export default function ConnectionDetail() {
   const [reviewBody, setReviewBody] = useState("");
 
   const detailsQuery = useQuery({
-    queryKey: ["connection", id, session?.token],
+    queryKey: queryKeys.connectionDetail(id, scopeId),
     enabled: Boolean(id && session?.token),
+    staleTime: CACHE_TIERS.detail.staleTime,
+    gcTime: CACHE_TIERS.detail.gcTime,
     queryFn: () => api<ConnectionDetailData>(`/applications/${id}`),
     retry: 1,
   });
 
   const serviceFallbackQuery = useQuery({
-    queryKey: ["service-profile-fallback", id, session?.token],
+    queryKey: ["service-profile-fallback", id, scopeId],
     enabled: Boolean(
       id &&
         session?.token &&
-        (detailsQuery.isError || (!detailsQuery.isLoading && !detailsQuery.data)),
+        (detailsQuery.isError || (!detailsQuery.isPending && !detailsQuery.data)),
     ),
+    staleTime: CACHE_TIERS.detail.staleTime,
+    gcTime: CACHE_TIERS.detail.gcTime,
     queryFn: () => api<any>(`/services/${id}`),
     retry: false,
   });
 
   useFocusEffect(
     useCallback(() => {
-      if (session?.token && id) {
-        void queryClient.invalidateQueries({ queryKey: ["connection", id] });
-      }
-    }, [session?.token, id, queryClient])
+      if (!session?.token || !id) return;
+      void queryClient.refetchQueries({ queryKey: queryKeys.connectionDetail(id, scopeId), stale: true });
+    }, [id, queryClient, scopeId, session?.token]),
   );
 
   const actionMutation = useMutation({
@@ -355,10 +366,23 @@ export default function ConnectionDetail() {
               <Text style={styles.btnRetryText}>Sign In Now</Text>
             </Pressable>
           </View>
-        ) : detailsQuery.isLoading ? (
-          <View style={styles.loadingBox}>
-            <ActivityIndicator size="large" color="#047857" />
-            <Text style={styles.loadingText}>Loading details…</Text>
+        ) : shouldShowSkeleton(detailsQuery.isPending, detailsQuery.data) ? (
+          <View style={{ gap: 12 }} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+            <View style={{ padding: 16, borderRadius: 20, backgroundColor: "#FFFFFF", borderWidth: 1, borderColor: "#E5ECE7", gap: 13 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                <SkeletonCircle size={42} />
+                <View style={{ flex: 1, gap: 7 }}><Skeleton width="60%" height={16} borderRadius={5} /><Skeleton width="44%" height={11} borderRadius={4} /></View>
+                <Skeleton width={78} height={24} borderRadius={12} />
+              </View>
+              <Skeleton width="84%" height={20} borderRadius={6} />
+              <Skeleton width="100%" height={72} borderRadius={14} />
+              <Skeleton width="74%" height={13} borderRadius={4} />
+            </View>
+            <View style={{ padding: 16, borderRadius: 20, backgroundColor: "#FFFFFF", borderWidth: 1, borderColor: "#E5ECE7", gap: 12 }}>
+              <Skeleton width="44%" height={16} borderRadius={5} />
+              <Skeleton width="100%" height={48} borderRadius={12} />
+              <Skeleton width="100%" height={48} borderRadius={12} />
+            </View>
           </View>
         ) : serviceFallbackQuery.data ? (
           <View style={styles.errorCard}>

@@ -1,8 +1,14 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { View, Text } from "react-native";
-import { router } from "expo-router";
+import { router, useFocusEffect } from "expo-router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../src/api/client";
+import {
+  CACHE_TIERS,
+  queryKeys,
+  queryScopeId,
+  shouldShowSkeleton,
+} from "../../src/api/queryConfig";
 import type { Connection } from "../../src/api/types";
 import { useAuth } from "../../src/auth";
 import {
@@ -10,13 +16,13 @@ import {
   Copy,
   Card,
   Button,
-  Loading,
   Failure,
   s,
   colors,
 } from "../../src/components/ui";
 import { t } from "../../src/i18n/en";
 import { formatJobTitle } from "../../src/utils/jobTitle";
+import { Skeleton, SkeletonCircle } from "../../src/components/SkeletonLoader";
 const statusKeys = {
   PENDING: "pending",
   ACCEPTED: "accepted",
@@ -139,16 +145,22 @@ function ConnectionCard({ row, userId }: { row: Connection; userId: string }) {
 }
 export default function Activity() {
   const auth = useAuth();
+  const client = useQueryClient();
   const token = auth.session?.token || null;
   const userId = auth.user?.id || auth.session?.userId || null;
+  const scopeId = queryScopeId(userId, token);
   const me = useQuery({
-    queryKey: ["me", userId || token],
+    queryKey: queryKeys.me(scopeId),
     enabled: !!token,
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
     queryFn: () => api<{ id: string }>("/users/me"),
   });
   const activity = useQuery({
-    queryKey: ["activity", userId],
+    queryKey: queryKeys.activity(scopeId),
     enabled: !!token && !!userId,
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
     queryFn: async () => {
       try {
         const res = await api<{
@@ -161,8 +173,13 @@ export default function Activity() {
       }
       return { interactions: [], jobs: [] };
     },
-    refetchInterval: 60000,
   });
+  useFocusEffect(
+    useCallback(() => {
+      if (!token || !userId) return;
+      void client.refetchQueries({ queryKey: queryKeys.activity(scopeId), stale: true });
+    }, [client, scopeId, token, userId]),
+  );
   return (
     <Screen title={t("activity")}>
       {!token ? (
@@ -170,8 +187,31 @@ export default function Activity() {
           <Copy>{t("signedOut")}</Copy>
           <Button label={t("signIn")} onPress={() => router.push("/auth")} />
         </>
-      ) : activity.isPending || me.isPending ? (
-        <Loading />
+      ) : shouldShowSkeleton(activity.isPending, activity.data) || !activity.data || (!me.data && me.isPending) ? (
+        <>
+          <Copy>{t("yourConnections")}</Copy>
+          <View style={{ gap: 10 }} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+            {[0, 1, 2].map((item) => (
+              <Card key={item}>
+                <View style={{ gap: 12 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                    <SkeletonCircle size={38} />
+                    <View style={{ flex: 1, gap: 7 }}>
+                      <Skeleton width="62%" height={14} borderRadius={5} />
+                      <Skeleton width="42%" height={11} borderRadius={4} />
+                    </View>
+                    <Skeleton width={72} height={22} borderRadius={11} />
+                  </View>
+                  <Skeleton width="90%" height={12} borderRadius={4} />
+                  <View style={{ flexDirection: "row", gap: 8 }}>
+                    <Skeleton width={82} height={34} borderRadius={10} />
+                    <Skeleton width={82} height={34} borderRadius={10} />
+                  </View>
+                </View>
+              </Card>
+            ))}
+          </View>
+        </>
       ) : activity.isError || me.isError ? (
         <Failure
           error={activity.error ?? me.error}
@@ -195,7 +235,7 @@ export default function Activity() {
             <>
               <Copy>{t("yourConnections")}</Copy>
               {activity.data.interactions.map((row) => (
-                <ConnectionCard key={row.id} row={row} userId={me.data.id} />
+                <ConnectionCard key={row.id} row={row} userId={me.data?.id || userId || ""} />
               ))}
               {!!activity.data.jobs.length && <Copy>{t("yourJobs")}</Copy>}
               {activity.data.jobs.map((job) => (

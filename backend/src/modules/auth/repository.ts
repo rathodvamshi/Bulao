@@ -31,16 +31,81 @@ export interface OtpChallengeRecord {
   createdAt: number | null;
 }
 
+const normalizedPhoneSql = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(phone, '+', ''), ' ', ''), '-', ''), '(', ''), ')', ''), '.', '')";
+
+function phoneDigits(phone: string) {
+  return phone.replace(/\D/g, "");
+}
+
+function phoneNumberVariants(phone: string) {
+  const digits = phoneDigits(phone);
+  const localDigits = digits.startsWith("91") ? digits.slice(2) : digits;
+  return { digits, localDigits };
+}
+
+export function areSamePhoneNumber(first: string, second: string) {
+  const a = phoneNumberVariants(first).localDigits;
+  const b = phoneNumberVariants(second).localDigits;
+  return a.length === 10 && a === b;
+}
+
+export async function findPhoneOwners(db: D1Database, phone: string, excludeUserId?: string) {
+  const { digits, localDigits } = phoneNumberVariants(phone);
+  const exclusion = excludeUserId ? " AND id != ?" : "";
+  const statement = db.prepare(`SELECT id, phone FROM users WHERE ${normalizedPhoneSql} IN (?, ?)${exclusion} ORDER BY created_at ASC LIMIT 2`);
+  const query = excludeUserId
+    ? statement.bind(digits, localDigits, excludeUserId)
+    : statement.bind(digits, localDigits);
+  const result = await query.all<{ id: string; phone: string }>();
+  return result.results ?? [];
+}
+
 // D1-only boundary. Database-free tests replace these functions, never a SQL engine.
 export async function createUserSession(db: D1Database, phone: string, tokenHash: string, at: number, expiresAt: number) {
+  // phoneSchema guarantees an Indian E.164 number. Match older rows written by
+  // the widget flow as digits-only (with or without the country code) and
+  // migrate the selected row in place so its user ID and all owned data stay put.
+  const { digits, localDigits } = phoneNumberVariants(phone);
+  const findUserId = `SELECT id FROM users WHERE ${normalizedPhoneSql} IN (?, ?) ORDER BY CASE WHEN phone = ? THEN 0 ELSE 1 END, created_at ASC LIMIT 1`;
+  const matches = await findPhoneOwners(db, phone);
+  if (matches.length > 1) {
+    // Do not guess which legacy profile owns the verified number. A controlled
+    // account merge must preserve the ownership graph (jobs, reviews, requests).
+    throw new ApiError(
+      "PHONE_ACCOUNT_CONFLICT",
+      409,
+      "This number is linked to more than one older account. Please contact support so we can safely restore the correct account.",
+    );
+  }
   const results = await db.batch([
-    db.prepare("INSERT INTO users(id,phone,created_at,updated_at,last_login_at,phone_verified) VALUES(?,?,?,?,?,1) ON CONFLICT(phone) DO UPDATE SET phone_verified=1,updated_at=excluded.updated_at,last_login_at=excluded.last_login_at WHERE users.suspended=0")
-      .bind(crypto.randomUUID(), phone, at, at, at),
-    db.prepare("INSERT INTO sessions(hash,user_id,created_at,expires_at) SELECT ?,id,?,? FROM users WHERE phone=? AND suspended=0")
+    db.prepare(`INSERT INTO users(id,phone,created_at,updated_at,last_login_at,phone_verified)
+      SELECT ?, ?, ?, ?, ?, 1 WHERE NOT EXISTS (
+        SELECT 1 FROM users WHERE ${normalizedPhoneSql} IN (?, ?)
+      ) ON CONFLICT(phone) DO UPDATE SET
+        phone_verified=1, updated_at=excluded.updated_at, last_login_at=excluded.last_login_at
+        WHERE users.suspended=0`)
+      .bind(crypto.randomUUID(), phone, at, at, at, digits, localDigits),
+    db.prepare(`UPDATE users SET phone=?, phone_verified=1, updated_at=?, last_login_at=?
+      WHERE id=(${findUserId}) AND suspended=0`)
+      .bind(phone, at, at, digits, localDigits, phone),
+    // Revoke every prior credential in the same D1 batch as issuing the new
+    // one. D1 batch is transactional, so concurrent logins cannot leave two
+    // active sessions for this user.
+    db.prepare(`UPDATE sessions SET revoked_at=? WHERE revoked_at IS NULL
+      AND user_id=(${findUserId})`)
+      .bind(at, digits, localDigits, phone),
+    // Prevent the previous installation receiving new private work alerts.
+    // The newly authenticated installation re-registers its push token.
+    db.prepare(`UPDATE push_devices SET active=0, updated_at=?
+      WHERE user_id=(${findUserId}) AND active=1`)
+      .bind(at, digits, localDigits, phone),
+    db.prepare(`INSERT INTO sessions(hash,user_id,created_at,expires_at)
+      SELECT ?,id,?,? FROM users WHERE phone=? AND suspended=0 AND phone_verified=1`)
       .bind(tokenHash, at, expiresAt, phone),
-    db.prepare("SELECT id,name,area,phone FROM users WHERE phone=? AND suspended=0").bind(phone),
+    db.prepare("SELECT id,name,area,? AS phone FROM users WHERE phone=? AND suspended=0 AND phone_verified=1")
+      .bind(phone, phone),
   ]);
-  return results[2]?.results[0] as { id: string; name: string; area: string; phone?: string } | undefined;
+  return results[5]?.results[0] as { id: string; name: string; area: string; phone?: string } | undefined;
 }
 
 export function findActiveSession(db: D1Database, tokenHash: string, at: number) {
@@ -50,6 +115,13 @@ export function findActiveSession(db: D1Database, tokenHash: string, at: number)
 
 export async function revokeSession(db: D1Database, tokenHash: string, at: number) {
   await db.prepare("UPDATE sessions SET revoked_at=? WHERE hash=? AND revoked_at IS NULL").bind(at, tokenHash).run();
+}
+
+export async function extendSessionExpiry(db: D1Database, tokenHash: string, newExpiresAt: number) {
+  await db
+    .prepare("UPDATE sessions SET expires_at=? WHERE hash=? AND revoked_at IS NULL AND expires_at<?")
+    .bind(newExpiresAt, tokenHash, newExpiresAt)
+    .run();
 }
 
 export async function writeAuthEvent(db: D1Database, e: AuthEvent) {
@@ -325,6 +397,18 @@ export function consumeOtpChallenge(
     .first<{ id: string }>();
 }
 
+export async function updateOtpChallengePayload(
+  db: D1Database,
+  challengeId: string,
+  otpHmac: string,
+  otpEncrypted: string,
+) {
+  await db
+    .prepare("UPDATE otp_challenges SET otp_hmac = ?, otp_encrypted = ? WHERE id = ? AND status = 'PENDING'")
+    .bind(otpHmac, otpEncrypted, challengeId)
+    .run();
+}
+
 export async function markOtpChallengeFailed(db: D1Database, challengeId: string) {
   await db
     .prepare("UPDATE otp_challenges SET status = 'FAILED', used = 1, otp_encrypted = NULL WHERE id = ? AND status = 'PENDING'")
@@ -384,18 +468,33 @@ export async function updateOtpDeliveryByProviderId(
 }
 
 export async function updateUserPhone(db: D1Database, userId: string, phone: string, nowSec: number) {
-  const digits = phone.replace(/^\+91/, "");
-  const existing = await db
-    .prepare("SELECT id FROM users WHERE phone IN (?, ?, ?) AND id != ? LIMIT 1")
-    .bind(phone, digits, `91${digits}`, userId)
+  const { digits, localDigits } = phoneNumberVariants(phone);
+  // The uniqueness check and write are one SQL statement. Concurrent account
+  // changes are serialized by D1, so both accounts cannot claim the same number.
+  const updated = await db.prepare(`UPDATE users SET phone=?, phone_verified=1, updated_at=?
+    WHERE id=? AND suspended=0 AND NOT EXISTS (
+      SELECT 1 FROM users WHERE ${normalizedPhoneSql} IN (?, ?) AND id != ?
+    ) RETURNING id`)
+    .bind(phone, nowSec, userId, digits, localDigits, userId)
     .first<{ id: string }>();
-  if (existing) {
-    throw new ApiError("PHONE_IN_USE", 400, "This mobile number is already linked to another Bulao account.");
+  if (updated) return;
+
+  const [owners, account] = await Promise.all([
+    findPhoneOwners(db, phone, userId),
+    db.prepare("SELECT phone, suspended FROM users WHERE id=?").bind(userId).first<{ phone: string; suspended: number }>(),
+  ]);
+  if (owners.length > 1) {
+    throw new ApiError("PHONE_ACCOUNT_CONFLICT", 409, "This number is linked to multiple older accounts. Please contact support so we can safely restore the correct account.");
   }
-  await db
-    .prepare("UPDATE users SET phone = ?, phone_verified = 1, updated_at = ? WHERE id = ?")
-    .bind(phone, nowSec, userId)
-    .run();
+  if (owners.length === 1) {
+    throw new ApiError("PHONE_IN_USE", 409, "This mobile number is already linked to another Bulao account.");
+  }
+  if (!account) throw new ApiError("USER_NOT_FOUND", 404, "This account could not be found.");
+  if (account.suspended) throw new ApiError("ACCOUNT_SUSPENDED", 403, "This account cannot update its mobile number.");
+  if (areSamePhoneNumber(account.phone, phone)) {
+    throw new ApiError("SAME_PHONE", 400, "This is already your current mobile number.");
+  }
+  throw new ApiError("PHONE_UPDATE_FAILED", 409, "Could not update this mobile number. Please try again.");
 }
 
 export async function cleanupExpiredOtpRecords(db: D1Database, nowSec: number) {
@@ -411,5 +510,8 @@ export async function cleanupExpiredOtpRecords(db: D1Database, nowSec: number) {
     db
       .prepare("DELETE FROM rate_limits WHERE expires_at IS NOT NULL AND expires_at < ?")
       .bind(nowSec),
+    db
+      .prepare("DELETE FROM sessions WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)")
+      .bind(nowSec - 86400, nowSec - 86400),
   ]);
 }

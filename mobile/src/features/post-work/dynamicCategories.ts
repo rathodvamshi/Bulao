@@ -588,93 +588,110 @@ export function generateDynamicJobTitle(
   subcategoryId: string,
   answers: DynamicJobAnswers
 ): string {
-  if (subcategoryId === "school-tuition") {
-    const classText = answers.schoolClasses && answers.schoolClasses.length > 0
-      ? answers.schoolClasses.length === 1
-        ? answers.schoolClasses[0]
-        : answers.schoolClasses.length === 2
-        ? `${answers.schoolClasses[0]} & ${answers.schoolClasses[1]}`
-        : `${answers.schoolClasses[0]} +${answers.schoolClasses.length - 1}`
-      : "";
-
-    const subjects = answers.schoolSubjects || [];
-    const subjectText = subjects.length > 0
-      ? subjects.includes("Other") && answers.customSchoolSubject
-        ? answers.customSchoolSubject
-        : subjects[0]
-      : "";
-
-    const genderPrefix = answers.tutorGender === "both"
-      ? "Male or Female "
-      : answers.tutorGender === "male"
-      ? "Male "
-      : answers.tutorGender === "female"
-      ? "Female "
-      : "";
-
-    const expPrefix = answers.tutorExperience && answers.tutorExperience !== "any"
-      ? "Experienced "
-      : "";
-
-    const subjectSuffix = subjectText ? ` (${subjectText})` : "";
-    if (classText) {
-      return `Wanted: ${expPrefix}${genderPrefix}Tutor for ${classText}${subjectSuffix}`;
+  const clean = (value?: string, max = 38) => {
+    const text = (value || "").replace(/\s+/g, " ").replace(/^[\s,.;:|•–—-]+|[\s,.;:|•–—-]+$/g, "").trim();
+    if (!text || /^(other|any|not specified|general)$/i.test(text)) return "";
+    if (text.length <= max) return text;
+    const candidate = text.slice(0, max + 1);
+    const boundary = candidate.lastIndexOf(" ");
+    return (boundary > Math.floor(max * 0.65) ? candidate.slice(0, boundary) : candidate.slice(0, max)).trim();
+  };
+  const shortList = (values?: string[], custom?: string) => {
+    const resolved = [...new Set((values || []).map((value) => value === "Other" ? clean(custom, 32) : clean(value, 32)).filter(Boolean))];
+    if (!resolved.length) return "";
+    if (resolved.some((value) => /^(all subjects|all school subjects|all group subjects|full syllabus \/ all subjects|all mpc subjects|all bipc subjects)$/i.test(value))) return "All Subjects";
+    if (resolved.length === 1) return resolved[0]!;
+    if (resolved.length === 2) return resolved.join(" & ");
+    return `${resolved[0]} +${resolved.length - 1} subjects`;
+  };
+  const classLabel = () => {
+    const classes = [...new Set((answers.schoolClasses || []).map((value) => value.trim()).filter(Boolean))];
+    if (!classes.length) return "";
+    const order = ["Nursery", "LKG", "UKG", ...Array.from({ length: 10 }, (_, index) => `Class ${index + 1}`), "Class 11 / Inter 1st Year", "Class 12 / Inter 2nd Year"];
+    classes.sort((a, b) => {
+      const aNumber = /^Class\s+(\d+)$/i.exec(a)?.[1];
+      const bNumber = /^Class\s+(\d+)$/i.exec(b)?.[1];
+      if (aNumber && bNumber) return Number(aNumber) - Number(bNumber);
+      const aIndex = order.indexOf(a);
+      const bIndex = order.indexOf(b);
+      return (aIndex < 0 ? order.length : aIndex) - (bIndex < 0 ? order.length : bIndex);
+    });
+    const prePrimary = ["Nursery", "LKG", "UKG"];
+    if (classes.every((value) => prePrimary.includes(value))) return classes.length === 3 ? "Pre-Primary" : classes.join(" & ");
+    const numbers = classes.map((value) => /^Class\s+(\d+)$/i.exec(value));
+    if (numbers.every(Boolean)) {
+      const sorted = numbers.map((match) => Number(match?.[1])).sort((a, b) => a - b);
+      if (sorted.length === 1) return `Class ${sorted[0]}`;
+      if (sorted.every((number, index) => index === 0 || number === sorted[index - 1]! + 1)) return `Classes ${sorted[0]}–${sorted[sorted.length - 1]}`;
+      if (sorted.length <= 3) return `Classes ${sorted.slice(0, -1).join(", ")} & ${sorted[sorted.length - 1]}`;
+      return `Classes ${sorted[0]}, ${sorted[1]} +${sorted.length - 2}`;
     }
-    return `Wanted: ${expPrefix}${genderPrefix}School Tutor${subjectSuffix}`;
+    return classes.length <= 2 ? classes.join(" & ") : `${classes[0]}, ${classes[1]} +${classes.length - 2}`;
+  };
+  const onlinePrefix = answers.teachingMode === "online" ? "Online" : answers.teachingMode === "hybrid" ? "Hybrid" : "";
+  const assemble = (prefix: string[], role: string, details: string[] = [], removeFirstDetailOnOverflow = false) => {
+    const lead = prefix.map((part) => clean(part)).filter(Boolean);
+    const tail = details.map((part) => clean(part)).filter(Boolean);
+    const render = () => `${[...lead, clean(role)].filter(Boolean).join(" ")}${tail.length ? ` · ${tail.join(" · ")}` : ""}`;
+    while (render().length > 68 && tail.length) {
+      if (removeFirstDetailOnOverflow) tail.shift();
+      else tail.pop();
+    }
+    return render();
+  };
+
+  if (subcategoryId === "school-tuition") {
+    const rawBoard = answers.schoolBoard === "Other" ? answers.customSchoolBoard : answers.schoolBoard;
+    const board = /^ssc\s*\/\s*state board$/i.test(rawBoard || "") ? "SSC" : clean(rawBoard, 16);
+    const level = clean(classLabel(), 27);
+    const subjects = clean(shortList(answers.schoolSubjects, answers.customSchoolSubject), 34);
+    return assemble([onlinePrefix, board, level], "Tutor", [subjects]);
   }
 
   if (subcategoryId === "college-tuition") {
-    const subjects = answers.collegeSubjects || [];
-    const subjectText = subjects.length > 0
-      ? subjects.includes("Other") && answers.customCollegeSubject
-        ? answers.customCollegeSubject
-        : subjects[0]
-      : "";
-    const subjectSuffix = subjectText ? ` (${subjectText})` : "";
-    const course = answers.collegeCourse === "Other"
-      ? answers.customCollegeCourse || "College"
-      : answers.collegeCourse || "College";
-    return `Need a Tutor for ${course}${subjectSuffix}`;
+    let course = clean(answers.collegeCourse === "Other" ? answers.customCollegeCourse : answers.collegeCourse, 30);
+    if (/^b\.tech\s*\/\s*(engineering|b\.e\.?)/i.test(course)) course = "B.Tech";
+    else if (/^bba\s*\/\s*bbm/i.test(course)) course = "BBA";
+    else if (/^b\.pharmacy/i.test(course)) course = "B.Pharm";
+    let branch = clean(answers.collegeBranch === "Other" ? answers.customCollegeBranch : answers.collegeBranch, 30);
+    const shortBranches: Record<string, string> = {
+      "Computer Science (CSE)": "CSE",
+      "Electronics & Comm (ECE)": "ECE",
+      "Electrical & Electronics (EEE)": "EEE",
+      "Information Technology (IT)": "IT",
+      "Mechanical Engineering": "Mechanical",
+      "Civil Engineering": "Civil",
+      "Commerce / Accounts": "Commerce",
+      "Management / Finance": "Management",
+    };
+    branch = shortBranches[branch] || branch;
+    const subjects = clean(shortList(answers.collegeSubjects, answers.customCollegeSubject), 30);
+    return assemble([onlinePrefix, course || "College"], "Tutor", [branch, subjects], true);
   }
 
   if (subcategoryId === "competitive-exams") {
-    const focus = answers.examFocus || [];
-    const focusText = focus.length > 0
-      ? focus.includes("Other") && answers.customExamFocus
-        ? answers.customExamFocus
-        : focus[0]
-      : "";
-    const exam = answers.examName === "Other"
-      ? answers.customExamName || "Competitive Exam"
-      : answers.examName || "Competitive Exam";
-    if (focusText) {
-      return `Looking for ${exam} Coach (${focusText})`;
-    }
-    return `Looking for ${exam} Coaching`;
+    const exam = clean(answers.examName === "Other" ? answers.customExamName : answers.examName, 34) || "Exam";
+    const focus = clean(shortList(answers.examFocus, answers.customExamFocus), 30);
+    return assemble([onlinePrefix, exam], "Coach", [focus]);
   }
 
   if (subcategoryId === "computer-it-courses") {
-    const course = answers.itCourse === "Other"
-      ? answers.customItCourse || "IT Course"
-      : answers.itCourse || "IT Course";
-    return `Looking for a ${course} Trainer`;
+    const course = clean(answers.itCourse === "Other" ? answers.customItCourse : answers.itCourse, 42) || "IT";
+    return assemble([onlinePrefix, course], "Trainer");
   }
 
   if (subcategoryId === "vocational-skills") {
-    const skill = answers.vocationalSkill === "Other"
-      ? answers.customVocationalSkill || "Vocational Skill"
-      : answers.vocationalSkill || "Vocational Skill";
-    return `Need a Trainer for ${skill}`;
+    const skill = clean(answers.vocationalSkill === "Other" ? answers.customVocationalSkill : answers.vocationalSkill, 42) || "Vocational Skill";
+    return assemble([onlinePrefix, skill], "Trainer");
   }
 
   if (subcategoryId === "languages-creative") {
-    const skill = answers.creativeSkill === "Other"
-      ? answers.customCreativeSkill || "Language / Creative Skill"
-      : answers.creativeSkill || "Language / Creative Skill";
-    return `Need an Instructor for ${skill}`;
+    const skill = clean(answers.creativeSkill === "Other" ? answers.customCreativeSkill : answers.creativeSkill, 42) || "Creative Skill";
+    return assemble([onlinePrefix, skill], "Instructor");
   }
 
-  return "Service Provider Needed";
+  // Let the shared title generator use the selected role and category when this is not a dynamic-education form.
+  return "";
 }
 
 /**

@@ -121,6 +121,7 @@ export const PostWorkScheduleScreen = React.forwardRef<PostWorkScheduleHandle, P
     setSchedule,
     setAdaptiveSchedule,
     resetFlow,
+    repostedFromJobId,
   } = usePostWorkStore();
 
   const isEducation =
@@ -373,6 +374,14 @@ export const PostWorkScheduleScreen = React.forwardRef<PostWorkScheduleHandle, P
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
       >
+        {repostedFromJobId && startDate && new Date(startDate).getTime() <= Date.now() && (
+          <View style={{ flexDirection: "row", gap: 8, backgroundColor: "#FFF7ED", borderColor: "#FDBA74", borderWidth: 1, borderRadius: 12, padding: 12, marginBottom: 14 }}>
+            <Ionicons name="warning-outline" size={18} color="#C2410C" />
+            <Text style={{ flex: 1, color: "#9A3412", fontSize: 12.5, lineHeight: 18, fontWeight: "600" }}>
+              This job’s previous start date has passed. Choose a future date before publishing.
+            </Text>
+          </View>
+        )}
         <Text style={styles.question}>When will the work happen?</Text>
 
         {/* 1. WORK SCHEDULE FORMAT (Clean 2 Choices, Simple Words, Zero Duplicates) */}

@@ -13,7 +13,7 @@ import {
   useWindowDimensions,
 } from "react-native";
 import { router } from "expo-router";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppImage as Image } from "../../../components/AppImage";
@@ -23,6 +23,7 @@ import {
   tenDigitPhone,
   servicePhoneVisible,
 } from "../../../api/serviceApi";
+import { CACHE_TIERS } from "../../../api/queryConfig";
 import { formatDirectPhone } from "@bulao/domain";
 import { useLocation } from "../../../store/location";
 import { api } from "../../../api/client";
@@ -115,7 +116,9 @@ export function ServiceListingDetail({
   onClose: () => void;
   isClientView?: boolean;
 }) {
-  const { width: SCREEN_WIDTH } = useWindowDimensions();
+  const { width: windowWidth } = useWindowDimensions();
+  const [containerWidth, setContainerWidth] = useState(windowWidth);
+  const SCREEN_WIDTH = containerWidth || windowWidth;
   const photoScrollRef = useRef<ScrollView>(null);
   const insets = useSafeAreaInsets();
   const { session, user } = useAuth();
@@ -145,7 +148,8 @@ export function ServiceListingDetail({
   } = useQuery({
     queryKey: ["service-reviews", service.id, reviewSort],
     queryFn: () => serviceApi.getReviews(service.id, reviewSort, null, 15),
-    staleTime: 15000,
+    staleTime: CACHE_TIERS.detail.staleTime,
+    gcTime: CACHE_TIERS.detail.gcTime,
   });
 
   // Rate Modal State
@@ -206,8 +210,8 @@ export function ServiceListingDetail({
     mutationFn: () =>
       api(`/services/${service.id}`, { available: !service.available }, "PATCH"),
     onSuccess: async () => {
-      client.setQueryData<ServiceItem[]>(
-        ["my-services", session?.token],
+      client.setQueriesData<ServiceItem[]>(
+        { queryKey: ["my-services"] },
         (items) =>
           items?.map((item) =>
             item.id === service.id ? { ...item, available: !item.available } : item
@@ -351,7 +355,13 @@ export function ServiceListingDetail({
   const descriptionText = service.description?.trim() || "Get professional bike repair and service for a smooth and safe ride. Expert mechanics handle all types of two-wheelers with quality workmanship and genuine tools.";
 
   return (
-    <View style={s.screen}>
+    <View
+      style={s.screen}
+      onLayout={(event) => {
+        const nextWidth = event.nativeEvent.layout.width;
+        setContainerWidth((currentWidth) => Math.abs(currentWidth - nextWidth) > 1 ? nextWidth : currentWidth);
+      }}
+    >
       {/* ── Top Bar: Header (AI DIDI Removed) ──────────────────────────── */}
       <View style={[s.topHeaderRow, { paddingTop: insets.top + 6 }]}>
         <View style={s.topHeaderLeftGroup}>
@@ -492,10 +502,7 @@ export function ServiceListingDetail({
             timings={timings}
           />
 
-          {/* ── 4. About the Service (Two-Line Preview with Read More/Less) ─ */}
-          <ServiceAboutCard description={descriptionText} />
-
-          {/* ── 5. Ratings, Feedback & Photos (Unified Horizontal Experience) */}
+          {/* ── 4. Ratings, Feedback & Photos (Unified Horizontal Experience) */}
           <ServiceReviewsPhotosSection
             ratingValue={ratingValue}
             totalReviewsCount={totalReviewsCount}
@@ -507,9 +514,24 @@ export function ServiceListingDetail({
             onOpenImageViewer={handleOpenImageViewer}
           />
 
+          {/* ── 5. About the Service (Two-Line Preview with Read More/Less) ─ */}
+          <ServiceAboutCard description={descriptionText} />
+
           {/* ── 6. Service Provider Card ───────────────────────────────── */}
           {service.provider && (
-            <View style={s.providerCardBox}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`View ${service.provider.name || "service owner"}'s profile`}
+              style={({ pressed }) => [s.providerCardBox, pressed && s.providerCardPressed]}
+              onPress={() => router.push({
+                pathname: "/profile/[id]",
+                params: { id: service.provider!.id, serviceId: service.id, role: "provider" },
+              })}
+            >
+              <View style={s.providerCardHeader}>
+                <Text style={s.providerCardEyebrow}>SERVICE PROVIDER</Text>
+                <Ionicons name="person-circle-outline" size={17} color="#047857" />
+              </View>
               <View style={s.providerInfoRow}>
                 <View style={s.providerAvatarBox}>
                   {service.provider.photoUrl ? (
@@ -531,13 +553,18 @@ export function ServiceListingDetail({
                       <Ionicons name="checkmark-circle" size={15} color="#047857" />
                     )}
                   </View>
-                  <Text style={s.providerVerifiedSubtext}>Verified Pro on Bulao</Text>
+                  <Text style={s.providerVerifiedSubtext}>
+                    {service.provider.verified ? "Verified on Bulao" : "Local service professional"}
+                  </Text>
                 </View>
 
                 {servicePhoneVisible(service.phoneVisible) && service.provider.phone && (
                   <Pressable
                     style={s.callProviderMiniBtn}
-                    onPress={handleCallProvider}
+                    onPress={(event) => {
+                      event.stopPropagation();
+                      handleCallProvider();
+                    }}
                     hitSlop={6}
                   >
                     <Ionicons name="call" size={14} color="#047857" />
@@ -545,7 +572,11 @@ export function ServiceListingDetail({
                   </Pressable>
                 )}
               </View>
-            </View>
+              <View style={s.providerCardFooter}>
+                <Text style={s.providerProfileHint}>View profile and other services</Text>
+                <Ionicons name="arrow-forward" size={15} color="#047857" />
+              </View>
+            </Pressable>
           )}
         </View>
       </ScrollView>
@@ -817,29 +848,58 @@ const s = StyleSheet.create({
 
   // Provider Card
   providerCardBox: {
-    backgroundColor: "#FFFFFF",
+    backgroundColor: "#F7FBF8",
     borderRadius: 18,
-    padding: 14,
-    borderWidth: 1,
-    borderColor: "#E2E8F0",
+    padding: 15,
+    borderWidth: 1.5,
+    borderColor: "#BFDCC9",
+    gap: 12,
+    shadowColor: "#164B35",
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.06,
+    shadowRadius: 8,
+    elevation: 2,
+  },
+  providerCardPressed: {
+    backgroundColor: "#EDF7F0",
+    borderColor: "#9CCDB1",
+  },
+  providerCardHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  providerCardEyebrow: {
+    color: "#6B8175",
+    fontSize: 9,
+    fontWeight: "800",
+    letterSpacing: 1,
   },
   providerInfoRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 10,
+    padding: 10,
+    borderRadius: 14,
+    backgroundColor: "#FFFFFF",
+    borderWidth: 1,
+    borderColor: "#E0EBE3",
   },
   providerAvatarBox: {
-    width: 42,
-    height: 42,
-    borderRadius: 21,
+    width: 50,
+    height: 50,
+    borderRadius: 25,
     backgroundColor: "#ECFDF5",
+    borderWidth: 2,
+    borderColor: "#D1FAE5",
     alignItems: "center",
     justifyContent: "center",
     overflow: "hidden",
   },
   providerAvatarImage: {
-    width: 42,
-    height: 42,
+    width: 46,
+    height: 46,
+    borderRadius: 23,
   },
   providerInitials: {
     fontSize: 14,
@@ -863,6 +923,19 @@ const s = StyleSheet.create({
   providerVerifiedSubtext: {
     fontSize: 11,
     color: "#64748B",
+  },
+  providerProfileHint: {
+    fontSize: 11.5,
+    fontWeight: "700",
+    color: "#047857",
+  },
+  providerCardFooter: {
+    borderTopWidth: 1,
+    borderTopColor: "#E2EEE6",
+    paddingTop: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
   },
   callProviderMiniBtn: {
     flexDirection: "row",

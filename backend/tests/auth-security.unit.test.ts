@@ -14,7 +14,7 @@ describe("configuration and security contracts without database execution", () =
     expect(staging).toContain('database_name = "bulao-dev"'); expect(staging).not.toContain('database_name = "bulao-production"');
     expect(production).toContain('database_id = "4d2491e2-a3f9-4ff3-9978-828d1b24f1d1"'); expect(production).not.toContain("87983e8a-6759-4d17-a482-769b8bd31463");
     expect(staging).toContain('queue = "bulao-auth-events-staging"'); expect(production).toContain('queue = "bulao-auth-events-production"');
-    expect(config).not.toMatch(/^\s*(MSG91_AUTH_KEY|AUTH_HASH_KEY)\s*=/m);
+    expect(config).not.toMatch(/^\s*(MSG91_AUTH_KEY|MSG91_TOKEN_AUTH|CLOUDINARY_API_SECRET|AUTH_HASH_KEY)\s*=/m);
   });
   it("keeps provider secrets and local databases out of mobile source", () => {
     const text = [...sources("mobile/app"), ...sources("mobile/src")].join("\n");
@@ -23,8 +23,8 @@ describe("configuration and security contracts without database execution", () =
     const publicManifestCaches = [read('mobile/src/api/stories.ts'),read('mobile/src/api/assets.ts')];
     expect(publicManifestCaches.reduce((rest,cache)=>rest.replace(cache,''),text)).not.toMatch(/AsyncStorage|async-storage/);
     for(const cache of publicManifestCaches) expect(cache).not.toMatch(/getAuthToken|setAuthToken|SecureStore|Bearer|phone|password/);
-    expect(read("mobile/src/store/session.ts")).toContain("SecureStore.setItemAsync");
-    expect(read("mobile/src/store/session.ts")).toContain('Platform.OS !== "web"');
+    expect(read("mobile/src/auth/authStorage.ts")).toContain("SecureStore.setItemAsync");
+    expect(read("mobile/src/auth/authStorage.ts")).toContain("Platform.OS === 'web'");
     expect(read("mobile/.env.example")).toContain("bulao-api-staging.codecheck369.workers.dev");
   });
   it("declares session restrictions, atomic creation, audit idempotency and indexes", () => {

@@ -733,21 +733,38 @@ export function ServiceCollectionSkeleton() {
   );
 }
 
-// ─── Service Profile View Skeleton ─────────────────────────────────────────
-export function ServiceProfileViewSkeleton() {
+// ─── Shared Compact Role Reputation Skeleton ──────────────────────────────
+export function RoleReputationSkeleton({ role = "provider" }: { role?: "provider" | "seeker" | "service" }) {
   return (
-    <View style={{ gap: 14 }}>
-      {/* Service Reputation Card Skeleton */}
+    <View style={{ gap: 8 }}>
+      {/* 1. Segmented Control Skeleton (Rating / Feedback) */}
+      <View
+        style={{
+          flexDirection: "row",
+          backgroundColor: "#F3F6F4",
+          borderRadius: 13,
+          padding: 3,
+          borderWidth: 1,
+          borderColor: "#E2EAE5",
+          gap: 4,
+        }}
+      >
+        <Skeleton width="48%" height={30} borderRadius={10} />
+        <Skeleton width="48%" height={30} borderRadius={10} />
+      </View>
+
+      {/* 2. Compact Reputation Card Skeleton */}
       <View
         style={{
           backgroundColor: colors.white,
-          borderRadius: 20,
-          padding: 16,
+          borderRadius: 14,
+          padding: 10,
           borderWidth: 1,
           borderColor: "#E6ECE8",
-          gap: 14,
+          gap: 8,
         }}
       >
+        {/* Top header row */}
         <View
           style={{
             flexDirection: "row",
@@ -755,73 +772,254 @@ export function ServiceProfileViewSkeleton() {
             alignItems: "center",
           }}
         >
-          <View style={{ gap: 4 }}>
-            <Skeleton width={140} height={18} borderRadius={5} />
-            <Skeleton width={130} height={12} borderRadius={4} />
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Skeleton width={110} height={15} borderRadius={4} />
+            <Skeleton width={68} height={16} borderRadius={6} />
           </View>
-          <Skeleton width={90} height={24} borderRadius={12} />
+          <Skeleton width={90} height={12} borderRadius={4} />
         </View>
 
-        {/* Rating Section */}
+        {/* Rating Hero Block */}
         <View
           style={{
             flexDirection: "row",
             alignItems: "center",
             backgroundColor: "#FAFBF9",
-            padding: 14,
-            borderRadius: 16,
-            gap: 12,
+            paddingVertical: 8,
+            paddingHorizontal: 10,
+            borderRadius: 12,
+            borderWidth: 1,
+            borderColor: "#EEF3EF",
+            gap: 8,
           }}
         >
-          <View style={{ alignItems: "center", minWidth: 95, gap: 6 }}>
-            <Skeleton width={50} height={34} borderRadius={6} />
-            <Skeleton width={70} height={14} borderRadius={4} />
-            <Skeleton width={80} height={11} borderRadius={4} />
+          {/* Left score block */}
+          <View style={{ alignItems: "center", minWidth: 64, gap: 4 }}>
+            <Skeleton width={42} height={24} borderRadius={5} />
+            <Skeleton width={55} height={11} borderRadius={3} />
+            <Skeleton width={60} height={9} borderRadius={3} />
           </View>
-          <View style={{ width: 1, height: 60, backgroundColor: "#E2E8E4" }} />
-          <View style={{ flex: 1, gap: 8 }}>
-            <Skeleton width="100%" height={14} borderRadius={4} />
-            <Skeleton width="100%" height={14} borderRadius={4} />
-            <Skeleton width="100%" height={14} borderRadius={4} />
+
+          {/* Vertical Divider */}
+          <View style={{ width: 1, height: 38, backgroundColor: "#E2EAE5", marginHorizontal: 2 }} />
+
+          {/* Right distribution bars */}
+          <View style={{ flex: 1, gap: 5 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <Skeleton width={16} height={9} borderRadius={2} />
+              <Skeleton width="75%" height={4} borderRadius={2} />
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <Skeleton width={16} height={9} borderRadius={2} />
+              <Skeleton width="50%" height={4} borderRadius={2} />
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <Skeleton width={16} height={9} borderRadius={2} />
+              <Skeleton width="30%" height={4} borderRadius={2} />
+            </View>
           </View>
         </View>
+      </View>
+    </View>
+  );
+}
 
-        {/* Availability Row Skeleton */}
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            backgroundColor: "#FFFDF7",
-            padding: 12,
-            borderRadius: 14,
-            borderWidth: 1,
-            borderColor: "#FEF3C7",
-          }}
-        >
-          <View style={{ gap: 4, flex: 1 }}>
-            <Skeleton width={160} height={15} borderRadius={4} />
-            <Skeleton width={200} height={12} borderRadius={4} />
+// ─── Seeker (Worker) Profile View Skeleton ──────────────────────────────────
+export function SeekerProfileViewSkeleton() {
+  return (
+    <View style={{ gap: 10 }}>
+      {/* 1. Compact Work Overview Card Skeleton */}
+      <View
+        style={{
+          backgroundColor: "#FBFDFB",
+          borderRadius: 14,
+          padding: 10,
+          borderWidth: 1,
+          borderColor: "#E7EFEA",
+          gap: 8,
+        }}
+      >
+        <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Skeleton width={20} height={20} borderRadius={10} />
+            <Skeleton width={95} height={14} borderRadius={4} />
           </View>
-          <Skeleton width={44} height={24} borderRadius={12} />
+          <Skeleton width={54} height={16} borderRadius={6} />
+        </View>
+
+        <View style={{ flexDirection: "row", gap: 8 }}>
+          <View
+            style={{
+              flex: 1,
+              flexDirection: "row",
+              alignItems: "center",
+              backgroundColor: colors.white,
+              borderRadius: 10,
+              paddingVertical: 8,
+              paddingHorizontal: 10,
+              borderWidth: 1,
+              borderColor: "#E6ECE8",
+              gap: 8,
+            }}
+          >
+            <Skeleton width={26} height={26} borderRadius={13} />
+            <View style={{ flex: 1, gap: 4 }}>
+              <Skeleton width={32} height={15} borderRadius={4} />
+              <Skeleton width={70} height={10} borderRadius={3} />
+            </View>
+          </View>
+
+          <View
+            style={{
+              flex: 1,
+              flexDirection: "row",
+              alignItems: "center",
+              backgroundColor: colors.white,
+              borderRadius: 10,
+              paddingVertical: 8,
+              paddingHorizontal: 10,
+              borderWidth: 1,
+              borderColor: "#E6ECE8",
+              gap: 8,
+            }}
+          >
+            <Skeleton width={26} height={26} borderRadius={13} />
+            <View style={{ flex: 1, gap: 4 }}>
+              <Skeleton width={32} height={15} borderRadius={4} />
+              <Skeleton width={55} height={10} borderRadius={3} />
+            </View>
+          </View>
         </View>
       </View>
 
-      {/* Offered Services Card Skeleton */}
+      {/* 2. Role Reputation Skeleton */}
+      <RoleReputationSkeleton role="seeker" />
+    </View>
+  );
+}
+
+// ─── Provider (Hirer) Profile View Skeleton ─────────────────────────────────
+export function ProviderProfileViewSkeleton() {
+  return (
+    <View style={{ gap: 10 }}>
+      {/* 1. Hiring Overview Skeleton */}
+      <View
+        style={{
+          backgroundColor: "#FBFDFB",
+          borderRadius: 14,
+          padding: 10,
+          borderWidth: 1,
+          borderColor: "#E7EFEA",
+          gap: 8,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Skeleton width={20} height={20} borderRadius={10} />
+          <Skeleton width={100} height={14} borderRadius={4} />
+        </View>
+
+        <View style={{ flexDirection: "row", gap: 6 }}>
+          {[1, 2, 3, 4].map((i) => (
+            <View
+              key={i}
+              style={{
+                flex: 1,
+                backgroundColor: colors.white,
+                borderRadius: 10,
+                paddingVertical: 8,
+                paddingHorizontal: 4,
+                alignItems: "center",
+                borderWidth: 1,
+                borderColor: "#E6ECE8",
+                gap: 4,
+              }}
+            >
+              <Skeleton width={24} height={24} borderRadius={12} />
+              <Skeleton width={24} height={14} borderRadius={3} />
+              <Skeleton width={32} height={9} borderRadius={2} />
+            </View>
+          ))}
+        </View>
+      </View>
+
+      {/* 2. Role Reputation Skeleton */}
+      <RoleReputationSkeleton role="provider" />
+    </View>
+  );
+}
+
+// ─── Service Profile View Skeleton ─────────────────────────────────────────
+export function ServiceProfileViewSkeleton() {
+  return (
+    <View style={{ gap: 10 }}>
+      {/* 1. Live Performance Dashboard Skeleton */}
       <View
         style={{
           backgroundColor: colors.white,
-          borderRadius: 20,
-          padding: 16,
+          borderRadius: 18,
+          paddingHorizontal: 14,
+          paddingTop: 12,
+          paddingBottom: 12,
           borderWidth: 1,
-          borderColor: "#E6ECE8",
-          gap: 12,
+          borderColor: "#EAEFEA",
+          gap: 10,
         }}
       >
-        <Skeleton width={150} height={18} borderRadius={5} />
-        <Skeleton width="100%" height={50} borderRadius={14} />
-        <Skeleton width="100%" height={50} borderRadius={14} />
+        <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Skeleton width={14} height={14} borderRadius={4} />
+            <Skeleton width={90} height={14} borderRadius={4} />
+          </View>
+          <Skeleton width={110} height={20} borderRadius={9} />
+        </View>
+
+        <View style={{ flexDirection: "row", gap: 10 }}>
+          <View
+            style={{
+              flex: 1,
+              flexDirection: "row",
+              alignItems: "center",
+              backgroundColor: "#F8FAF8",
+              paddingVertical: 9,
+              paddingHorizontal: 10,
+              borderRadius: 13,
+              borderWidth: 1,
+              borderColor: "#EAEFEA",
+              gap: 8,
+            }}
+          >
+            <Skeleton width={30} height={30} borderRadius={8} />
+            <View style={{ flex: 1, gap: 4 }}>
+              <Skeleton width={26} height={15} borderRadius={3} />
+              <Skeleton width={68} height={10} borderRadius={3} />
+            </View>
+          </View>
+
+          <View
+            style={{
+              flex: 1,
+              flexDirection: "row",
+              alignItems: "center",
+              backgroundColor: "#F8FAF8",
+              paddingVertical: 9,
+              paddingHorizontal: 10,
+              borderRadius: 13,
+              borderWidth: 1,
+              borderColor: "#EAEFEA",
+              gap: 8,
+            }}
+          >
+            <Skeleton width={30} height={30} borderRadius={8} />
+            <View style={{ flex: 1, gap: 4 }}>
+              <Skeleton width={26} height={15} borderRadius={3} />
+              <Skeleton width={60} height={10} borderRadius={3} />
+            </View>
+          </View>
+        </View>
       </View>
+
+      {/* 2. Unified Reputation Skeleton */}
+      <RoleReputationSkeleton role="service" />
     </View>
   );
 }

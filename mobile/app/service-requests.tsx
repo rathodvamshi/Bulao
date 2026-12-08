@@ -21,10 +21,17 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
 import { api } from "../src/api/client";
 import { useAuth } from "../src/auth";
+import {
+  CACHE_TIERS,
+  queryKeys,
+  queryScopeId,
+  shouldShowSkeleton,
+} from "../src/api/queryConfig";
 import { dash } from "../src/components/provider/palette";
 import { formatDirectPhone } from "@bulao/domain";
 import { ServiceBottomNav } from "../src/components/service/ServiceBottomNav";
 import { ServiceRequestCard } from "../src/components/service/ServiceRequestCard";
+import { Skeleton, SkeletonCircle } from "../src/components/SkeletonLoader";
 import { ServiceCompletionConfirmationSheet } from "../src/components/service/ServiceCompletionConfirmationSheet";
 import { CancellationModal } from "../src/components/CancellationModal";
 import type { ServiceItem } from "../src/features/profile/types";
@@ -92,7 +99,8 @@ function getStatusBadge(status: string) {
 
 export default function ActivityTabScreen() {
   const insets = useSafeAreaInsets();
-  const { session } = useAuth();
+  const { session, user } = useAuth();
+  const scopeId = queryScopeId(user?.id || session?.userId, session?.token);
   const queryClient = useQueryClient();
   const params = useLocalSearchParams<{ tab?: string; serviceId?: string }>();
   const [activeTab, setActiveTab] = useState<RequestTab>(
@@ -127,22 +135,26 @@ export default function ActivityTabScreen() {
 
   // Fetch Current User
   const meQuery = useQuery({
-    queryKey: ["users-me", session?.token],
+    queryKey: queryKeys.me(scopeId),
     enabled: Boolean(session?.token),
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
     queryFn: () => api<{ id: string; name: string }>("/users/me"),
   });
 
   // Fetch My Services for filtering
   const myServicesQuery = useQuery({
-    queryKey: ["my-services", session?.token],
+    queryKey: queryKeys.myServices(scopeId),
     queryFn: () => api<ServiceItem[]>("/services/mine"),
     enabled: Boolean(session?.token),
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
   });
   const myServices = myServicesQuery.data || [];
 
   // Fetch Service Requests Data
   const activityQuery = useQuery({
-    queryKey: ["service-requests-interactions", session?.token],
+    queryKey: queryKeys.serviceRequestsInteractions(scopeId),
     enabled: Boolean(session?.token),
     queryFn: async () => {
       const currentUserId = meQuery.data?.id || "";
@@ -205,15 +217,21 @@ export default function ActivityTabScreen() {
 
       return { interactions: [], jobs: [] };
     },
-    staleTime: 30000,
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
   });
 
   useFocusEffect(
     useCallback(() => {
-      if (session?.token) void queryClient.invalidateQueries({ queryKey: ["activity"] });
-    }, [session?.token, queryClient]),
+      if (!session?.token) return;
+      void Promise.allSettled([
+        queryClient.refetchQueries({ queryKey: queryKeys.serviceRequestsInteractions(scopeId), stale: true }),
+        queryClient.refetchQueries({ queryKey: queryKeys.myServices(scopeId), stale: true }),
+      ]);
+    }, [queryClient, scopeId, session?.token]),
   );
-  const userId = meQuery.data?.id;
+
+  const userId = user?.id || session?.userId || meQuery.data?.id;
 
   // 1. Requested Services (Where I am the seeker / workerId)
   const requestedServices = useMemo(() => {
@@ -324,7 +342,7 @@ export default function ActivityTabScreen() {
   };
 
   const currentList = activeTab === "requested" ? requestedServices : gotRequests;
-  const isLoading = activityQuery.isLoading || meQuery.isLoading;
+  const isLoading = shouldShowSkeleton(activityQuery.isPending, activityQuery.data);
 
   return (
     <View style={styles.container}>
@@ -504,10 +522,25 @@ export default function ActivityTabScreen() {
               <Text style={styles.actionBtnPrimaryText}>Sign In Now</Text>
             </Pressable>
           </View>
-        ) : isLoading ? (
-          <View style={styles.loadingBox}>
-            <ActivityIndicator size="large" color="#047857" />
-            <Text style={styles.loadingText}>Loading requests…</Text>
+        ) : isLoading && currentList.length === 0 ? (
+          <View style={{ gap: 12 }} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+            {[0, 1, 2].map((item) => (
+              <View key={item} style={{ padding: 15, borderRadius: 20, backgroundColor: "#FFFFFF", borderWidth: 1, borderColor: "#E5ECE7", gap: 12 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                  <SkeletonCircle size={42} />
+                  <View style={{ flex: 1, gap: 7 }}>
+                    <Skeleton width="64%" height={15} borderRadius={5} />
+                    <Skeleton width="42%" height={11} borderRadius={4} />
+                  </View>
+                  <Skeleton width={72} height={23} borderRadius={12} />
+                </View>
+                <Skeleton width="90%" height={12} borderRadius={4} />
+                <View style={{ flexDirection: "row", gap: 8 }}>
+                  <Skeleton width="48%" height={38} borderRadius={11} />
+                  <Skeleton width="48%" height={38} borderRadius={11} />
+                </View>
+              </View>
+            ))}
           </View>
         ) : currentList.length === 0 ? (
           <View style={styles.emptyCard}>

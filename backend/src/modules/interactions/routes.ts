@@ -4,7 +4,7 @@ import { z } from "zod";
 import { transition, type State, formatDirectPhone, distanceKm } from "@bulao/domain";
 import type { AppEnv } from "../../config/env";
 import { ApiError, ok } from "../../middleware/errors";
-import { now, requireAuth } from "../auth/session";
+import { now, rateLimit, requireAuth } from "../auth/session";
 import { assertUnblocked } from "../trust/permissions";
 import { interactionDetail } from "./detail";
 import { dedupeLatestJobApplications } from "./normalize";
@@ -161,6 +161,8 @@ interactions.get("/", async (c) => {
       CASE WHEN i.kind='service' THEN s.pricing_model ELSE j.pay_unit END AS payUnit,
       COALESCE(i.area,j.area) AS area,
       j.starts_at AS startsAt,
+      COALESCE(j.start_time, '09:00') AS startTime,
+      COALESCE(j.end_time, '17:00') AS endTime,
       u.id AS otherId,
       u.name AS otherName,
       CASE WHEN i.status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED') AND u.suspended=0 AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.user_id=i.owner_id AND b.target_id=i.worker_id) OR (b.user_id=i.worker_id AND b.target_id=i.owner_id)) THEN u.phone ELSE NULL END AS otherPhone,
@@ -284,6 +286,7 @@ interactions.get("/completion-pending", async (c) => {
 interactions.get("/:id", interactionDetail);
 interactions.post("/:id/offline-payment", async (c) => {
   const input = z.object({ action: z.enum(["confirm", "undo"]) }).parse(await c.req.json());
+  await rateLimit(c.env.DB, `interaction-write:${c.get("userId")}`, 120, 3600);
   const row = await c.env.DB.prepare(
     "SELECT i.id,i.kind,i.status,i.owner_id,i.worker_id,p.provider_confirmed_at AS owner_payment_confirmed_at,p.customer_confirmed_at AS worker_payment_confirmed_at FROM interactions i LEFT JOIN service_offline_payments p ON p.interaction_id=i.id WHERE i.id=?",
   ).bind(c.req.param("id")).first<any>();
@@ -333,6 +336,7 @@ interactions.post("/:id/offline-payment", async (c) => {
   return ok(c, { ...result, confirmedByMe: input.action === "confirm" });
 });
 interactions.post("/:id/action", async (c) => {
+  await rateLimit(c.env.DB, `interaction-write:${c.get("userId")}`, 120, 3600);
   const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
   const rawAction = String(body.action || body.next || body.status || "").trim().toLowerCase();
   const reason = typeof body.reason === "string" ? body.reason.trim() : undefined;
@@ -396,10 +400,11 @@ interactions.post("/:id/action", async (c) => {
       throw new ApiError("INVALID_TRANSITION", 409, "There is no completion request for you to reject.");
     const safeReason = (reason || "Work is not complete yet.").slice(0, 500);
     const clearedRequest = side === "owner" ? "worker_confirmed_at" : "owner_confirmed_at";
+    const ownConfirmationColumn = side === "owner" ? "owner_confirmed_at" : "worker_confirmed_at";
     const rejected = await c.env.DB.prepare(
       `UPDATE interactions
        SET completion_rejected_at=?, completion_rejected_by=?, completion_rejection_reason=?, ${clearedRequest}=NULL
-       WHERE id=? AND status='IN_PROGRESS' AND completion_rejected_at IS NULL AND ${ownConfirmation} IS NULL AND ${clearedRequest} IS NOT NULL
+       WHERE id=? AND status='IN_PROGRESS' AND completion_rejected_at IS NULL AND ${ownConfirmationColumn} IS NULL AND ${clearedRequest} IS NOT NULL
        RETURNING id,status,completion_rejected_at AS completionRejectedAt,completion_rejected_by AS completionRejectedBy`
     ).bind(now(), uid, safeReason, row.id).first();
     if (!rejected) throw new ApiError("STATE_CHANGED", 409, "This completion request was already handled. Refresh to see the latest status.");

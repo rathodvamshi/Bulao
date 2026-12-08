@@ -32,6 +32,7 @@ export const AUTH_POLICY = Object.freeze({
   smsRetryBackoffMs: 250,
   operationLease: 30,
   sessionLifetime: 30 * 86400,
+  sessionRefreshThreshold: 15 * 86400,
 });
 
 export type OtpPurpose = "login" | "phone_change";

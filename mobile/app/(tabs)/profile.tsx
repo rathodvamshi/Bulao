@@ -1,19 +1,29 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { View, Text, StyleSheet, ScrollView, RefreshControl, Pressable } from "react-native";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Animated, View, Text, StyleSheet, ScrollView, RefreshControl, Pressable, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { api } from "../../src/api/client";
+import {
+  CACHE_TIERS,
+  queryKeys,
+  queryScopeId,
+  shouldShowSkeleton,
+} from "../../src/api/queryConfig";
 import { useAuth } from "../../src/auth";
-import { Screen, Copy, Button, Loading, Failure, colors } from "../../src/components/ui";
+import { Screen, Copy, Button, Failure, colors } from "../../src/components/ui";
+import { AppImage } from "../../src/components/AppImage";
 import { t } from "../../src/i18n/en";
+import { setTabBarHidden } from "../../src/navigation/tabBarMotion";
 
 import { CommonIdentityCard } from "../../src/features/profile/components/CommonIdentityCard";
 import { RoleSwitcher } from "../../src/features/profile/components/RoleSwitcher";
+import { ProfileRoleContainer } from "../../src/features/profile/components/ProfileRoleContainer";
 import { ProviderProfileView } from "../../src/features/profile/components/ProviderProfileView";
 import { SeekerProfileView } from "../../src/features/profile/components/SeekerProfileView";
 import { ServiceProfileView } from "../../src/features/profile/components/ServiceProfileView";
-import { ProfileSettingsSection } from "../../src/features/profile/components/ProfileSettingsSection";
+import { ProfileIdentityCardSkeleton } from "../../src/components/TabScreenSkeletons";
 import type {
   ProfileRole,
   CommonProfileData,
@@ -51,10 +61,20 @@ type ProfileDetailResponse = {
   acceptedJobs?: number;
   jobsPosted?: number;
   activeJobsPosted?: number;
-  reviews: { id?: string; stars: number; body: string; author: string; jobTitle?: string }[];
+  reviews: {
+    id?: string;
+    stars: number;
+    body: string;
+    author: string;
+    authorId?: string;
+    authorPhotoUrl?: string | null;
+    createdAt?: number;
+    jobTitle?: string;
+  }[];
 };
 
 export default function Profile() {
+  const insets = useSafeAreaInsets();
   const auth = useAuth();
   const token = auth.session?.token || null;
   const userId = auth.user?.id || auth.session?.userId || null;
@@ -63,25 +83,55 @@ export default function Profile() {
 
   // Default to provider role if opened from provider home or unspecified
   const [role, setRole] = useState<ProfileRole>(params.role || "provider");
+  const lastScrollY = useRef(0);
+  const scrollY = useRef(new Animated.Value(0)).current;
+  const compactHeaderRef = useRef(false);
+  const [compactHeaderVisible, setCompactHeaderVisible] = useState(false);
+  const handleProfileScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const nextY = Math.max(0, event.nativeEvent.contentOffset.y);
+    scrollY.setValue(nextY);
+    if (nextY > 48 && !compactHeaderRef.current) {
+      compactHeaderRef.current = true;
+      setCompactHeaderVisible(true);
+    } else if (nextY < 18 && compactHeaderRef.current) {
+      compactHeaderRef.current = false;
+      setCompactHeaderVisible(false);
+    }
+    const delta = nextY - lastScrollY.current;
+    if (delta > 12) setTabBarHidden(true);
+    else if (delta < -12 || nextY < 8) setTabBarHidden(false);
+    lastScrollY.current = nextY;
+  }, [scrollY]);
 
   // 1. Common Identity Query
   const meQuery = useQuery<CommonProfileData>({
-    queryKey: ["me", userId || token],
+    queryKey: queryKeys.me(queryScopeId(userId, token)),
     enabled: !!token,
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
+    placeholderData: (previousData) => previousData,
     queryFn: () => api<CommonProfileData>("/users/me"),
   });
 
+  const resolvedScopeId = queryScopeId(userId || meQuery.data?.id, token);
+
   // 2. Provider Stats Query
   const statsQuery = useQuery<ProviderStatsResponse>({
-    queryKey: ["provider-stats", userId, "all"],
-    enabled: !!token && !!userId,
+    queryKey: queryKeys.providerStats(resolvedScopeId, "all"),
+    enabled: !!token && !!resolvedScopeId,
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
+    placeholderData: (previousData) => previousData,
     queryFn: () => api<ProviderStatsResponse>("/jobs/provider/stats?period=all"),
   });
 
   // 3. User Reputation & Reviews Query (Role-Specific)
   const profileDetailQuery = useQuery<ProfileDetailResponse>({
-    queryKey: ["profiles", userId || meQuery.data?.id, role],
+    queryKey: queryKeys.profiles(resolvedScopeId, role),
     enabled: !!token && !!(userId || meQuery.data?.id),
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
+    placeholderData: (previousData) => previousData,
     queryFn: () =>
       api<ProfileDetailResponse>(
         `/profiles/${userId || meQuery.data!.id}?role=${encodeURIComponent(role)}`,
@@ -90,17 +140,33 @@ export default function Profile() {
 
   useFocusEffect(
     useCallback(() => {
-      const targetId = userId || meQuery.data?.id;
-      if (targetId) {
-        void client.invalidateQueries({ queryKey: ["profiles", targetId, role] });
+      lastScrollY.current = 0;
+      setTabBarHidden(false);
+      const tasks: Promise<unknown>[] = [
+        client.refetchQueries({ queryKey: queryKeys.me(resolvedScopeId), stale: true }),
+        client.refetchQueries({ queryKey: queryKeys.profiles(resolvedScopeId, role) }),
+        client.refetchQueries({ queryKey: queryKeys.myServices(resolvedScopeId), stale: true }),
+      ];
+      if (role === "provider") {
+        tasks.push(client.refetchQueries({ queryKey: queryKeys.providerStats(resolvedScopeId, "all"), stale: true }));
+      } else if (role === "service") {
+        tasks.push(
+          client.refetchQueries({ queryKey: queryKeys.serviceProviderStats(resolvedScopeId), stale: true }),
+          client.refetchQueries({ queryKey: queryKeys.serviceActivitySummary(resolvedScopeId), stale: true }),
+        );
       }
-    }, [userId, meQuery.data?.id, role, client]),
+      void Promise.allSettled(tasks);
+      return () => setTabBarHidden(false);
+    }, [client, resolvedScopeId, role]),
   );
 
   // 4. My Published Services Query
   const myServicesQuery = useQuery<ServiceItem[]>({
-    queryKey: ["my-services", token],
+    queryKey: queryKeys.myServices(resolvedScopeId),
     enabled: !!token,
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
+    placeholderData: (previousData) => previousData,
     queryFn: () => api<ServiceItem[]>("/services/mine"),
   });
 
@@ -113,14 +179,17 @@ export default function Profile() {
     completed: number;
     pendingResponses?: number;
   }>({
-    queryKey: ["service-provider-stats", token],
+    queryKey: queryKeys.serviceProviderStats(resolvedScopeId),
     enabled: !!token && role === "service",
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
+    placeholderData: (previousData) => previousData,
     queryFn: () => api("/services/provider/stats?period=all"),
   });
 
   // 6. Service Activity Interactions Query
   const serviceActivityQuery = useQuery<{ interactions?: any[] }>({
-    queryKey: ["service-activity-summary", token],
+    queryKey: queryKeys.serviceActivitySummary(resolvedScopeId),
     enabled: !!token && role === "service",
     queryFn: async () => {
       try {
@@ -141,7 +210,8 @@ export default function Profile() {
       }
       return { interactions: [] };
     },
-    staleTime: 30 * 1000,
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
   });
 
   useEffect(() => {
@@ -355,8 +425,10 @@ export default function Profile() {
             id,
             stars: r.stars,
             body: r.body || "",
-            createdAt: Date.now(),
+            createdAt: r.createdAt || Date.now(),
             authorName: r.author || "Customer",
+            authorId: r.authorId,
+            authorPhoto: r.authorPhotoUrl,
             serviceTitle: r.jobTitle || "Verified Service",
           });
         }
@@ -403,24 +475,6 @@ export default function Profile() {
     );
   }
 
-  // ── Loading ─────────────────────────────────────────────────────────────────
-  if (meQuery.isPending && !meQuery.data) {
-    return (
-      <Screen>
-        <Loading />
-      </Screen>
-    );
-  }
-
-  // ── Error ───────────────────────────────────────────────────────────────────
-  if (meQuery.isError) {
-    return (
-      <Screen>
-        <Failure error={meQuery.error} retry={() => void meQuery.refetch()} />
-      </Screen>
-    );
-  }
-
   const profileData: CommonProfileData = {
     id: meQuery.data?.id || auth.user?.id || "user",
     name: meQuery.data?.name || auth.user?.name || "User",
@@ -430,9 +484,67 @@ export default function Profile() {
     photoUrl: meQuery.data?.photoUrl || null,
     createdAt: meQuery.data?.createdAt,
   };
+  const hasProfileData = Boolean(meQuery.data || auth.user);
+
+  const compactHeaderOpacity = scrollY.interpolate({
+    inputRange: [18, 52, 88],
+    outputRange: [0, 0.45, 1],
+    extrapolate: "clamp",
+  });
+  const compactHeaderY = scrollY.interpolate({
+    inputRange: [18, 88],
+    outputRange: [-14, 0],
+    extrapolate: "clamp",
+  });
+  const expandedHeaderOpacity = scrollY.interpolate({
+    inputRange: [0, 28, 72],
+    outputRange: [1, 0.82, 0],
+    extrapolate: "clamp",
+  });
 
   return (
-    <Screen>
+    <Screen
+      onScroll={handleProfileScroll}
+      overlay={(
+        <Animated.View
+          pointerEvents={compactHeaderVisible ? "box-none" : "none"}
+          style={[
+            styles.compactHeader,
+            { top: -insets.top, minHeight: 62 + insets.top, paddingTop: insets.top + 8 },
+            { opacity: compactHeaderOpacity, transform: [{ translateY: compactHeaderY }] },
+          ]}
+        >
+          <View style={styles.compactHeaderIdentity}>
+            {profileData.photoUrl ? (
+              <AppImage
+                source={{ uri: profileData.photoUrl }}
+                style={styles.compactAvatar}
+                accessibilityLabel={`${profileData.name}'s profile photo`}
+              />
+            ) : (
+              <View style={styles.compactAvatarFallback}>
+                <Text style={styles.compactAvatarInitials}>
+                  {profileData.name.trim().split(/\s+/).filter(Boolean).map((part) => part[0]).join("").slice(0, 2).toUpperCase() || "U"}
+                </Text>
+              </View>
+            )}
+            <View style={styles.compactIdentityCopy}>
+              <Text style={styles.compactHeaderTitle}>Profile</Text>
+              <Text style={styles.compactHeaderName} numberOfLines={1}>{profileData.name}</Text>
+            </View>
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Open settings"
+            onPress={() => router.push("/settings")}
+            style={[styles.settingsButton, styles.compactSettingsButton]}
+            hitSlop={8}
+          >
+            <Ionicons name="settings-outline" size={20} color="#FFFFFF" />
+          </Pressable>
+        </Animated.View>
+      )}
+    >
       <ScrollView
         showsVerticalScrollIndicator={false}
         contentContainerStyle={styles.scrollContent}
@@ -444,92 +556,103 @@ export default function Profile() {
             tintColor={colors.green}
           />
         }
+        onScroll={handleProfileScroll}
+        scrollEventThrottle={16}
       >
         {/* ── Top Header ── */}
-        <View style={styles.header}>
+        <Animated.View style={[styles.header, { opacity: expandedHeaderOpacity }]}>
           <View>
             <Text style={styles.pageTitle}>Profile</Text>
             <Text style={styles.pageSubtitle}>
               Shared identity &amp; role credentials
             </Text>
           </View>
-          <View style={styles.verifiedBadge}>
-            <Ionicons name="shield-checkmark" size={14} color={colors.green} />
-            <Text style={styles.verifiedText}>Verified</Text>
-          </View>
-        </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Open settings"
+            onPress={() => router.push("/settings")}
+            style={styles.settingsButton}
+            hitSlop={8}
+          >
+            <Ionicons name="settings-outline" size={20} color={colors.greenDark} />
+          </Pressable>
+        </Animated.View>
 
         {/* ── 1. Unified Common Identity Card ── */}
-        <CommonIdentityCard profile={profileData} />
+        {meQuery.isError && !hasProfileData ? (
+          <View style={styles.identityError}>
+            <Failure error={meQuery.error} retry={() => void meQuery.refetch()} />
+          </View>
+        ) : hasProfileData ? (
+          <CommonIdentityCard profile={profileData} />
+        ) : (
+          <ProfileIdentityCardSkeleton />
+        )}
 
-        {/* ── 2. Role Perspective Switcher ── */}
-        <RoleSwitcher
+        {/* ── 2. Unified Role Dossier Parent Box ── */}
+        <ProfileRoleContainer
           activeRole={role}
-          onSelectRole={setRole}
-          serviceCount={myServicesQuery.data?.length || 0}
-        />
-
-        {/* ── Quick Switch Notice if Services Exist but not in Service View ── */}
-        {myServicesQuery.data &&
-          myServicesQuery.data.length > 0 &&
-          role !== "service" && (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => setRole("service")}
-              style={styles.serviceSwitchNotice}
-            >
-              <View style={styles.serviceNoticeIconCircle}>
-                <Ionicons name="flash" size={16} color="#D97706" />
-              </View>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.serviceNoticeTitle}>
-                  {myServicesQuery.data.length} Published{" "}
-                  {myServicesQuery.data.length === 1 ? "Service" : "Services"}{" "}
-                  Live
-                </Text>
-                <Text style={styles.serviceNoticeSub}>
-                  Tap to view ratings, pricing &amp; manage your service profile
-                </Text>
-              </View>
-              <Ionicons name="arrow-forward" size={16} color="#D97706" />
-            </Pressable>
+          switcher={(
+            <RoleSwitcher
+              activeRole={role}
+              onSelectRole={setRole}
+              serviceCount={myServicesQuery.data?.length || 0}
+            />
           )}
+          notice={
+            myServicesQuery.data &&
+            myServicesQuery.data.length > 0 &&
+            role !== "service" ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setRole("service")}
+                style={styles.serviceSwitchNotice}
+              >
+                <View style={styles.serviceNoticeIconCircle}>
+                  <Ionicons name="flash" size={16} color="#D97706" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.serviceNoticeTitle}>
+                    {myServicesQuery.data.length} Published{" "}
+                    {myServicesQuery.data.length === 1 ? "Service" : "Services"}{" "}
+                    Live
+                  </Text>
+                  <Text style={styles.serviceNoticeSub}>
+                    Tap to view ratings, pricing &amp; manage your service profile
+                  </Text>
+                </View>
+                <Ionicons name="arrow-forward" size={16} color="#D97706" />
+              </Pressable>
+            ) : null
+          }
+        >
+          {role === "provider" && (
+            <ProviderProfileView
+              data={providerData}
+              isOwner={true}
+              overviewLoading={shouldShowSkeleton(statsQuery.isPending, statsQuery.data)}
+              contentLoading={shouldShowSkeleton(profileDetailQuery.isPending, profileDetailQuery.data)}
+            />
+          )}
+          {role === "seeker" && (
+            <SeekerProfileView
+              data={seekerData}
+              profile={profileData}
+              isOwner={true}
+              loading={shouldShowSkeleton(profileDetailQuery.isPending, profileDetailQuery.data)}
+            />
+          )}
+          {role === "service" && (
+            <ServiceProfileView
+              data={serviceData}
+              isOwner={true}
+              loading={shouldShowSkeleton(myServicesQuery.isPending, myServicesQuery.data)}
+              error={myServicesQuery.isError && !myServicesQuery.data ? "Your service listings couldn't be loaded." : undefined}
+              onRetry={() => void myServicesQuery.refetch()}
+            />
+          )}
+        </ProfileRoleContainer>
 
-        {/* ── 3. Role-Specific Profile View ── */}
-        {role === "provider" && (
-          <>
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => router.push("/provider-profile")}
-              style={styles.providerModeBanner}
-            >
-              <View style={styles.bannerIconBox}>
-                <Ionicons name="briefcase" size={16} color="#FFFFFF" />
-              </View>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.bannerTitle}>Provider Dashboard Mode</Text>
-                <Text style={styles.bannerSubtitle}>
-                  Open full provider screen with floating navigation bar
-                </Text>
-              </View>
-              <Ionicons name="arrow-forward" size={16} color="#075B43" />
-            </Pressable>
-            <ProviderProfileView data={providerData} isOwner={true} />
-          </>
-        )}
-        {role === "seeker" && <SeekerProfileView data={seekerData} isOwner={true} />}
-        {role === "service" && (
-          <ServiceProfileView
-            data={serviceData}
-            isOwner={true}
-            loading={myServicesQuery.isPending && !myServicesQuery.data}
-            error={myServicesQuery.isError && !myServicesQuery.data ? "Your service listings couldn't be loaded." : undefined}
-            onRetry={() => void myServicesQuery.refetch()}
-          />
-        )}
-
-        {/* ── 4. Common Settings & Logout ── */}
-        <ProfileSettingsSection role={role} />
       </ScrollView>
     </Screen>
   );
@@ -544,9 +667,38 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+    minHeight: 50,
     paddingTop: 4,
     paddingBottom: 2,
   },
+  compactHeader: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    zIndex: 20,
+    minHeight: 62,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 20,
+    paddingVertical: 8,
+    backgroundColor: "#0D382F",
+    borderBottomWidth: 1,
+    borderBottomColor: "#245548",
+    shadowColor: "#061C16",
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.07,
+    shadowRadius: 7,
+    elevation: 3,
+  },
+  compactHeaderIdentity: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 9 },
+  compactIdentityCopy: { flex: 1, minWidth: 0, gap: 1 },
+  compactHeaderTitle: { fontSize: 11, fontWeight: "700", color: "#A9C9BB" },
+  compactHeaderName: { maxWidth: "100%", fontSize: 14, fontWeight: "800", color: "#FFFFFF" },
+  compactAvatar: { width: 38, height: 38, borderRadius: 19, backgroundColor: colors.greenLight, borderWidth: 1, borderColor: "#D4E7DB" },
+  compactAvatarFallback: { width: 38, height: 38, borderRadius: 19, alignItems: "center", justifyContent: "center", backgroundColor: colors.greenLight, borderWidth: 1, borderColor: "#D4E7DB" },
+  compactAvatarInitials: { fontSize: 12, fontWeight: "800", color: colors.greenDark },
   pageTitle: {
     fontSize: 28,
     fontWeight: "900",
@@ -558,21 +710,25 @@ const styles = StyleSheet.create({
     color: colors.mutedLight,
     marginTop: 2,
   },
-  verifiedBadge: {
-    flexDirection: "row",
+  settingsButton: {
+    width: 42,
+    height: 42,
+    borderRadius: 15,
     alignItems: "center",
-    gap: 5,
-    backgroundColor: colors.greenLight,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 20,
+    justifyContent: "center",
+    backgroundColor: colors.white,
     borderWidth: 1,
-    borderColor: "#D2E8DA",
+    borderColor: "#E3EAE5",
+    shadowColor: "#0D2318",
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.06,
+    shadowRadius: 5,
+    elevation: 2,
   },
-  verifiedText: {
-    fontSize: 12,
-    fontWeight: "700",
-    color: colors.green,
+  compactSettingsButton: {
+    backgroundColor: "#174A3D",
+    borderColor: "#3A6A59",
+    shadowColor: "#061C16",
   },
   heroSection: {
     alignItems: "center",
@@ -592,35 +748,6 @@ const styles = StyleSheet.create({
     fontSize: 26,
     fontWeight: "800",
     color: colors.ink,
-  },
-  providerModeBanner: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
-    backgroundColor: "#E9F8EF",
-    padding: 14,
-    borderRadius: 18,
-    borderWidth: 1,
-    borderColor: "#A7F3D0",
-    marginVertical: 4,
-  },
-  bannerIconBox: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: "#075B43",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  bannerTitle: {
-    fontSize: 14,
-    fontWeight: "800",
-    color: "#075B43",
-  },
-  bannerSubtitle: {
-    fontSize: 11,
-    color: colors.muted,
-    marginTop: 2,
   },
   serviceSwitchNotice: {
     flexDirection: "row",
@@ -650,5 +777,12 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: "#92400E",
     marginTop: 1,
+  },
+  identityError: {
+    padding: 14,
+    borderRadius: 16,
+    backgroundColor: "#FFF6F3",
+    borderWidth: 1,
+    borderColor: "#F1D7CF",
   },
 });

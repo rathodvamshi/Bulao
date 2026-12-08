@@ -37,9 +37,25 @@ export async function hash(value: string) {
   return toHex(await crypto.subtle.digest("SHA-256", textEncoder.encode(value)));
 }
 
+export async function timingSafeEqualStrings(a: string, b: string): Promise<boolean> {
+  const [hashA, hashB] = await Promise.all([
+    crypto.subtle.digest("SHA-256", textEncoder.encode(a)),
+    crypto.subtle.digest("SHA-256", textEncoder.encode(b)),
+  ]);
+  const bytesA = new Uint8Array(hashA);
+  const bytesB = new Uint8Array(hashB);
+  let diff = 0;
+  for (let i = 0; i < bytesA.length; i++) {
+    diff |= bytesA[i]! ^ bytesB[i]!;
+  }
+  return diff === 0;
+}
+
 export async function identify(db: D1Database, header?: string) {
   if (!header?.startsWith("Bearer ")) return null;
-  return findActiveSession(db, await hash(header.slice(7)), now());
+  const token = header.slice(7).trim();
+  if (!token || token.length > 256) return null;
+  return findActiveSession(db, await hash(token), now());
 }
 
 export const requireAuth = createMiddleware<AppEnv>(async (c, next) => {
@@ -173,13 +189,26 @@ export async function rateLimit(
   limit: number,
   windowSeconds: number,
 ) {
-  const bucket = Math.floor(now() / windowSeconds);
-  const row = await db
-    .prepare(
-      "INSERT INTO rate_limits (key,bucket,count) VALUES (?,?,1) ON CONFLICT(key,bucket) DO UPDATE SET count=count+1 RETURNING count",
-    )
-    .bind(key, bucket)
-    .first<{ count: number }>();
+  const ts = now();
+  const bucket = Math.floor(ts / windowSeconds);
+  const expiresAt = ts + windowSeconds * 2;
+  let row: { count: number } | null;
+  try {
+    row = await db
+      .prepare(
+        "INSERT INTO rate_limits (key,bucket,count,expires_at) VALUES (?,?,1,?) ON CONFLICT(key,bucket) DO UPDATE SET count=count+1, expires_at=excluded.expires_at RETURNING count",
+      )
+      .bind(key, bucket, expiresAt)
+      .first<{ count: number }>();
+  } catch (error) {
+    if (!/no such column:\s*expires_at|has no column named\s*expires_at/i.test(String((error as Error)?.message ?? error))) throw error;
+    row = await db
+      .prepare(
+        "INSERT INTO rate_limits (key,bucket,count) VALUES (?,?,1) ON CONFLICT(key,bucket) DO UPDATE SET count=count+1 RETURNING count",
+      )
+      .bind(key, bucket)
+      .first<{ count: number }>();
+  }
   if (!row || row.count > limit)
     throw new ApiError("RATE_LIMITED", 429, "Please wait before trying again.");
 }

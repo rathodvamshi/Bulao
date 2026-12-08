@@ -15,6 +15,7 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useQuery } from "@tanstack/react-query";
 import Ionicons from "@expo/vector-icons/Ionicons";
+import { CACHE_TIERS, queryKeys } from "../../src/api/queryConfig";
 import {
   PostWorkHeader,
   StageProgressIndicator,
@@ -68,6 +69,7 @@ export default function PostWorkCategoryScreen() {
     categoryName,
     roleName,
     editingJobId,
+    repostedFromJobId,
   } = usePostWorkStore();
 
   const params = useLocalSearchParams<{
@@ -113,16 +115,17 @@ export default function PostWorkCategoryScreen() {
   const [customCategoryName, setCustomCategoryName] = useState("");
 
   const { data: catalog, isLoading, isError, error, refetch: refetchCatalog } = useQuery<CatalogResponse>({
-    queryKey: ["categories"],
+    queryKey: queryKeys.categories(),
     queryFn: () => api<CatalogResponse>("/categories"),
-    staleTime: 0,
+    staleTime: CACHE_TIERS.static.staleTime,
+    gcTime: CACHE_TIERS.static.gcTime,
   });
 
   useEffect(() => {
-    if (!editingJobId && params.preserveDraft !== "1") {
+    if (!editingJobId && !repostedFromJobId && params.preserveDraft !== "1") {
       resetFlow();
     }
-  }, [editingJobId, params.preserveDraft]);
+  }, [editingJobId, repostedFromJobId, params.preserveDraft]);
 
   // Synchronize stage param if requested externally
   useEffect(() => {
@@ -181,13 +184,7 @@ export default function PostWorkCategoryScreen() {
       .trim()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-|-$/g, "") || "custom";
-    const categoryId = `other-${slug}`;
-    try {
-      await api("/categories", {
-        method: "POST",
-        body: JSON.stringify({ id: categoryId, name: sanitizedName, icon: "📋", kind: "job" }),
-      });
-    } catch {}
+    const categoryId = `other-${slug}`.slice(0, 64);
     setCategory(categoryId, sanitizedName);
     setRoles([]);
     setSearchQuery("");
@@ -205,17 +202,10 @@ export default function PostWorkCategoryScreen() {
   };
 
   const handleSaveCustomRole = async (sanitizedName: string) => {
-    const cleanId = sanitizedName.toLowerCase().trim().replace(/[^a-z0-9-_]/g, "-");
+    const cleanId = (sanitizedName.toLowerCase().trim().replace(/[^a-z0-9-_]/g, "-") || "custom-role").slice(0, 64);
     setCustomRoleName(sanitizedName);
     setRole(cleanId, sanitizedName);
     setShowCustomRoleModal(false);
-    try {
-      await api("/roles", {
-        method: "POST",
-        body: JSON.stringify({ id: cleanId, categoryId: category || "general", name: sanitizedName, icon: "💼" }),
-      });
-      refetchCatalog();
-    } catch {}
   };
 
   const isStage1Valid = Boolean(category);
@@ -403,10 +393,11 @@ export default function PostWorkCategoryScreen() {
 
   const handleConfirmExit = () => {
     const targetId = editingJobId;
+    const repostSourceId = repostedFromJobId;
     setShowExitModal(false);
     resetFlow();
-    if (targetId) {
-      router.replace(`/jobs/${targetId}`);
+    if (targetId || repostSourceId) {
+      router.replace(`/jobs/${targetId || repostSourceId}`);
     } else {
       router.replace("/provider-home");
     }
@@ -455,7 +446,7 @@ export default function PostWorkCategoryScreen() {
             showsVerticalScrollIndicator={false}
             keyboardShouldPersistTaps="handled"
           >
-            {isLoading ? (
+            {isLoading && !catalog ? (
               <View style={styles.loadingContainer}>
                 <ActivityIndicator size="large" color="#03402D" />
                 <Text style={styles.loadingText}>Loading...</Text>
@@ -505,26 +496,15 @@ export default function PostWorkCategoryScreen() {
                         accessibilityState={{ selected: isSelected }}
                         accessibilityLabel={cat.name}
                       >
-                        <View style={[styles.iconBox, isSelected && styles.iconBoxActive]}>
-                          <Ionicons
-                            name={cat.icon}
-                            size={26}
-                            color={isSelected ? "#FFFFFF" : "#03402D"}
-                          />
+                        <View style={styles.itemCardTop}>
+                          <View style={[styles.iconBox, isSelected && styles.iconBoxActive]}>
+                            <Ionicons name={cat.icon} size={22} color={isSelected ? "#FFFFFF" : "#03402D"} />
+                          </View>
+                          <View style={[styles.selectionCircle, isSelected && styles.selectionCircleActive]}>
+                            {isSelected && <Ionicons name="checkmark" size={14} color="#FFFFFF" />}
+                          </View>
                         </View>
-
-                        <Text style={[styles.itemTitle, isSelected && styles.itemTitleActive]}>
-                          {cat.name}
-                        </Text>
-
-                        <View
-                          style={[
-                            styles.selectionCircle,
-                            isSelected && styles.selectionCircleActive,
-                          ]}
-                        >
-                          {isSelected && <Ionicons name="checkmark" size={14} color="#FFFFFF" />}
-                        </View>
+                        <Text style={[styles.itemTitle, isSelected && styles.itemTitleActive]}>{cat.name}</Text>
                       </Pressable>
                     );
                   })}
@@ -586,26 +566,15 @@ export default function PostWorkCategoryScreen() {
                       accessibilityState={{ selected: isSelected }}
                       accessibilityLabel={sub.name}
                     >
-                      <View style={[styles.iconBox, isSelected && styles.iconBoxActive]}>
-                        <Ionicons
-                          name={sub.icon}
-                          size={24}
-                          color={isSelected ? "#FFFFFF" : "#03402D"}
-                        />
+                      <View style={styles.itemCardTop}>
+                        <View style={[styles.iconBox, isSelected && styles.iconBoxActive]}>
+                          <Ionicons name={sub.icon} size={22} color={isSelected ? "#FFFFFF" : "#03402D"} />
+                        </View>
+                        <View style={[styles.selectionCircle, isSelected && styles.selectionCircleActive]}>
+                          {isSelected && <Ionicons name="checkmark" size={14} color="#FFFFFF" />}
+                        </View>
                       </View>
-
-                      <Text style={[styles.itemTitle, isSelected && styles.itemTitleActive]}>
-                        {sub.name}
-                      </Text>
-
-                      <View
-                        style={[
-                          styles.selectionCircle,
-                          isSelected && styles.selectionCircleActive,
-                        ]}
-                      >
-                        {isSelected && <Ionicons name="checkmark" size={14} color="#FFFFFF" />}
-                      </View>
+                      <Text style={[styles.itemTitle, isSelected && styles.itemTitleActive]}>{sub.name}</Text>
                     </Pressable>
                   );
                 })}
@@ -613,9 +582,7 @@ export default function PostWorkCategoryScreen() {
                 {/* Custom Role Option */}
                 {isOtherRoleSelected && customRoleName ? (
                   <View style={[styles.itemCard, styles.itemCardActive]}>
-                    <View style={[styles.iconBox, styles.iconBoxActive]}>
-                      <Ionicons name="sparkles" size={22} color="#FFFFFF" />
-                    </View>
+                    <View style={styles.itemCardTop}><View style={[styles.iconBox, styles.iconBoxActive]}><Ionicons name="sparkles" size={22} color="#FFFFFF" /></View></View>
                     <Text style={[styles.itemTitle, styles.itemTitleActive]}>
                       {customRoleName}
                     </Text>
@@ -633,9 +600,7 @@ export default function PostWorkCategoryScreen() {
                     accessibilityRole="button"
                     accessibilityLabel="Add a custom service"
                   >
-                    <View style={[styles.iconBox, styles.customIconBox]}>
-                      <Ionicons name="add-circle-outline" size={20} color="#03402D" />
-                    </View>
+                    <View style={styles.itemCardTop}><View style={[styles.iconBox, styles.customIconBox]}><Ionicons name="add-circle-outline" size={22} color="#03402D" /></View></View>
                     <Text style={styles.customPromptTitle}>
                       Can't find your service? Add custom
                     </Text>
@@ -677,7 +642,7 @@ export default function PostWorkCategoryScreen() {
     <SafeAreaView style={styles.container} edges={["top"]}>
       {/* ── 1. Top Header (Completely stationary, compact, centered title) ── */}
       <PostWorkHeader
-        title={editingJobId ? "Edit Job" : "Job Details"}
+        title={editingJobId ? "Edit Job" : repostedFromJobId ? "Repost Job" : "Job Details"}
         onExit={() => setShowExitModal(true)}
       />
 
@@ -710,7 +675,7 @@ export default function PostWorkCategoryScreen() {
         nextDisabled={isNextDisabled}
         isTransitioning={isTransitioning}
         loading={isPosting}
-        nextLabel={currentStage === 7 ? (editingJobId ? "Update Job" : "Post Work") : "Next"}
+        nextLabel={currentStage === 7 ? (editingJobId ? "Update Job" : repostedFromJobId ? "Publish Repost" : "Post Work") : "Next"}
         backLabel={currentStage === 1 ? "Exit" : "Back"}
       />
 
@@ -818,17 +783,31 @@ const styles = StyleSheet.create({
     padding: 0,
   },
   itemsList: {
-    gap: 10,
+    width: "100%",
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "space-between",
+    columnGap: 10,
+    rowGap: 10,
   },
   itemCard: {
-    flexDirection: "row",
-    alignItems: "center",
-    padding: 14,
-    borderRadius: 14,
+    width: "48%",
+    minHeight: 112,
+    flexDirection: "column",
+    alignItems: "stretch",
+    justifyContent: "flex-start",
+    padding: 12,
+    borderRadius: 16,
     backgroundColor: "#FFFFFF",
     borderWidth: 1,
     borderColor: "#E2E8F0",
-    gap: 12,
+    gap: 10,
+  },
+  itemCardTop: {
+    width: "100%",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
   },
   itemCardActive: {
     borderColor: "#03402D",
@@ -836,8 +815,8 @@ const styles = StyleSheet.create({
     borderWidth: 1.5,
   },
   iconBox: {
-    width: 44,
-    height: 44,
+    width: 38,
+    height: 38,
     borderRadius: 12,
     backgroundColor: "#F1F5F9",
     alignItems: "center",
@@ -847,10 +826,13 @@ const styles = StyleSheet.create({
     backgroundColor: "#03402D",
   },
   itemTitle: {
-    flex: 1,
-    fontSize: 15,
+    width: "100%",
+    flexShrink: 1,
+    fontSize: 14,
+    lineHeight: 19,
     fontWeight: "700",
     color: "#0F172A",
+    flexWrap: "wrap",
   },
   itemTitleActive: {
     color: "#03402D",
@@ -878,8 +860,10 @@ const styles = StyleSheet.create({
     backgroundColor: "#E2E8F0",
   },
   customPromptTitle: {
-    flex: 1,
-    fontSize: 13.5,
+    width: "100%",
+    flexShrink: 1,
+    fontSize: 13,
+    lineHeight: 18,
     fontWeight: "600",
     color: "#475569",
   },

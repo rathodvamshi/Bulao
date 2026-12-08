@@ -1,21 +1,30 @@
-import { useCallback, useState } from 'react';
-import { StyleSheet, View, RefreshControl, Platform, Vibration, useWindowDimensions } from 'react-native';
+import { useCallback, useEffect, useState } from 'react';
+import { StyleSheet, View, RefreshControl, Platform, Vibration } from 'react-native';
+import { LinearGradient } from 'expo-linear-gradient';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { router } from 'expo-router';
-import { Screen } from '../../src/components/ui';
+import { useQueryClient } from '@tanstack/react-query';
+import { Screen, colors } from '../../src/components/ui';
 import { t } from '../../src/i18n/en';
+import { useAuth } from '../../src/auth';
+import {
+  prefetchCategories,
+  prefetchFindWork,
+  prefetchProviderHome,
+  prefetchServiceSearch,
+} from '../../src/api/queryConfig';
 import { useLocation } from '../../src/store/location';
 import { BulaoWordmark } from '../../src/components/BulaoWordmark';
 import { AppPressable } from '../../src/components/AppPressable';
 import { AppText as Text } from '../../src/components/AppText';
-import { useAuth } from '../../src/auth';
+import { warmStoryManifests } from '../../src/utils/storyImageLoading';
 
 const actions = [
   {
     title: 'findWork',
     hint: 'Look for a job near you',
     icon: 'briefcase-outline',
-    tint: '#E4F1E9',
+    tint: '#EEF7EF',
     iconColor: '#176342',
     path: '/find-work',
   },
@@ -23,7 +32,7 @@ const actions = [
     title: 'hire',
     hint: 'Find a person to do your work',
     icon: 'people-outline',
-    tint: '#F7EDDE',
+    tint: '#EEF7EF',
     iconColor: '#90632D',
     path: '/provider-home',
   },
@@ -31,18 +40,43 @@ const actions = [
     title: 'findService',
     hint: 'Find help for a task',
     icon: 'construct-outline',
-    tint: '#E7F0F0',
+    tint: '#EEF7EF',
     iconColor: '#397277',
     path: '/find-service',
   },
 ] as const;
 
 export default function Home() {
-  const { width } = useWindowDimensions();
-  const auth = useAuth();
+  const { session, user } = useAuth();
+  const queryClient = useQueryClient();
+  const userId = user?.id || session?.userId || null;
+  const token = session?.token || null;
   const location = useLocation((state) => state.location);
-  const areaName = location?.area;
+  const areaName = location?.area?.split(',').map((part) => part.trim()).find(Boolean) || '';
   const [refreshing, setRefreshing] = useState(false);
+
+  const warmDestination = useCallback(
+    (title: (typeof actions)[number]['title']) => {
+      if (title === 'findWork') {
+        prefetchFindWork(queryClient, { userId, token, location });
+      } else if (title === 'hire') {
+        prefetchProviderHome(queryClient, { userId, token });
+      } else if (title === 'findService') {
+        prefetchServiceSearch(queryClient, location);
+      }
+    },
+    [location, queryClient, token, userId],
+  );
+
+  useEffect(() => {
+    // Non-blocking background pre-warming of story collections and static catalogs
+    const timer = setTimeout(() => {
+      void warmStoryManifests();
+      prefetchCategories(queryClient);
+      prefetchFindWork(queryClient, { userId, token, location });
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [location, queryClient, token, userId]);
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -55,6 +89,7 @@ export default function Home() {
 
   return (
     <Screen
+      backgroundColor={colors.oatMilk}
       refreshControl={
         <RefreshControl
           refreshing={refreshing}
@@ -66,10 +101,11 @@ export default function Home() {
     >
       <View style={styles.content}>
         <View style={styles.header}>
+          <BulaoWordmark size={26} color="#0D3B27" />
           <AppPressable
             accessibilityRole="button"
-            accessibilityLabel={t('location')}
-            accessibilityHint="Opens location selector"
+            accessibilityLabel={areaName || 'Choose area'}
+            accessibilityHint="Change your area"
             onPress={() => useLocation.getState().setLocationSheetVisible(true)}
             style={styles.locationButton}
           >
@@ -77,35 +113,37 @@ export default function Home() {
               <Ionicons name="location-outline" size={15} color="#176342" />
             </View>
             <Text style={styles.locationText} numberOfLines={1}>
-              {areaName || t('location')}
+              {areaName || 'Choose area'}
             </Text>
             <Ionicons name="chevron-down" size={14} color="#52705E" />
           </AppPressable>
 
-          <View style={styles.headerRight}>
-            <AppPressable
-              accessibilityRole="button"
-              accessibilityLabel="Notifications"
-              accessibilityHint="Opens notification screen"
-              onPress={() => router.push('/notifications')}
-              style={styles.iconButton}
-            >
-              <Ionicons name="notifications-outline" size={20} color="#173627" />
-            </AppPressable>
-          </View>
         </View>
 
         <View style={styles.hero}>
-          <View style={styles.brandRow}>
-            <BulaoWordmark size={26} color="#0D3B27" />
-            <View style={styles.brandBadge}>
-              <Text style={styles.brandBadgeText}>LOCAL WORK</Text>
+          <LinearGradient
+            pointerEvents="none"
+            colors={['#0D382F', '#155542']}
+            start={{ x: 0, y: 0 }}
+            end={{ x: 1, y: 1 }}
+            style={styles.heroGradient}
+          />
+          <View pointerEvents="none" style={styles.heroGlow} />
+          <View style={styles.heroCopy}>
+            <View style={styles.heroTag}>
+              <Text style={styles.heroTagText}>NEAR YOU</Text>
+            </View>
+            <Text style={styles.heroTitle}>Find what you need.</Text>
+            <Text style={styles.heroSubtitle} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.85}>
+              Work, people and services nearby.
+            </Text>
+          </View>
+          <View style={styles.heroMark}>
+            <Ionicons name="briefcase" size={23} color="#103F34" />
+            <View style={styles.heroPin}>
+              <Ionicons name="location-sharp" size={10} color="#FFFFFF" />
             </View>
           </View>
-          <Text style={styles.heroTitle}>Local work, solved together</Text>
-          <Text style={styles.heroSubtitle}>
-            Connect with verified local workers and employers in your neighborhood.
-          </Text>
         </View>
 
         <View style={styles.actionsList}>
@@ -115,7 +153,11 @@ export default function Home() {
               accessibilityRole="button"
               accessibilityLabel={t(action.title)}
               accessibilityHint={action.hint}
-              onPress={() => router.push(action.path as any)}
+              onPressIn={() => warmDestination(action.title)}
+              onPress={() => {
+                warmDestination(action.title);
+                router.push(action.path as any);
+              }}
               style={({ pressed }) => [
                 styles.actionCard,
                 pressed && styles.actionCardPressed,
@@ -140,7 +182,7 @@ export default function Home() {
 }
 
 const styles = StyleSheet.create({
-  content: { gap: 22, marginTop: -4, paddingBottom: 8 },
+  content: { gap: 16, marginTop: -4, paddingBottom: 8 },
   header: {
     minHeight: 48,
     flexDirection: 'row',
@@ -149,7 +191,9 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   locationButton: {
-    maxWidth: '64%',
+    maxWidth: '68%',
+    flexShrink: 1,
+    marginLeft: 'auto',
     minHeight: 44,
     flexDirection: 'row',
     alignItems: 'center',
@@ -159,94 +203,123 @@ const styles = StyleSheet.create({
     borderRadius: 22,
     backgroundColor: '#FFFFFF',
     borderWidth: 1,
-    borderColor: '#E1E9E3',
+    borderColor: '#E2E8DF',
   },
   locationIcon: {
     width: 29,
     height: 29,
     borderRadius: 15,
-    backgroundColor: '#E4F1E9',
+    backgroundColor: '#EEF7EF',
     alignItems: 'center',
     justifyContent: 'center',
   },
   locationText: {
     fontSize: 13,
     fontWeight: '700',
-    color: '#153928',
+    color: '#0F172A',
     flexShrink: 1,
   },
-  headerRight: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  iconButton: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: '#FFFFFF',
-    borderWidth: 1,
-    borderColor: '#E1E9E3',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   hero: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 20,
-    padding: 20,
-    borderWidth: 1,
-    borderColor: '#E4EBE6',
-    gap: 8,
-  },
-  brandRow: {
+    minHeight: 92,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 10,
+    gap: 12,
+    paddingHorizontal: 17,
+    paddingVertical: 12,
+    borderRadius: 24,
+    backgroundColor: '#103F34',
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: '#1C5949',
   },
-  brandBadge: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 8,
-    backgroundColor: '#E7F2EB',
+  heroGradient: {
+    ...StyleSheet.absoluteFillObject,
+    borderRadius: 24,
   },
-  brandBadgeText: {
-    fontSize: 10,
+  heroGlow: {
+    position: 'absolute',
+    width: 108,
+    height: 108,
+    borderRadius: 54,
+    right: -34,
+    top: -46,
+    backgroundColor: 'rgba(216,233,162,0.08)',
+  },
+  heroCopy: { flex: 1, minWidth: 0, gap: 3 },
+  heroTag: {
+    alignSelf: 'flex-start',
+    paddingVertical: 2,
+    transform: [{ translateY: -6 }],
+  },
+  heroTagText: {
+    color: '#D8E9A2',
+    fontSize: 8,
     fontWeight: '800',
-    color: '#155739',
-    letterSpacing: 0.5,
+    letterSpacing: 0.9,
   },
   heroTitle: {
-    fontSize: 20,
+    fontSize: 18,
     fontWeight: '800',
-    color: '#0E291C',
-    lineHeight: 26,
-    letterSpacing: -0.3,
+    color: '#FFFFFF',
+    lineHeight: 22,
+    letterSpacing: -0.35,
+    transform: [{ translateY: -4 }],
   },
   heroSubtitle: {
-    fontSize: 13,
-    color: '#4E6B5D',
-    lineHeight: 18,
+    fontSize: 11.5,
+    color: '#D1E2D9',
+    lineHeight: 15,
+    maxWidth: 250,
+  },
+  heroMark: {
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#D8E9A2',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.72)',
+    zIndex: 1,
+    shadowColor: '#D8E9A2',
+    shadowOpacity: 0.16,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 2,
+  },
+  heroPin: {
+    position: 'absolute',
+    right: -3,
+    bottom: -2,
+    width: 19,
+    height: 19,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#176342',
+    borderWidth: 2,
+    borderColor: '#D8E9A2',
   },
   actionsList: {
-    gap: 12,
+    gap: 10,
   },
   actionCard: {
     flexDirection: 'row',
     alignItems: 'center',
     backgroundColor: '#FFFFFF',
-    borderRadius: 18,
-    padding: 16,
-    gap: 14,
+    borderRadius: 20,
+    padding: 14,
+    gap: 12,
     borderWidth: 1,
-    borderColor: '#E4ECE7',
+    borderColor: '#E4ECE5',
   },
   actionCardPressed: {
-    backgroundColor: '#F7FAF8',
+    backgroundColor: '#EEF7EF',
   },
   actionIcon: {
-    width: 50,
-    height: 50,
+    width: 46,
+    height: 46,
     borderRadius: 16,
     alignItems: 'center',
     justifyContent: 'center',
@@ -258,17 +331,17 @@ const styles = StyleSheet.create({
   actionTitle: {
     fontSize: 16,
     fontWeight: '800',
-    color: '#113324',
+    color: '#0F172A',
   },
   actionHint: {
     fontSize: 12,
-    color: '#557264',
+    color: '#475569',
   },
   arrowCircle: {
     width: 32,
     height: 32,
     borderRadius: 16,
-    backgroundColor: '#EBF4EF',
+    backgroundColor: '#EEF7EF',
     alignItems: 'center',
     justifyContent: 'center',
   },

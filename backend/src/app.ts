@@ -4,17 +4,17 @@ import { bodyLimit } from "hono/body-limit";
 import { ZodError, z } from "zod";
 import { drizzle } from "drizzle-orm/d1";
 import { eq } from "drizzle-orm";
-import { formatDirectPhone } from "@bulao/domain";
+import { formatDirectPhone, tenDigitPhone } from "@bulao/domain";
 import type { AppEnv } from "./config/env";
 import { users, categories, roles } from "./db/schema";
 import { ApiError, ok } from "./middleware/errors";
 import { auth } from "./modules/auth/routes";
-import { requireAuth, now as authNow } from "./modules/auth/session";
+import { requireAuth, rateLimit, now as authNow } from "./modules/auth/session";
 import { handleDeliveryWebhook, requestOtp, verifyOtp } from "./modules/auth/otpService";
 import { installationIdSchema, otpSchema, phoneSchema } from "./modules/auth/policy";
-import { cleanupExpiredOtpRecords, updateUserPhone } from "./modules/auth/repository";
+import { areSamePhoneNumber, cleanupExpiredOtpRecords, findPhoneOwners, updateUserPhone } from "./modules/auth/repository";
 import { jobRoutes } from "./modules/jobs/routes";
-import { savedPlacesRoutes } from "./modules/locations/saved-places";
+import { renderJobSharePage } from "./modules/jobs/share";
 import { services, requests } from "./modules/services/routes";
 import { marketplace } from "./modules/services/marketplace";
 import { interactions } from "./modules/interactions/routes";
@@ -53,7 +53,7 @@ app.use(
   cors({
     origin: (origin, c) => (origin === c.env.ALLOWED_ORIGIN ? origin : ""),
     allowHeaders: ["Content-Type", "Authorization"],
-    allowMethods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     exposeHeaders: ["X-Request-Id", "Retry-After"],
   }),
 );
@@ -66,6 +66,16 @@ app.use(
     },
   }),
 );
+app.get("/share/jobs/:id", (c) => {
+  const id = c.req.param("id");
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
+    return c.text("Job link not found.", 404);
+  }
+  return c.html(renderJobSharePage(id), 200, {
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+  });
+});
 app.onError((error, c) => {
   const isZod =
     error instanceof ZodError ||
@@ -192,40 +202,111 @@ app.route("/api/v1/images", images);
 app.route("/api/v1/stories", stories);
 app.route("/api/v1/assets", appAssets);
 app.route("/api/v1/profiles", profiles);
+const CATALOG_CACHE_KEY = "https://bulao-cache.invalid/api/v1/categories";
+
+function isAdminUser(env: AppEnv["Bindings"], userId: string): boolean {
+  return Boolean(
+    env.ADMIN_USER_IDS
+      ?.split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .includes(userId),
+  );
+}
+
+async function invalidateCatalogCache() {
+  try {
+    const cache = typeof caches !== "undefined" ? (caches as unknown as { default?: Cache }).default : undefined;
+    if (cache) await cache.delete(new Request(CATALOG_CACHE_KEY));
+  } catch {
+    // Non-fatal in test runtimes without Cloudflare Cache API
+  }
+}
+
 app.get("/api/v1/categories", async (c) => {
+  const cache = typeof caches !== "undefined" ? (caches as unknown as { default?: Cache }).default : undefined;
+  const cacheKey = new Request(CATALOG_CACHE_KEY);
+  if (cache) {
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      return new Response(cached.body, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=UTF-8",
+          "Cache-Control": "public, max-age=60, s-maxage=300",
+          "X-Request-Id": c.get("requestId"),
+          "X-Cache": "HIT",
+        },
+      });
+    }
+  }
   const db = drizzle(c.env.DB);
   const [categoryRows, roleRows] = await Promise.all([
     db.select().from(categories),
     db.select().from(roles),
   ]);
-  c.header("Cache-Control", "no-cache, no-store, must-revalidate");
-  return ok(c, {
-    categories: categoryRows,
-    roles: roleRows,
-    locations: [],
-    version: Date.now(),
+  const payload = JSON.stringify({
+    success: true,
+    data: {
+      categories: categoryRows,
+      roles: roleRows,
+      locations: [],
+      version: Math.floor(Date.now() / 60000),
+    },
+    error: null,
+    requestId: c.get("requestId"),
+  });
+  if (cache) {
+    const cacheResponse = new Response(payload, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=UTF-8",
+        "Cache-Control": "public, max-age=60, s-maxage=300",
+      },
+    });
+    try {
+      c.executionCtx.waitUntil(cache.put(cacheKey, cacheResponse.clone()));
+    } catch {
+      await cache.put(cacheKey, cacheResponse);
+    }
+  }
+  return new Response(payload, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=UTF-8",
+      "Cache-Control": "public, max-age=60, s-maxage=300",
+      "X-Request-Id": c.get("requestId"),
+      "X-Cache": "MISS",
+    },
   });
 });
 
-app.post("/api/v1/categories", async (c) => {
+app.post("/api/v1/categories", requireAuth, async (c) => {
+  if (!isAdminUser(c.env, c.get("userId")))
+    throw new ApiError("UNAUTHORIZED", 403);
+  await rateLimit(c.env.DB, `catalog-write:${c.get("userId")}`, 20, 3600);
   const body = await c.req.json().catch(() => ({}));
-  const id = String(body.id || "").toLowerCase().trim().replace(/[^a-z0-9-_]/g, "-");
-  const name = String(body.name || "").trim();
-  const icon = String(body.icon || "📋").trim();
+  const id = String(body.id || "").toLowerCase().trim().replace(/[^a-z0-9-_]/g, "-").slice(0, 64);
+  const name = String(body.name || "").trim().slice(0, 80);
+  const icon = String(body.icon || "📋").trim().slice(0, 16);
   const kind = body.kind === "service" ? "service" : "job";
-  if (!id || !name) throw new ApiError("VALIDATION_ERROR", 400, "Category id and name are required");
+  if (!id || !name || name.length < 2) throw new ApiError("VALIDATION_ERROR", 400, "Category id and name are required");
   const db = drizzle(c.env.DB);
   await db.insert(categories).values({ id, name, icon, kind }).onConflictDoNothing();
+  await invalidateCatalogCache();
   return ok(c, { id, name, icon, kind });
 });
 
-app.post("/api/v1/roles", async (c) => {
+app.post("/api/v1/roles", requireAuth, async (c) => {
+  if (!isAdminUser(c.env, c.get("userId")))
+    throw new ApiError("UNAUTHORIZED", 403);
+  await rateLimit(c.env.DB, `catalog-write:${c.get("userId")}`, 20, 3600);
   const body = await c.req.json().catch(() => ({}));
-  const id = String(body.id || "").toLowerCase().trim().replace(/[^a-z0-9-_]/g, "-");
-  const categoryId = String(body.categoryId || "").toLowerCase().trim();
-  const name = String(body.name || "").trim();
-  const icon = String(body.icon || "💼").trim();
-  if (!id || !categoryId || !name) throw new ApiError("VALIDATION_ERROR", 400, "Role id, categoryId, and name are required");
+  const id = String(body.id || "").toLowerCase().trim().replace(/[^a-z0-9-_]/g, "-").slice(0, 64);
+  const categoryId = String(body.categoryId || "").toLowerCase().trim().replace(/[^a-z0-9-_]/g, "-").slice(0, 64);
+  const name = String(body.name || "").trim().slice(0, 80);
+  const icon = String(body.icon || "💼").trim().slice(0, 16);
+  if (!id || !categoryId || !name || name.length < 2) throw new ApiError("VALIDATION_ERROR", 400, "Role id, categoryId, and name are required");
   const db = drizzle(c.env.DB);
   // Ensure category exists first
   const existingCat = await db.select().from(categories).where(eq(categories.id, categoryId)).get();
@@ -234,6 +315,7 @@ app.post("/api/v1/roles", async (c) => {
     await db.insert(categories).values({ id: categoryId, name: catName, icon: "📋", kind: "job" }).onConflictDoNothing();
   }
   await db.insert(roles).values({ id, categoryId, name, icon }).onConflictDoNothing();
+  await invalidateCatalogCache();
   return ok(c, { id, categoryId, name, icon });
 });
 
@@ -752,6 +834,7 @@ app.get("/api/v1/users/me", requireAuth, async (c) => {
   return ok(c, user);
 });
 app.patch("/api/v1/users/me", requireAuth, async (c) => {
+  await rateLimit(c.env.DB, `profile-write:${c.get("userId")}`, 60, 3600);
   const input = z
     .object({
       name: z
@@ -785,18 +868,18 @@ app.post("/api/v1/users/phone/send-otp", requireAuth, async (c) => {
   const ip = c.req.header("CF-Connecting-IP");
   if (!ip) throw new ApiError("PROVIDER_UNAVAILABLE", 503, "Phone verification is temporarily unavailable.");
 
-  const digits = input.newPhone.replace(/^\+91/, "");
   const currentUser = await c.env.DB.prepare("SELECT phone FROM users WHERE id=?")
     .bind(userId)
     .first<{ phone: string }>();
-  if (currentUser?.phone === input.newPhone || currentUser?.phone === digits || currentUser?.phone === `91${digits}`) {
+  if (currentUser && areSamePhoneNumber(currentUser.phone, input.newPhone)) {
     throw new ApiError("SAME_PHONE", 400, "This is already your current mobile number.");
   }
 
-  const existing = await c.env.DB.prepare("SELECT id FROM users WHERE phone IN (?, ?, ?) AND id!=? AND suspended=0")
-    .bind(input.newPhone, digits, `91${digits}`, userId)
-    .first();
-  if (existing) {
+  const existingOwners = await findPhoneOwners(c.env.DB, input.newPhone, userId);
+  if (existingOwners.length > 1) {
+    throw new ApiError("PHONE_ACCOUNT_CONFLICT", 409, "This number is linked to multiple older accounts. Please contact support so we can safely restore the correct account.");
+  }
+  if (existingOwners.length > 0) {
     throw new ApiError("PHONE_IN_USE", 400, "This mobile number is already linked to another Bulao account.");
   }
 
@@ -930,7 +1013,7 @@ app.get("/api/v1/activity", requireAuth, async (c) => {
   return ok(c, { interactions: sanitizedInteractions, jobs: owned.results });
 });
 app.get("/api/v1/admin/usage", requireAuth, async (c) => {
-  if (!c.env.ADMIN_USER_IDS?.split(",").includes(c.get("userId")))
+  if (!isAdminUser(c.env, c.get("userId")))
     throw new ApiError("UNAUTHORIZED", 403);
   const usage = await c.env.DB.prepare(
     "SELECT provider,service,period,request_count,success_count,failure_count FROM provider_usage ORDER BY period DESC LIMIT 100",
@@ -938,12 +1021,10 @@ app.get("/api/v1/admin/usage", requireAuth, async (c) => {
   return ok(c, { items: usage.results, providerReportedCredits: null });
 });
 app.get("/api/v1/admin/providers/by-phone/:phone", requireAuth, async (c) => {
-  if (!c.env.ADMIN_USER_IDS?.split(",").includes(c.get("userId")))
+  if (!isAdminUser(c.env, c.get("userId")))
     throw new ApiError("UNAUTHORIZED", 403);
-  const digits = c.req.param("phone").replace(/\D/g, "");
-  const normalized = digits.length === 12 && digits.startsWith("91") ? digits.slice(2)
-    : digits.length === 11 && digits.startsWith("0") ? digits.slice(1) : digits;
-  if (normalized.length !== 10) throw new ApiError("INVALID_PHONE", 400, "Enter a valid 10-digit phone number.");
+  const normalized = tenDigitPhone(c.req.param("phone"));
+  if (!normalized) throw new ApiError("INVALID_PHONE", 400, "Enter a valid 10-digit phone number.");
   const result = await c.env.DB.prepare(
     `SELECT u.id AS providerId,u.phone,u.phone_verified AS phoneVerified,u.suspended,
             COUNT(sp.id) AS serviceCount,
@@ -959,7 +1040,6 @@ app.get("/api/v1/admin/providers/by-phone/:phone", requireAuth, async (c) => {
   } : null });
 });
 app.route("/api/v1/jobs", jobRoutes);
-app.route("/api/v1/saved-places", savedPlacesRoutes);
 app.route("/api/v1/service", marketplace);
 app.route("/api/v1/provider", marketplace);
 app.route("/api/v1/services", services);
@@ -988,5 +1068,11 @@ export default {
     ctx.waitUntil(cleanupExpiredOtpRecords(env.DB, authNow()).catch((error) => {
       console.error(JSON.stringify({ event: "OTP_CLEANUP_FAILED", error: String(error) }));
     }));
+    ctx.waitUntil(
+      Promise.allSettled([
+        env.DB.prepare("DELETE FROM geo_cache WHERE expires_at < ?").bind(authNow()).run(),
+        env.DB.prepare("DELETE FROM image_intents WHERE expires_at < ?").bind(authNow()).run(),
+      ]),
+    );
   },
 };

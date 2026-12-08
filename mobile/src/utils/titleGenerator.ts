@@ -1,3 +1,8 @@
+import {
+  generateDynamicJobTitle,
+  type DynamicJobAnswers,
+} from "../features/post-work/dynamicCategories";
+
 /**
  * Smart Job Title Generator & Academic Taxonomies
  * 
@@ -45,42 +50,56 @@ export interface CategoryDetails extends EducationDetails, TradeDetails, Deliver
  */
 export function formatSelectedClasses(classes: string[]): string {
   if (!classes || classes.length === 0) return "";
-  if (classes.length === 1) return classes[0] || "";
-
-  // Check if purely pre-primary
+  const uniqueClasses = [...new Set(classes.map((value) => value.trim()).filter(Boolean))];
+  if (uniqueClasses.length === 1) return uniqueClasses[0] || "";
   const prePrimary = ["Nursery", "LKG", "UKG"];
-  const allPrePrimary = classes.every((c) => prePrimary.includes(c));
+  const allPrePrimary = uniqueClasses.every((c) => prePrimary.includes(c));
   if (allPrePrimary) {
-    if (classes.length === 3) return "Pre-Primary (Nursery–UKG)";
-    return classes.join(" & ");
+    if (uniqueClasses.length === 3) return "Pre-Primary";
+    return uniqueClasses.join(" & ");
   }
-
-  // Extract class numbers if classes are "Class X"
-  const classNums = classes
-    .filter((c) => c.startsWith("Class "))
-    .map((c) => parseInt(c.replace("Class ", ""), 10))
-    .filter((n) => !isNaN(n))
-    .sort((a, b) => a - b);
-
-  if (classNums.length === classes.length) {
-    // If consecutive range e.g. 1 to 5
-    const isConsecutive =
-      classNums.length > 2 &&
-      classNums[classNums.length - 1]! - classNums[0]! === classNums.length - 1;
-
-    if (isConsecutive) {
-      return `Classes ${classNums[0]} to ${classNums[classNums.length - 1]}`;
-    }
-    if (classNums.length === 2) {
-      return `Classes ${classNums[0]} & ${classNums[1]}`;
-    }
-    if (classNums.length <= 4) {
-      return `Classes ${classNums.join(", ")}`;
-    }
-    return `Classes ${classNums[0]}–${classNums[classNums.length - 1]} (${classNums.length} Classes)`;
+  const classNums = uniqueClasses.map((value) => /^Class\s+(\d+)$/i.exec(value));
+  if (classNums.every(Boolean)) {
+    const numbers = classNums.map((match) => Number(match?.[1])).sort((a, b) => a - b);
+    const consecutive = numbers.every((number, index) => index === 0 || number === numbers[index - 1]! + 1);
+    if (consecutive) return `Classes ${numbers[0]}–${numbers[numbers.length - 1]}`;
+    if (numbers.length <= 3) return `Classes ${numbers.slice(0, -1).join(", ")} & ${numbers[numbers.length - 1]}`;
+    return `Classes ${numbers[0]}, ${numbers[1]} +${numbers.length - 2}`;
   }
+  return uniqueClasses.length <= 2
+    ? uniqueClasses.join(" & ")
+    : `${uniqueClasses[0]}, ${uniqueClasses[1]} +${uniqueClasses.length - 2}`;
+}
 
-  return classes.length <= 3 ? classes.join(" & ") : `${classes[0]}, ${classes[1]} +${classes.length - 2}`;
+function cleanTitlePart(value?: string, maxLength = 42): string {
+  if (!value) return "";
+  const cleaned = value.replace(/\s+/g, " ").replace(/^[\s,.;:|•–—-]+|[\s,.;:|•–—-]+$/g, "").trim();
+  if (!cleaned || /^(other|any|not specified|general)$/i.test(cleaned)) return "";
+  if (cleaned.length <= maxLength) return cleaned;
+  const short = cleaned.slice(0, maxLength + 1);
+  const boundary = short.lastIndexOf(" ");
+  return (boundary > Math.floor(maxLength * 0.65) ? short.slice(0, boundary) : short.slice(0, maxLength)).trim();
+}
+
+function compactList(values: string[] | undefined, custom?: string): string {
+  const resolved = (values || [])
+    .map((value) => value === "Other" ? cleanTitlePart(custom, 34) : cleanTitlePart(value, 34))
+    .filter(Boolean);
+  const unique = [...new Set(resolved)];
+  if (!unique.length) return "";
+  if (unique.some((value) => /^(all subjects|all school subjects|all group subjects|full syllabus \/ all subjects|all mpc subjects|all bipc subjects)$/i.test(value))) {
+    return "All Subjects";
+  }
+  if (unique.length === 1) return unique[0]!;
+  if (unique.length === 2) return unique.join(" & ");
+  return `${unique[0]} +${unique.length - 1}`;
+}
+
+function finishTitle(parts: Array<string | undefined>): string {
+  const selected = parts.map((part) => cleanTitlePart(part, 42)).filter(Boolean);
+  while (selected.join(" ").length > 72 && selected.length > 1) selected.pop();
+  const title = selected.join(" ");
+  return title.length <= 72 ? title : cleanTitlePart(title, 72);
 }
 
 /**
@@ -93,112 +112,50 @@ export function generateSmartTitle(
   roleName: string,
   details?: CategoryDetails
 ): string {
-  const cat = (category || "").toLowerCase();
-  const catName = categoryName || "";
-  const rName = roleName || "Worker";
+  const cat = `${category || ""} ${categoryName || ""}`.toLowerCase();
+  const roleLabel = cleanTitlePart(roleName, 42);
+  const specialty = cleanTitlePart(details?.tradeSpecialty || details?.taskType, 34);
+  const qualifier = specialty || cleanTitlePart(details?.deliveryType, 34) || cleanTitlePart(details?.vehicleType, 24);
+  const education = cat.includes("edu") || cat.includes("tuition") || /tutor|teach|coach|instructor/i.test(roleLabel);
 
-  // 1. EDUCATION CATEGORY
-  if (cat.includes("edu") || catName.toLowerCase().includes("edu")) {
-    const isTutor = rName.toLowerCase().includes("tutor") || rName.toLowerCase().includes("teach");
-    const roleLabel = isTutor ? (rName.toLowerCase().includes("teacher") ? "Teacher" : "Tutor") : rName;
-
-    // Check subjects
-    const subjects = details?.subjects || [];
-    let subjectText = "";
-    if (subjects.length > 0) {
-      if (subjects.includes("Other") && details?.customSubject) {
-        const filtered = subjects.filter((s) => s !== "Other");
-        subjectText = filtered.length > 0 ? `${filtered.join(", ")} & ${details.customSubject}` : details.customSubject;
-      } else if (subjects.includes("All Subjects") || subjects.includes("All School Subjects")) {
-        subjectText = "All Subjects";
-      } else if (subjects.length === 1) {
-        subjectText = subjects[0] || "";
-      } else if (subjects.length === 2) {
-        subjectText = `${subjects[0]} & ${subjects[1]}`;
-      } else if (subjects.length >= 3) {
-        subjectText = `${subjects[0]}, ${subjects[1]} +${subjects.length - 2}`;
-      }
-    }
-
-    // Check class/level
-    const levels = details?.educationLevel || [];
-    const formattedClassText = formatSelectedClasses(levels);
-
-    // Check curriculum/board (Short name: SSC, CBSE, ICSE, IB, IGCSE)
-    const board = details?.board && details.board !== "Other" ? details.board : "";
-    
-    // Check stream (MPC, BiPC, CEC, MEC) or exam (JEE, NEET, EAMCET)
-    const stream = details?.stream && details.stream !== "Other" ? details.stream : "";
-    const exam = details?.exam && details.exam !== "Other" ? details.exam : "";
-
-    const parts: string[] = [];
-
-    if (details?.academicTier === "intermediate" || (!details?.academicTier && stream)) {
-      if (stream) parts.push(`Inter ${stream}`);
-      if (board) parts.push(board);
-    } else if (details?.academicTier === "competitive" || (!details?.academicTier && exam)) {
-      if (exam) parts.push(exam);
-    } else if (details?.academicTier === "college") {
-      if (details?.degree) parts.push(details.degree);
-    } else {
-      if (formattedClassText) parts.push(formattedClassText);
-      if (board) parts.push(board);
-    }
-
-    // Subjects are displayed in specifications, not in title per user design requirements
-
-    // Add format if home tuition
-    if (details?.teachingFormat === "home") {
-      parts.push(`Home ${roleLabel}`);
-    } else if (details?.teachingFormat === "online") {
-      parts.push(`Online ${roleLabel}`);
-    } else {
-      parts.push(roleLabel);
-    }
-
-    if (parts.length > 1) {
-      return `Need a ${parts.join(" ")}`;
-    }
-    return `Need a ${roleLabel}`;
+  if (education) {
+    const level = formatSelectedClasses(details?.educationLevel || []);
+    const board = cleanTitlePart(details?.board, 18);
+    const subject = compactList(details?.subjects, details?.customSubject);
+    const course = cleanTitlePart(details?.degree, 30);
+    const exam = cleanTitlePart(details?.exam, 28);
+    const stream = cleanTitlePart(details?.stream, 20);
+    const core = exam ? `${exam} Coach` : course ? `${course} Tutor` : stream ? `Inter ${stream} Tutor` : `${level || board ? `${level || board} Tutor` : "Tutor"}`;
+    const base = finishTitle([details?.teachingFormat === "online" ? "Online" : undefined, board && !core.includes(board) ? board : undefined, core]);
+    const suffix = subject && !core.toLowerCase().includes(subject.toLowerCase()) ? cleanTitlePart(subject) : "";
+    return suffix && `${base} · ${suffix}`.length <= 72 ? `${base} · ${suffix}` : base;
   }
 
-  // 2. CONSTRUCTION & TRADES
-  if (cat.includes("construct") || catName.toLowerCase().includes("build")) {
-    if (details?.tradeSpecialty) {
-      return `${rName} Needed for ${details.tradeSpecialty}`;
-    }
-    return `${rName} Needed for Construction Work`;
-  }
+  const isConstruction = /construct|build|mason|carpent|paint|plumb|electric|repair|trade/.test(cat);
+  const isHome = /house|home|clean|garden|care|beauty|salon/.test(cat);
+  const isTransport = /transport|transit|deliver|driver|logistic|automotive/.test(cat);
+  const isFood = /food|cook|kitchen|cater|restaurant/.test(cat);
+  const usableRole = roleLabel && !/^(other|worker|service provider|general)$/i.test(roleLabel) ? roleLabel : "";
+  const categoryFallback = cleanTitlePart(categoryName, 42);
+  const base = usableRole || (isConstruction ? "Skilled Worker" : isHome ? "Home Help" : isTransport ? "Driver" : isFood ? "Kitchen Staff" : categoryFallback && !/^other$/i.test(categoryFallback) ? categoryFallback : "Local Work");
+  const generic = /\b(needed|wanted)$/i.test(base) ? base : `${base} Needed`;
+  const baseTitle = finishTitle([generic]);
+  const detail = cleanTitlePart(qualifier, 34);
+  return detail && `${baseTitle} · ${detail}`.length <= 72 ? `${baseTitle} · ${detail}` : baseTitle;
+}
 
-  // 3. HOUSEHOLD & CLEANING
-  if (cat.includes("house") || catName.toLowerCase().includes("clean") || catName.toLowerCase().includes("home")) {
-    if (details?.taskType) {
-      return `${rName} Needed for ${details.taskType}`;
-    }
-    return `${rName} Needed for Home Services`;
-  }
-
-  // 4. TRANSPORT & DELIVERY
-  if (cat.includes("trans") || cat.includes("deliv") || catName.toLowerCase().includes("transport")) {
-    if (details?.vehicleType) {
-      return `${rName} Needed (${details.vehicleType})`;
-    }
-    if (details?.deliveryType) {
-      return `${rName} Needed for ${details.deliveryType}`;
-    }
-    return `${rName} Needed for Delivery Work`;
-  }
-
-  // 5. FOOD & RESTAURANT
-  if (cat.includes("food") || catName.toLowerCase().includes("cook")) {
-    if (details?.taskType) {
-      return `${rName} Needed for ${details.taskType}`;
-    }
-    return `${rName} Needed for Kitchen & Food`;
-  }
-
-  // 6. DEFAULT FALLBACK
-  return `${rName} Needed`;
+/** One title path shared by live previews and persisted job drafts. */
+export function generateSuggestedJobTitle(
+  category: string,
+  categoryName: string,
+  role: string,
+  roleName: string,
+  details?: CategoryDetails,
+  answers?: DynamicJobAnswers,
+): string {
+  const dynamicTitle = generateDynamicJobTitle(category, role, answers || {});
+  if (dynamicTitle.trim()) return dynamicTitle;
+  return generateSmartTitle(category, categoryName, role, roleName, details);
 }
 
 /**

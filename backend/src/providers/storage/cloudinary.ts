@@ -43,7 +43,6 @@ export class CloudinaryStorage implements StorageProvider {
       public_id: `bulao/${ownerId}/${crypto.randomUUID()}`,
       timestamp: String(Math.floor(Date.now() / 1000)),
       overwrite: "false",
-      upload_preset: this.config.preset,
     };
     return {
       url: `https://api.cloudinary.com/v1_1/${this.config.cloudName}/image/upload`,
@@ -54,33 +53,64 @@ export class CloudinaryStorage implements StorageProvider {
       },
     };
   }
-  async verifyAsset(ownerId: string, assetId: string): Promise<ImageAsset> {
+  async verifyAsset(
+    ownerId: string,
+    assetId: string,
+    proof?: { version: number; format: string; bytes: number; signature: string },
+  ): Promise<ImageAsset> {
     if (
       !assetId.startsWith(`bulao/${ownerId}/`) ||
       !/^bulao\/[a-f0-9-]+\/[a-f0-9-]+$/.test(assetId)
     )
       throw new ApiError("INVALID_IMAGE", 403);
-    let response: Response;
-    try {
-      response = await this.transport(
-        `https://api.cloudinary.com/v1_1/${this.config.cloudName}/resources/image/upload/${encodeURIComponent(assetId)}`,
-        {
-          headers: {
-            Authorization: `Basic ${btoa(`${this.config.apiKey}:${this.config.secret}`)}`,
-          },
-          signal: AbortSignal.timeout(10000),
-          redirect: "error",
-        },
+
+    if (proof) {
+      const expectedSig = await cloudinarySignature(
+        { public_id: assetId, version: String(proof.version) },
+        this.config.secret,
       );
-    } catch {
+      if (
+        expectedSig !== proof.signature ||
+        !["jpg", "jpeg", "png", "webp"].includes(proof.format) ||
+        proof.bytes <= 0 ||
+        proof.bytes > 5 * 1024 * 1024 ||
+        !Number.isInteger(proof.version)
+      ) {
+        throw new ApiError("INVALID_IMAGE", 403);
+      }
+      const base = `https://res.cloudinary.com/${this.config.cloudName}/image/upload`;
+      const path = `v${proof.version}/${assetId}.${proof.format}`;
+      return {
+        id: assetId,
+        ownerId,
+        thumbnailUrl: `${base}/c_fill,w_160,h_160,q_auto,f_auto/${path}`,
+        mediumUrl: `${base}/c_limit,w_640,h_640,q_auto,f_auto/${path}`,
+        fullUrl: `${base}/c_limit,w_1440,h_1440,q_auto,f_auto/${path}`,
+      };
+    }
+    let response: Response;
+    const verifyUrl = `https://api.cloudinary.com/v1_1/${this.config.cloudName}/resources/image/upload/${assetId.split("/").map(encodeURIComponent).join("/")}`;
+    try {
+      response = await this.transport(verifyUrl, {
+        headers: {
+          Authorization: `Basic ${btoa(`${this.config.apiKey}:${this.config.secret}`)}`,
+          "User-Agent": "BulaoBackend/1.0",
+        },
+        signal: AbortSignal.timeout(10000),
+      });
+    } catch (err) {
+      console.error("[cloudinary.verifyAsset] transport error:", err);
       throw new ApiError("PROVIDER_UNAVAILABLE", 503);
     }
-    if (!response.ok)
+    if (!response.ok) {
+      const errBody = await response.text().catch(() => "");
+      console.error("[cloudinary.verifyAsset] non-ok:", response.status, verifyUrl, errBody.slice(0, 300));
       throw new ApiError(
         "PROVIDER_UNAVAILABLE",
         503,
         "We couldn’t check your photo. Please try again.",
       );
+    }
     const asset = (await response.json()) as {
       public_id: string;
       resource_type: string;

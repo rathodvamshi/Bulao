@@ -80,7 +80,7 @@ function AuthContent({ fontsReady }: { fontsReady: boolean }) {
       const hasName = auth.user?.name && auth.user.name.trim() !== "" && auth.user.name.trim().toLowerCase() !== "user";
       if (hasName) {
         dismissLoginKeyboard("authenticated-route");
-        router.replace("/(tabs)");
+        router.replace("/");
       } else if (step !== "name") {
         dismissLoginKeyboard("name-step");
         setStep("name");
@@ -142,7 +142,7 @@ function AuthContent({ fontsReady }: { fontsReady: boolean }) {
       transitionToOtp();
     } catch (failure) {
       if (!mounted.current) return;
-      console.error("[Bulao Auth] OTP dispatch failed:", failure);
+      console.warn("[Bulao Auth] OTP dispatch failed:", failure);
       setError(loginError(failure));
     } finally {
       sending.current = false;
@@ -215,7 +215,6 @@ function OtpStep({
   const revealInput = useLoginInputFocus();
   const busy = useRef(false);
   const mounted = useRef(true);
-  const verifiedAccessToken = useRef<string | null>(null);
   const focusAfterResend = useRef(false);
   const [focused, setFocused] = useState(false);
   const otpHeaderAnim = useRef(new Animated.Value(1)).current;
@@ -225,8 +224,13 @@ function OtpStep({
   useEffect(() => {
     mounted.current = true;
     const timer = setInterval(() => setClock(Date.now()), 1000);
-    // Instant autofocus to first OTP box on screen entry
-    const focusTimer = setTimeout(() => { inputs.current[0]?.focus(); }, 60);
+    // Automatically focus first empty OTP box when screen transition is ready
+    const focusTimer = setTimeout(() => {
+      if (!mounted.current) return;
+      const firstEmptyIndex = otp.findIndex((d) => !d);
+      const targetIndex = firstEmptyIndex !== -1 ? firstEmptyIndex : 0;
+      inputs.current[targetIndex]?.focus();
+    }, 200);
     return () => { mounted.current = false; clearInterval(timer); clearTimeout(focusTimer); };
   }, []);
 
@@ -262,12 +266,13 @@ function OtpStep({
 
   const resendSeconds = Math.max(0, Math.ceil((resendAt - clock) / 1000));
   const expired = clock >= expiresAt;
-  const hasProof = verifiedAccessToken.current !== null;
 
   useEffect(() => {
     if (loading === null && focusAfterResend.current) {
       focusAfterResend.current = false;
-      inputs.current[0]?.focus();
+      const firstEmptyIndex = otp.findIndex((d) => !d);
+      const targetIndex = firstEmptyIndex !== -1 ? firstEmptyIndex : 0;
+      inputs.current[targetIndex]?.focus();
     }
   }, [loading]);
 
@@ -281,6 +286,7 @@ function OtpStep({
     if (busy.current) return;
     const otpCode = manualCode || otp.join("");
     if (otpCode.length < current.otpLength || Date.now() >= expiresAt) return;
+    Keyboard.dismiss();
     busy.current = true;
     onBusyChange(true);
     setLoading("verify");
@@ -321,7 +327,6 @@ function OtpStep({
       const res = await resendOtp("+91" + phone, current.requestId, newRequestIdempotencyKey());
       if (!mounted.current) return;
 
-      verifiedAccessToken.current = null;
       setCurrent({
         requestId: res.requestId || current.requestId,
         expiresIn: res.expiresIn || current.expiresIn,
@@ -342,7 +347,7 @@ function OtpStep({
   };
 
   const onChange = (idx: number, value: string) => {
-    if (busy.current || verifiedAccessToken.current) return;
+    if (busy.current) return;
     const digits = value.replace(/\D/g, "");
     const start = digits.length >= current.otpLength ? 0 : idx;
     setError("");
@@ -363,7 +368,7 @@ function OtpStep({
     }
   };
 
-  const canVerify = (hasProof || (otp.every(Boolean) && !expired)) && !loading;
+  const canVerify = otp.every(Boolean) && !expired && !loading;
 
   return (
     <View style={styles.otpCard}>
@@ -387,7 +392,7 @@ function OtpStep({
             keyboardType="number-pad"
             maxLength={current.otpLength}
             value={digit}
-            editable={!loading && !expired && !hasProof}
+            editable={!loading && !expired}
             selectTextOnFocus
             selection={{ start: 0, end: digit.length }}
             onFocus={() => {
@@ -421,8 +426,7 @@ function OtpStep({
           <Text style={styles.changePhoneText}>Change number</Text>
         </TouchableOpacity>
       </View>
-      {expired && !hasProof && <Text style={styles.errorText}>Code expired. Request a new OTP.</Text>}
-      {hasProof && <Text style={styles.compactSub}>Number verified. Retry to finish signing in.</Text>}
+      {expired && <Text style={styles.errorText}>Code expired. Request a new OTP.</Text>}
       {!!error && <Text accessibilityRole="alert" style={styles.errorText}>{error}</Text>}
       <TouchableOpacity
         style={[styles.btnCompact, !canVerify && styles.btnDisabled]}
@@ -433,7 +437,7 @@ function OtpStep({
         onPress={() => void onVerify()}
         disabled={!canVerify}
       >
-        <Text style={styles.btnText}>{loading === "verify" ? "Signing in…" : hasProof ? "Retry sign-in" : "Verify OTP"}</Text>
+        <Text style={styles.btnText}>{loading === "verify" ? "Signing in…" : "Verify OTP"}</Text>
         {loading === "verify" ? <ActivityIndicator color="#fff" size="small" /> : <Text style={styles.btnArrow}>→</Text>}
       </TouchableOpacity>
     </View>

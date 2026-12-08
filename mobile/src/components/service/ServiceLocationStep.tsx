@@ -1,6 +1,7 @@
 import { useState, useMemo, useRef, useEffect } from "react";
 import {
   ActivityIndicator,
+  Alert,
   Animated,
   Easing,
   FlatList,
@@ -17,13 +18,18 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Ionicons from "@expo/vector-icons/Ionicons";
-import * as ExpoLocation from "expo-location";
 import { UniversalMap, UniversalMapHandle } from "../map/UniversalMap";
 import { useQuery } from "@tanstack/react-query";
-import { locationApi, type LocationSearchResult } from "../../api/locationApi";
+import { locationApi, type LocationSearchResult, type SavedLocation } from "../../api/locationApi";
 import { useLocation } from "../../store/location";
-import { api } from "../../api/client";
 import { useAuth } from "../../auth";
+import {
+  detectCurrentLocation,
+  isValidDetectableCoordinate,
+  normalizeLongitude,
+  openDeviceLocationSettings,
+  reverseGeocodePoint,
+} from "../../utils/locationDetection";
 
 // ── Design Tokens ──
 const GREEN = "#15803D";
@@ -40,10 +46,10 @@ export type ServiceMode = "doorstep" | "at_center" | "both";
 const RADIUS_OPTIONS = [5, 10, 20, 30, 50];
 const GPS_CHIP_ID = "__gps__";
 
-// Neutral map viewport only; never save until the user explicitly selects a location.
-const DEFAULT_COORDS = {
-  latitude: 0,
-  longitude: 0,
+// Neutral map viewport fallback (India center); never confirm until an actual location is chosen.
+const DEFAULT_VIEWPORT = {
+  latitude: 20.5937,
+  longitude: 78.9629,
   area: "",
 };
 
@@ -78,26 +84,6 @@ export interface ServiceLocationStepProps {
   onChangeCategory?: () => void;
 }
 
-// ── Geocoding Helper ──
-async function getAddressFromCoords(latitude: number, longitude: number): Promise<string> {
-  try {
-    const results = await ExpoLocation.reverseGeocodeAsync({ latitude, longitude });
-    const first = results[0];
-    if (first) {
-      const parts = [
-        first.name || first.streetNumber ? [first.streetNumber, first.name || first.street].filter(Boolean).join(" ") : null,
-        first.subregion || first.district,
-        first.city || first.region,
-        first.postalCode,
-      ].filter(Boolean);
-      return parts.join(", ") || `${latitude.toFixed(4)}, ${longitude.toFixed(4)}`;
-    }
-  } catch {
-    // fallback
-  }
-  return `${latitude.toFixed(4)}° N, ${longitude.toFixed(4)}° E`;
-}
-
 // ── Exact Geographic Radius Framing Calculation ──
 function getRegionForCoordinates(latitude: number, longitude: number, radiusKm: number, showRadius: boolean) {
   if (!showRadius) {
@@ -124,6 +110,7 @@ function LocationPickerModal({
   visible,
   onClose,
   currentLocation,
+  viewportFallback,
   radiusKm,
   onRadiusKmChange,
   showRadius,
@@ -133,6 +120,7 @@ function LocationPickerModal({
   visible: boolean;
   onClose: () => void;
   currentLocation: { area: string; latitude: number; longitude: number } | null;
+  viewportFallback: { latitude: number; longitude: number };
   radiusKm: number;
   onRadiusKmChange?: (km: number) => void;
   showRadius: boolean;
@@ -149,39 +137,60 @@ function LocationPickerModal({
     area: string;
     latitude: number;
     longitude: number;
-  }>(currentLocation || DEFAULT_COORDS);
+  }>(currentLocation || { ...viewportFallback, area: "" });
 
   const modalMapRef = useRef<UniversalMapHandle>(null);
+  const searchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchRequestId = useRef(0);
+  const pinRequestId = useRef(0);
+
+  useEffect(() => () => {
+    searchRequestId.current += 1;
+    pinRequestId.current += 1;
+    if (searchTimeoutRef.current) clearTimeout(searchTimeoutRef.current);
+  }, []);
 
   useEffect(() => {
-    if (visible && currentLocation) {
+    if (!visible) return;
+    if (currentLocation && isValidDetectableCoordinate(currentLocation.latitude, currentLocation.longitude)) {
       setSelectedItem(currentLocation);
       const region = getRegionForCoordinates(currentLocation.latitude, currentLocation.longitude, radiusKm, showRadius);
       modalMapRef.current?.animateToRegion(region, 500);
+    } else {
+      setSelectedItem({ ...viewportFallback, area: "" });
     }
-  }, [visible, currentLocation, radiusKm, showRadius]);
+  }, [visible, currentLocation, viewportFallback, radiusKm, showRadius]);
 
-  const handleSearch = async (text: string) => {
+  const handleSearch = (text: string) => {
     setQuery(text);
-    if (text.trim().length < 3) {
+    if (searchTimeoutRef.current) clearTimeout(searchTimeoutRef.current);
+    const trimmed = text.trim();
+    if (trimmed.length < 3) {
+      searchRequestId.current += 1;
+      setIsSearching(false);
       setResults([]);
       return;
     }
+    const requestId = ++searchRequestId.current;
     setIsSearching(true);
-    try {
-      const res = await locationApi.searchLocation(text);
-      setResults(res);
-    } catch {
-      // ignore
-    } finally {
-      setIsSearching(false);
-    }
+    searchTimeoutRef.current = setTimeout(async () => {
+      try {
+        const res = await locationApi.searchLocation(trimmed);
+        if (requestId === searchRequestId.current) setResults(res);
+      } catch {
+        if (requestId === searchRequestId.current) setResults([]);
+      } finally {
+        if (requestId === searchRequestId.current) setIsSearching(false);
+      }
+    }, 350);
   };
 
   const handleSelectSearchResult = (item: LocationSearchResult) => {
     Keyboard.dismiss();
+    pinRequestId.current += 1;
+    setIsGeocoding(false);
     const newLoc = {
-      area: item.address,
+      area: item.name.slice(0, 100),
       latitude: item.latitude,
       longitude: item.longitude,
     };
@@ -193,63 +202,68 @@ function LocationPickerModal({
   };
 
   const handleSetCoords = async (coords: { latitude: number; longitude: number }) => {
+    const lon = normalizeLongitude(coords.longitude);
+    if (!isValidDetectableCoordinate(coords.latitude, lon)) return;
+    const requestId = ++pinRequestId.current;
     setIsGeocoding(true);
     setSelectedItem((prev) => ({
       ...prev,
       latitude: coords.latitude,
-      longitude: coords.longitude,
+      longitude: lon,
     }));
     try {
-      const address = await getAddressFromCoords(coords.latitude, coords.longitude);
+      const resolved = await reverseGeocodePoint(coords.latitude, lon, { source: "manual" });
+      if (requestId !== pinRequestId.current) return;
       setSelectedItem({
-        area: address,
+        area: resolved?.area || `${coords.latitude.toFixed(4)}° N, ${lon.toFixed(4)}° E`,
         latitude: coords.latitude,
-        longitude: coords.longitude,
+        longitude: lon,
       });
     } finally {
-      setIsGeocoding(false);
+      if (requestId === pinRequestId.current) setIsGeocoding(false);
     }
   };
 
   const handleUseGps = async () => {
     Keyboard.dismiss();
+    const requestId = ++pinRequestId.current;
     setIsGpsLoading(true);
     try {
-      const { status } = await ExpoLocation.requestForegroundPermissionsAsync();
-      if (status !== "granted") {
-        alert("Location permission is needed to detect your current area.");
+      const result = await detectCurrentLocation();
+      if (requestId !== pinRequestId.current) return;
+      if (!result.ok) {
+        if (result.settingsAction) {
+          Alert.alert(
+            result.settingsAction === "permission" ? "Location Permission Needed" : "Device Location Turned Off",
+            result.message,
+            [
+              { text: "Cancel", style: "cancel" },
+              { text: "Open Settings", onPress: () => void openDeviceLocationSettings(result.settingsAction) },
+            ],
+          );
+        } else {
+          Alert.alert("Location Unavailable", result.message);
+        }
         return;
       }
-      const pos = await ExpoLocation.getCurrentPositionAsync({
-        accuracy: ExpoLocation.Accuracy.Balanced,
-      });
-      const areaName = await getAddressFromCoords(pos.coords.latitude, pos.coords.longitude);
       const newLoc = {
-        area: areaName,
-        latitude: pos.coords.latitude,
-        longitude: pos.coords.longitude,
+        area: result.location.area,
+        latitude: result.location.latitude,
+        longitude: result.location.longitude,
       };
       setSelectedItem(newLoc);
-      const region = getRegionForCoordinates(pos.coords.latitude, pos.coords.longitude, radiusKm, showRadius);
+      const region = getRegionForCoordinates(newLoc.latitude, newLoc.longitude, radiusKm, showRadius);
       modalMapRef.current?.animateToRegion(region, 500);
-    } catch {
-      alert("Could not detect your location. Search for an address or select a point on the map.");
     } finally {
-      setIsGpsLoading(false);
+      if (requestId === pinRequestId.current) setIsGpsLoading(false);
     }
   };
 
   const handleConfirm = () => {
-    if (!selectedItem.area || isGeocoding) return;
+    if (!selectedItem.area || isGeocoding || !isValidDetectableCoordinate(selectedItem.latitude, selectedItem.longitude)) return;
     onSelectLocation(selectedItem);
     onClose();
   };
-
-  const pinLabel = serviceMode === "at_center" ? "Shop Location" : "Service Base Pin";
-  const modalRegion = useMemo(
-    () => getRegionForCoordinates(selectedItem.latitude, selectedItem.longitude, radiusKm, showRadius),
-    [selectedItem.latitude, selectedItem.longitude, radiusKm, showRadius]
-  );
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
@@ -261,11 +275,12 @@ function LocationPickerModal({
             style={StyleSheet.absoluteFillObject}
             latitude={selectedItem.latitude}
             longitude={selectedItem.longitude}
-            radiusKm={showRadius ? radiusKm : undefined}
-            showMarker={true}
+            radiusKm={showRadius && selectedItem.area ? radiusKm : undefined}
+            showMarker={Boolean(selectedItem.area)}
             interactive={true}
+            selectOnMapMove={false}
             onLocationSelect={(lat, lng) => {
-              handleSetCoords({ latitude: lat, longitude: lng });
+              void handleSetCoords({ latitude: lat, longitude: lng });
             }}
           />
         ) : (
@@ -321,7 +336,7 @@ function LocationPickerModal({
                     <Ionicons name="location-outline" size={20} color={GREEN} style={{ marginTop: 2 }} />
                     <View style={{ flex: 1 }}>
                       <Text style={styles.searchResultName}>{item.name}</Text>
-                      <Text style={styles.searchResultAddress} numberOfLines={2}>
+                      <Text style={styles.searchResultAddress}>
                         {item.address}
                       </Text>
                     </View>
@@ -404,7 +419,7 @@ function LocationPickerModal({
               <Ionicons name="location" size={22} color={GREEN} />
             </View>
             <View style={{ flex: 1 }}>
-              <Text style={styles.selectedAreaText} numberOfLines={2}>
+              <Text style={styles.selectedAreaText}>
                 {selectedItem.area || "Fetching address..."}
               </Text>
             </View>
@@ -446,51 +461,66 @@ export function ServiceLocationStep({
   const inlineMapRef = useRef<UniversalMapHandle>(null);
 
   const appGlobalLocation = useLocation((x) => x.location);
+  const storeSavedLocations = useLocation((x) => x.savedLocations);
   const auth = useAuth();
+  const token = auth.session?.token || null;
   const userId = auth.session?.userId || auth.user?.id;
+  const inlinePinRequestId = useRef(0);
 
-  const { data: userSavedPlaces, isLoading: loadingPlaces } = useQuery<SavedPlace[]>({
-    queryKey: ["saved-places", userId],
-    queryFn: () => api<SavedPlace[]>("/saved-places"),
-    enabled: !!userId,
-    staleTime: 300000,
+  const { data: userSavedPlaces, isLoading: loadingPlaces } = useQuery<SavedLocation[]>({
+    queryKey: ["user-saved-locations", userId],
+    queryFn: () => locationApi.getSavedLocations(token!),
+    enabled: Boolean(userId && token),
+    staleTime: 60_000,
+    initialData: storeSavedLocations.length > 0 ? storeSavedLocations : undefined,
   });
 
   const savedPlaces = useMemo<SavedPlace[]>(() => {
     const list: SavedPlace[] = [];
-    if (appGlobalLocation?.area) {
-      list.push({
+    const seenCoords = new Set<string>();
+    const addUnique = (place: SavedPlace) => {
+      if (!isValidDetectableCoordinate(place.latitude, place.longitude)) return;
+      const coordKey = `${place.latitude.toFixed(5)}:${place.longitude.toFixed(5)}`;
+      if (seenCoords.has(coordKey)) return;
+      seenCoords.add(coordKey);
+      list.push(place);
+    };
+
+    if (appGlobalLocation?.area && isValidDetectableCoordinate(appGlobalLocation.latitude, appGlobalLocation.longitude)) {
+      addUnique({
         id: "app-location",
         label: appGlobalLocation.area.split(",")[0] || "Current Spot",
         icon: "📍",
         latitude: appGlobalLocation.latitude,
         longitude: appGlobalLocation.longitude,
         locality: appGlobalLocation.area,
-        address: appGlobalLocation.area,
+        address: appGlobalLocation.address || appGlobalLocation.area,
       });
     }
-    userSavedPlaces?.forEach((p) => {
-      if (!list.some((e) => e.id === p.id)) {
-        list.push({
-          ...p,
-          icon:
-            p.icon ||
-            (p.label.toLowerCase().includes("home")
-              ? "🏠"
-              : p.label.toLowerCase().includes("shop")
-              ? "🏬"
-              : p.label.toLowerCase().includes("office") || p.label.toLowerCase().includes("work")
-              ? "🏢"
-              : "📍"),
-        });
-      }
+    const sourcePlaces = userSavedPlaces ?? storeSavedLocations;
+    sourcePlaces.forEach((p) => {
+      const labelSource = p.area || p.label || "Saved Place";
+      const iconKey = (p.label || "").toLowerCase();
+      addUnique({
+        id: p.id,
+        label: labelSource.split(",")[0] || p.label,
+        icon: iconKey.includes("home")
+          ? "🏠"
+          : iconKey.includes("work") || iconKey.includes("office")
+          ? "🏢"
+          : "📍",
+        latitude: p.latitude,
+        longitude: p.longitude,
+        locality: p.area,
+        address: p.address || p.area,
+      });
     });
     return list;
-  }, [appGlobalLocation, userSavedPlaces]);
+  }, [appGlobalLocation, userSavedPlaces, storeSavedLocations]);
 
   // Animate inline map to coordinates with precise radius framing
   useEffect(() => {
-    if (location && inlineMapRef.current) {
+    if (location && isValidDetectableCoordinate(location.latitude, location.longitude) && inlineMapRef.current) {
       const region = getRegionForCoordinates(
         location.latitude,
         location.longitude,
@@ -521,33 +551,56 @@ export function ServiceLocationStep({
 
   const displayCategoryName = categoryName || "Service Category";
 
+  const viewportFallback = useMemo(() => {
+    if (appGlobalLocation && isValidDetectableCoordinate(appGlobalLocation.latitude, appGlobalLocation.longitude)) {
+      return { latitude: appGlobalLocation.latitude, longitude: appGlobalLocation.longitude };
+    }
+    return { latitude: DEFAULT_VIEWPORT.latitude, longitude: DEFAULT_VIEWPORT.longitude };
+  }, [appGlobalLocation]);
+
   const effectiveCoords = useMemo(() => {
+    if (location && isValidDetectableCoordinate(location.latitude, location.longitude)) {
+      return {
+        latitude: location.latitude,
+        longitude: location.longitude,
+        area: location.area || "",
+      };
+    }
     return {
-      latitude: location?.latitude ?? DEFAULT_COORDS.latitude,
-      longitude: location?.longitude ?? DEFAULT_COORDS.longitude,
-      area: location?.area || DEFAULT_COORDS.area,
+      latitude: viewportFallback.latitude,
+      longitude: viewportFallback.longitude,
+      area: "",
     };
-  }, [location]);
+  }, [location, viewportFallback]);
 
   // Handle GPS detection
   const handleDetectGPS = async () => {
     setLoadingGps(true);
     setSelectedChipId(GPS_CHIP_ID);
+    const requestId = ++inlinePinRequestId.current;
     try {
-      const { status } = await ExpoLocation.requestForegroundPermissionsAsync();
-      if (status !== "granted") {
-        alert("Location permission is needed to detect your current area.");
+      const result = await detectCurrentLocation();
+      if (requestId !== inlinePinRequestId.current) return;
+      if (!result.ok) {
         setSelectedChipId(null);
+        if (result.settingsAction) {
+          Alert.alert(
+            result.settingsAction === "permission" ? "Location Permission Needed" : "Device Location Turned Off",
+            result.message,
+            [
+              { text: "Cancel", style: "cancel" },
+              { text: "Open Settings", onPress: () => void openDeviceLocationSettings(result.settingsAction) },
+            ],
+          );
+        } else {
+          Alert.alert("Location Unavailable", result.message);
+        }
         return;
       }
-      const pt = await ExpoLocation.getCurrentPositionAsync({
-        accuracy: ExpoLocation.Accuracy.Balanced,
-      });
-      const area = await getAddressFromCoords(pt.coords.latitude, pt.coords.longitude);
       onLocationChange({
-        area,
-        latitude: pt.coords.latitude,
-        longitude: pt.coords.longitude,
+        area: result.location.area,
+        latitude: result.location.latitude,
+        longitude: result.location.longitude,
       });
       cardFade.setValue(0.6);
       Animated.timing(cardFade, {
@@ -556,18 +609,17 @@ export function ServiceLocationStep({
         easing: Easing.out(Easing.quad),
         useNativeDriver: true,
       }).start();
-    } catch {
-      alert("Could not detect your location. Please select a saved place or search on the map.");
     } finally {
-      setLoadingGps(false);
+      if (requestId === inlinePinRequestId.current) setLoadingGps(false);
     }
   };
 
   // Handle selecting a saved place
   const handleSelectPlace = (place: SavedPlace) => {
+    inlinePinRequestId.current += 1;
     setSelectedChipId(place.id);
     onLocationChange({
-      area: place.address || place.locality,
+      area: (place.locality || place.address || place.label).slice(0, 100),
       latitude: place.latitude,
       longitude: place.longitude,
     });
@@ -582,16 +634,21 @@ export function ServiceLocationStep({
 
   // Handle tapping inline map
   const handleMapTap = async (latitude: number, longitude: number) => {
+    const lon = normalizeLongitude(longitude);
+    if (!isValidDetectableCoordinate(latitude, lon)) return;
+    const requestId = ++inlinePinRequestId.current;
+    setSelectedChipId(null);
     setGeocoding(true);
     try {
-      const address = await getAddressFromCoords(latitude, longitude);
+      const resolved = await reverseGeocodePoint(latitude, lon, { source: "manual" });
+      if (requestId !== inlinePinRequestId.current) return;
       onLocationChange({
-        area: address,
+        area: resolved?.area || `${latitude.toFixed(4)}° N, ${lon.toFixed(4)}° E`,
         latitude,
-        longitude,
+        longitude: lon,
       });
     } finally {
-      setGeocoding(false);
+      if (requestId === inlinePinRequestId.current) setGeocoding(false);
     }
   };
 
@@ -866,10 +923,12 @@ export function ServiceLocationStep({
             {/* Full Address Box */}
             <Pressable style={styles.placeAddressBox} onPress={() => setIsMapModalOpen(true)}>
               <Ionicons name="location-outline" size={16} color={GREEN} style={{ marginTop: 1 }} />
-              <Text style={styles.placeAddressText} numberOfLines={2}>
+              <Text style={styles.placeAddressText}>
                 {location.area || "Fetching address..."}
               </Text>
-              <Ionicons name="pencil" size={14} color={GREEN} />
+              <View style={styles.addressEditIcon}>
+                <Ionicons name="pencil" size={13} color={GREEN} />
+              </View>
             </Pressable>
 
             {/* Coordinates Footer (Latitude & Longitude Pills) */}
@@ -911,11 +970,12 @@ export function ServiceLocationStep({
               style={styles.map}
               latitude={effectiveCoords.latitude}
               longitude={effectiveCoords.longitude}
-              radiusKm={serviceMode !== "at_center" ? radiusKm : undefined}
-              showMarker={true}
+              radiusKm={serviceMode !== "at_center" && location ? radiusKm : undefined}
+              showMarker={Boolean(location)}
               interactive={true}
+              selectOnMapMove={false}
               onLocationSelect={(lat, lng) => {
-                handleMapTap(lat, lng);
+                void handleMapTap(lat, lng);
               }}
             />
           ) : (
@@ -993,6 +1053,7 @@ export function ServiceLocationStep({
         visible={isMapModalOpen}
         onClose={() => setIsMapModalOpen(false)}
         currentLocation={location}
+        viewportFallback={viewportFallback}
         radiusKm={radiusKm}
         onRadiusKmChange={onRadiusKmChange}
         showRadius={serviceMode !== "at_center"}
@@ -1309,18 +1370,18 @@ const styles = StyleSheet.create({
 
   // ── Selected Location Card ──
   placeCard: {
-    backgroundColor: WHITE,
-    borderRadius: 16,
-    padding: 13,
+    backgroundColor: "#FBFEFC",
+    borderRadius: 19,
+    padding: 15,
     borderWidth: 1.5,
-    borderColor: "#C8EADA",
+    borderColor: "#A9D2B6",
     shadowColor: GREEN,
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.08,
-    shadowRadius: 6,
-    elevation: 2,
-    gap: 9,
-    marginTop: 2,
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.09,
+    shadowRadius: 9,
+    elevation: 3,
+    gap: 12,
+    marginTop: 4,
   },
   placeCardHeader: {
     flexDirection: "row",
@@ -1334,15 +1395,16 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   placeTitleDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
+    width: 8,
+    height: 8,
+    borderRadius: 4,
     backgroundColor: GREEN,
   },
   placeCardTitle: {
-    fontSize: 13,
+    fontSize: 14,
     fontWeight: "800",
     color: TEXT_PRIMARY,
+    letterSpacing: -0.2,
   },
   placeTagPill: {
     flexDirection: "row",
@@ -1365,25 +1427,42 @@ const styles = StyleSheet.create({
     color: GREEN,
   },
   placeRightAction: {
-    paddingLeft: 4,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: GREEN_SOFT,
+    borderWidth: 1,
+    borderColor: "#B7E4C7",
   },
   placeAddressBox: {
     flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    backgroundColor: "#F7FAF8",
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    borderRadius: 10,
+    alignItems: "flex-start",
+    gap: 9,
+    backgroundColor: WHITE,
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+    borderRadius: 13,
     borderWidth: 1,
-    borderColor: "#E6EFEA",
+    borderColor: "#D4E6D9",
   },
   placeAddressText: {
-    fontSize: 12.5,
+    fontSize: 13,
     fontWeight: "600",
     color: "#2D3E33",
-    lineHeight: 16,
+    lineHeight: 19,
     flex: 1,
+  },
+  addressEditIcon: {
+    width: 27,
+    height: 27,
+    borderRadius: 9,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#F0F8F2",
+    borderWidth: 1,
+    borderColor: "#DFEEE3",
   },
   coordsFooter: {
     flexDirection: "row",
@@ -1395,10 +1474,12 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    backgroundColor: "#F0F5F2",
-    paddingHorizontal: 9,
-    paddingVertical: 5,
-    borderRadius: 8,
+    backgroundColor: "#F8FBF9",
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#E0EBE3",
   },
   coordLabel: {
     fontSize: 9,
@@ -1745,7 +1826,7 @@ const styles = StyleSheet.create({
   searchResultsFloatingDropdown: {
     backgroundColor: WHITE,
     borderRadius: 16,
-    maxHeight: 250,
+    maxHeight: 340,
     borderWidth: 1,
     borderColor: BORDER,
     shadowColor: "#000",
@@ -1772,6 +1853,7 @@ const styles = StyleSheet.create({
   searchResultAddress: {
     fontSize: 11.5,
     color: TEXT_SECONDARY,
+    lineHeight: 16,
     marginTop: 1,
   },
   bigMapTipBar: {

@@ -54,7 +54,12 @@ export function ResponsiveGrid({ children, minItemWidth = 280, gap = LAYOUT_TOKE
 }
 
 export function ResponsiveRow({ children, minWidth = 420, gap = 12, style }: { children: ReactNode; minWidth?: number; gap?: number; style?: StyleProp<ViewStyle> }) {
-  const { width } = useWindowDimensions();
-  return <View style={[{ flexDirection: width >= minWidth ? "row" : "column", gap, minWidth: 0 }, style]}>{children}</View>;
+  const { width: windowWidth } = useWindowDimensions();
+  const [availableWidth, setAvailableWidth] = useState(windowWidth);
+  const onLayout = (event: LayoutChangeEvent) => {
+    const nextWidth = event.nativeEvent.layout.width;
+    setAvailableWidth((currentWidth) => Math.abs(currentWidth - nextWidth) > 1 ? nextWidth : currentWidth);
+  };
+  return <View onLayout={onLayout} style={[{ flexDirection: availableWidth >= minWidth ? "row" : "column", gap, minWidth: 0 }, style]}>{children}</View>;
 }
 

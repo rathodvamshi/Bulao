@@ -14,6 +14,12 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { api, ApiError } from "../src/api/client";
 import { useAuth } from "../src/auth";
 import {
+  CACHE_TIERS,
+  queryKeys,
+  queryScopeId,
+  shouldShowSkeleton,
+} from "../src/api/queryConfig";
+import {
   ServiceIdentityCardSkeleton,
 } from "../src/components/SkeletonLoader";
 import { CommonIdentityCard } from "../src/features/profile/components/CommonIdentityCard";
@@ -30,21 +36,29 @@ import type {
 } from "../src/features/profile/types";
 
 export default function ServiceProfileScreen() {
-  const { session } = useAuth();
+  const { session, user } = useAuth();
   const token = session?.token;
+  const userId = user?.id || session?.userId || null;
+  const scopeId = queryScopeId(userId, token);
   const { serviceId } = useLocalSearchParams<{ serviceId?: string }>();
   const insets = useSafeAreaInsets();
   const queryClient = useQueryClient();
 
   const me = useQuery({
-    queryKey: ["me", token],
+    queryKey: queryKeys.me(scopeId),
     enabled: !!token,
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
     queryFn: () => api<CommonProfileData>("/users/me"),
   });
 
+  const resolvedScopeId = queryScopeId(userId || me.data?.id, token);
+
   const services = useQuery({
-    queryKey: ["my-services", token],
+    queryKey: queryKeys.myServices(resolvedScopeId),
     enabled: !!token,
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
     queryFn: () => api<ServiceItem[]>("/services/mine"),
     retry: (failureCount, error) =>
       error instanceof ApiError && (error.status ?? 0) >= 500 && failureCount < 1,
@@ -52,8 +66,10 @@ export default function ServiceProfileScreen() {
   });
 
   const stats = useQuery({
-    queryKey: ["service-provider-stats", token],
+    queryKey: queryKeys.serviceProviderStats(resolvedScopeId),
     enabled: !!token,
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
     queryFn: () =>
       api<{
         jobsPosted: number;
@@ -66,19 +82,19 @@ export default function ServiceProfileScreen() {
   });
 
   const activityQuery = useQuery({
-    queryKey: ["service-activity-summary", token],
+    queryKey: queryKeys.serviceActivitySummary(resolvedScopeId),
     enabled: !!token,
     queryFn: async () => {
       try {
         const recent = await api<any[]>("/services/provider/recent");
         if (Array.isArray(recent)) {
-          const userId = me.data?.id;
+          const currentId = me.data?.id;
           const reqItems = recent
             .filter((r) => r.applicantCount === 1 || !["PUBLISHED", "PAUSED"].includes(r.status))
             .map((r) => ({
               ...r,
               kind: "service",
-              ownerId: userId,
+              ownerId: currentId,
             }));
           return { interactions: reqItems };
         }
@@ -87,12 +103,15 @@ export default function ServiceProfileScreen() {
       }
       return { interactions: [] };
     },
-    staleTime: 30 * 1000,
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
   });
 
   const profileQuery = useQuery({
-    queryKey: ["profiles", me.data?.id, "service"],
-    enabled: !!token && !!me.data?.id,
+    queryKey: queryKeys.profiles(resolvedScopeId, "service"),
+    enabled: !!token && !!(userId || me.data?.id),
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
     queryFn: () =>
       api<{
         rating: number | null;
@@ -103,19 +122,21 @@ export default function ServiceProfileScreen() {
         stars2?: number;
         stars1?: number;
         reviews?: { id?: string; stars: number; body?: string; feedback?: string; author?: string; jobTitle?: string; createdAt?: number }[];
-      }>(`/profiles/${me.data!.id}?role=service`),
+      }>(`/profiles/${userId || me.data!.id}?role=service`),
   });
 
   useFocusEffect(
     useCallback(() => {
-      if (token) {
-        void queryClient.invalidateQueries({ queryKey: ["my-services"] });
-        void queryClient.invalidateQueries({ queryKey: ["service-provider-stats"] });
-        void queryClient.invalidateQueries({ queryKey: ["service-activity-summary"] });
-        void queryClient.invalidateQueries({ queryKey: ["profiles"] });
-      }
-    }, [token, queryClient]),
+      if (!token) return;
+      void Promise.allSettled([
+        queryClient.refetchQueries({ queryKey: queryKeys.myServices(resolvedScopeId), stale: true }),
+        queryClient.refetchQueries({ queryKey: queryKeys.serviceProviderStats(resolvedScopeId), stale: true }),
+        queryClient.refetchQueries({ queryKey: queryKeys.serviceActivitySummary(resolvedScopeId), stale: true }),
+        queryClient.refetchQueries({ queryKey: queryKeys.profiles(resolvedScopeId, "service"), stale: true }),
+      ]);
+    }, [queryClient, resolvedScopeId, token]),
   );
+
 
   const serviceData: ServiceRoleData = useMemo(() => {
     const servicesList = services.data || [];
@@ -271,7 +292,7 @@ export default function ServiceProfileScreen() {
     <View style={[s.screen, { paddingTop: insets.top }]}>
       <StatusBar style="dark" />
       <View style={s.header}>
-        <Text style={s.title}>My Service Profile</Text>
+        <Text style={s.title}>My Profile</Text>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Profile settings"
@@ -350,7 +371,7 @@ export default function ServiceProfileScreen() {
             <ServiceProfileView
               data={serviceData}
               isOwner={true}
-              loading={services.isPending && !services.data}
+              loading={shouldShowSkeleton(services.isPending, services.data)}
               error={
                 services.isError && !services.data
                   ? "Your service listings couldn't be loaded."
@@ -385,8 +406,8 @@ const s = StyleSheet.create({
     borderBottomWidth: 0,
   },
   title: {
-    color: "#047857",
-    fontSize: 22,
+    color: "#000000",
+    fontSize: 18,
     fontWeight: "900",
     letterSpacing: -0.4,
   },

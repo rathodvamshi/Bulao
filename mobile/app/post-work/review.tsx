@@ -116,6 +116,9 @@ export const PostWorkReviewScreen = React.forwardRef<PostWorkReviewHandle, PostW
   const queryClient = useQueryClient();
   const isEditing = Boolean(store.editingJobId);
   const [posting, setPosting] = useState(false);
+  const postingLock = useRef(false);
+  const submissionKeyRef = useRef<string | null>(null);
+  const submissionSignatureRef = useRef<string | null>(null);
   const [showExitModal, setShowExitModal] = useState(false);
 
   // Success Modal State
@@ -287,6 +290,8 @@ export const PostWorkReviewScreen = React.forwardRef<PostWorkReviewHandle, PostW
 
   // Post Job Action
   const handlePost = async () => {
+    if (postingLock.current) return;
+    postingLock.current = true;
     setPosting(true);
     try {
       const nowSec = Math.floor(Date.now() / 1000);
@@ -301,6 +306,9 @@ export const PostWorkReviewScreen = React.forwardRef<PostWorkReviewHandle, PostW
       }
 
       let startsAt = Math.floor(sDate.getTime() / 1000);
+      if (store.repostedFromJobId && startsAt <= nowSec) {
+        throw new Error("The previous job dates have expired. Choose a valid future start date before reposting.");
+      }
       if (startsAt <= nowSec) {
         startsAt = nowSec + 60;
       }
@@ -410,8 +418,6 @@ export const PostWorkReviewScreen = React.forwardRef<PostWorkReviewHandle, PostW
         endTime = `${String(nextH).padStart(2, "0")}:00`;
       }
 
-      const submissionKey = `${categoryId}-${roleId}-${Date.now()}`;
-
       const extras = [...(store.extras || []), ...(store.benefits || [])]
         .map((e) => (typeof e === "string" ? e.trim() : ""))
         .filter((e) => e.length >= 1 && e.length <= 60)
@@ -479,7 +485,7 @@ export const PostWorkReviewScreen = React.forwardRef<PostWorkReviewHandle, PostW
           : [structuredHeader, rawUserDesc].filter(Boolean).join("\n\n")
       ).slice(0, 1000);
 
-      const jobData = {
+      const jobData: Record<string, unknown> = {
         categoryId,
         roleId,
         title,
@@ -500,8 +506,28 @@ export const PostWorkReviewScreen = React.forwardRef<PostWorkReviewHandle, PostW
         paidWhen,
         extras,
         details,
-        submissionKey,
+        formData: {
+          category: store.category, categoryName: store.categoryName, role: store.role, roleName: store.roleName,
+          title: store.title, titleSource: store.titleSource, categoryDetails: store.categoryDetails,
+          dynamicAnswers: store.dynamicAnswers, workers: store.workers, numberOfStudents: store.numberOfStudents,
+          genderType: store.genderType, maleWorkers: store.maleWorkers, femaleWorkers: store.femaleWorkers,
+          experience: store.experience, experiences: store.experiences, languages: store.languages,
+          description: store.description, workMode: store.workMode, savedPlaceId: store.savedPlaceId,
+          scheduleType: store.scheduleType, selectedDays: store.selectedDays, timeSlotPreset: store.timeSlotPreset,
+          startDate: store.startDate, duration: store.duration, endDate: store.endDate, hours: store.hours,
+          startTime: store.startTime, endTime: store.endTime, payAmount: store.payAmount, payMode: store.payMode,
+          payBasis: store.payBasis, paymentFrequency: store.paymentFrequency, demoFeeTerms: store.demoFeeTerms,
+          payUnit: store.payUnit, payWhen: store.payWhen, extras: store.extras, benefits: store.benefits,
+          photoUrl: store.photoUrl,
+        },
+        ...(store.repostedFromJobId ? { repostedFromJobId: store.repostedFromJobId } : {}),
       };
+      const signature = JSON.stringify(jobData);
+      if (submissionSignatureRef.current !== signature || !submissionKeyRef.current) {
+        submissionSignatureRef.current = signature;
+        submissionKeyRef.current = `${categoryId}-${roleId}-${Date.now()}`;
+      }
+      jobData.submissionKey = submissionKeyRef.current;
 
       let result: { id?: string; updated?: boolean } | undefined;
       if (isEditing && store.editingJobId) {
@@ -517,13 +543,6 @@ export const PostWorkReviewScreen = React.forwardRef<PostWorkReviewHandle, PostW
         void queryClient.invalidateQueries({ queryKey: ["my-jobs"] });
         void queryClient.invalidateQueries({ queryKey: ["activity"] });
         void queryClient.invalidateQueries({ queryKey: ["nearby"] });
-        if (!isOnlineWork && Number.isFinite(latitude) && Number.isFinite(longitude)) {
-          useLocation.getState().setLocation({
-            latitude,
-            longitude,
-            area: area || "Job Location",
-          });
-        }
       } else {
         result = await api<{ id?: string }>("/jobs", jobData, "POST");
         void queryClient.invalidateQueries({ queryKey: ["jobs"] });
@@ -532,13 +551,6 @@ export const PostWorkReviewScreen = React.forwardRef<PostWorkReviewHandle, PostW
         void queryClient.invalidateQueries({ queryKey: ["my-jobs"] });
         void queryClient.invalidateQueries({ queryKey: ["activity"] });
         void queryClient.invalidateQueries({ queryKey: ["nearby"] });
-        if (!isOnlineWork && Number.isFinite(latitude) && Number.isFinite(longitude)) {
-          useLocation.getState().setLocation({
-            latitude,
-            longitude,
-            area: area || "Job Location",
-          });
-        }
       }
 
       // Save posted details for confirmation display
@@ -567,6 +579,7 @@ export const PostWorkReviewScreen = React.forwardRef<PostWorkReviewHandle, PostW
           : "Could not post the job. Please check your connection and details.";
       triggerErrorPopup(msg);
     } finally {
+      postingLock.current = false;
       setPosting(false);
     }
   };
@@ -603,10 +616,11 @@ export const PostWorkReviewScreen = React.forwardRef<PostWorkReviewHandle, PostW
 
   const handleConfirmExit = () => {
     const targetId = store.editingJobId;
+    const repostSourceId = store.repostedFromJobId;
     setShowExitModal(false);
     store.resetFlow();
-    if (targetId) {
-      router.replace(`/jobs/${targetId}`);
+    if (targetId || repostSourceId) {
+      router.replace(`/jobs/${targetId || repostSourceId}`);
     } else {
       router.replace("/provider-home");
     }
@@ -620,7 +634,7 @@ export const PostWorkReviewScreen = React.forwardRef<PostWorkReviewHandle, PostW
         <>
           {/* Header */}
           <PostWorkHeader
-            title={isEditing ? "Edit Job" : "Review"}
+            title={isEditing ? "Edit Job" : store.repostedFromJobId ? "Repost Job" : "Review"}
             currentStep={7}
             totalSteps={7}
             onBack={() => router.push("/post-work/pay")}
@@ -653,11 +667,20 @@ export const PostWorkReviewScreen = React.forwardRef<PostWorkReviewHandle, PostW
         showsVerticalScrollIndicator={false}
       >
         <Text style={styles.heading}>
-          {isEditing ? "Review & Update Work" : "Review & Publish"}
+          {isEditing ? "Review & Update Work" : store.repostedFromJobId ? "Review & Publish Repost" : "Review & Publish"}
         </Text>
         <Text style={styles.subtitle}>
           Verify the information below. Once published, verified workers will be notified immediately.
         </Text>
+        {store.repostedFromJobId && (
+          <View style={{ flexDirection: "row", gap: 9, backgroundColor: "#ECFDF5", borderColor: "#A7F3D0", borderWidth: 1, borderRadius: 12, padding: 12, marginBottom: 14 }}>
+            <Ionicons name="information-circle-outline" size={19} color="#047857" />
+            <Text style={{ flex: 1, color: "#155E45", fontSize: 12.5, lineHeight: 18, fontWeight: "600" }}>
+              You are publishing this again as a new listing. Your previous completed job and its history will remain unchanged.
+              {store.startDate && new Date(store.startDate).getTime() <= Date.now() ? " The previous start date has expired; update the schedule before publishing." : ""}
+            </Text>
+          </View>
+        )}
 
         {/* ── 1. HERO JOB TITLE CARD (Clean, Subject-Free Title) ── */}
         <View style={styles.heroCard}>
@@ -1309,7 +1332,7 @@ export const PostWorkReviewScreen = React.forwardRef<PostWorkReviewHandle, PostW
             onNext={handlePost}
             isFinalStage={true}
             loading={posting}
-            nextLabel={isEditing ? "Update Job" : "Publish Job"}
+            nextLabel={isEditing ? "Update Job" : store.repostedFromJobId ? "Publish Repost" : "Publish Job"}
           />
         </>
       )}

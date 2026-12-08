@@ -18,6 +18,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import { invalidateJobLifecycleQueries } from "../api/jobLifecycleCache";
+import { CACHE_TIERS, queryKeys, queryScopeId } from "../api/queryConfig";
 import { useAuth } from "../auth";
 import type { Job, JobApplicant } from "../api/types";
 import { CancellationModal } from "./CancellationModal";
@@ -102,11 +103,13 @@ export function JobApplicationsModal({
       scope.current++;
     };
   }, [visible, jobId, session?.token]);
+  const scopeId = queryScopeId(user?.id || session?.userId, session?.token);
   const jobQuery = useQuery({
-    queryKey: ["job", jobId, session?.token],
+    queryKey: queryKeys.jobDetail(jobId || "", scopeId),
     queryFn: () => api<Job>(`/jobs/${encodeURIComponent(jobId!)}`),
     enabled: visible && !!jobId && !!session?.token,
-    staleTime: 0,
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
   });
   const job = jobQuery.data;
   const isOwner = !!user?.id && job?.ownerId === user.id;

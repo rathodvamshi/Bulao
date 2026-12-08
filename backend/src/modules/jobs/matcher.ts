@@ -1,3 +1,4 @@
+import { boundingBox, distanceKm, validCoordinates, MAX_WORK_RADIUS_KM } from "@bulao/domain";
 import type { Env } from "../../config/env";
 import { createNotification } from "../notifications/service";
 import { dispatchPendingPushes } from "../notifications/push";
@@ -15,177 +16,86 @@ export interface JobForMatching {
   payUnit: string;
 }
 
-/**
- * Great-circle distance between two coordinates in kilometers (Haversine formula).
- */
-function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const R = 6371; // Earth's mean radius in km
-  const dLat = ((lat2 - lat1) * Math.PI) / 180;
-  const dLon = ((lon2 - lon1) * Math.PI) / 180;
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos((lat1 * Math.PI) / 180) *
-      Math.cos((lat2 * Math.PI) / 180) *
-      Math.sin(dLon / 2) *
-      Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return R * c;
-}
-
 interface CandidateRow {
+  baseKey: string;
   userId: string;
   hasCategoryProfile: number;
   hasPastCategoryHistory: number;
-  userArea: string | null;
-  savedLat: number | null;
-  savedLng: number | null;
+  latitude: number;
+  longitude: number;
+  radiusKm: number;
 }
+interface RankedCandidate { userId: string; score: number; distanceKm: number }
+const PAGE_SIZE = 200;
+const ALERT_LIMIT = 25;
+const compareCandidates = (a: RankedCandidate, b: RankedCandidate) =>
+  b.score - a.score || a.distanceKm - b.distanceKm || a.userId.localeCompare(b.userId);
 
-/**
- * Matches relevant candidates (workers/specialists) for a freshly posted job
- * based on role/category affinity, past application history, and geo-proximity.
- * Runs asynchronously via ctx.waitUntil so job creation remains sub-25ms.
- */
+/** Page through geographic candidates; keep only the best eligible recipients in memory. */
 export async function matchAndNotifyNearbyWorkers(job: JobForMatching, env: Env): Promise<number> {
   const nowSec = Math.floor(Date.now() / 1000);
   const twelveHoursAgo = nowSec - 12 * 3600;
 
   try {
-    // 1. Query candidate pool from D1 with safety, trust, and spam gates:
-    // Rules:
-    // - User must have an ACTIVE push device (meaning permission was explicitly granted)
-    // - User is NOT the job poster
-    // - User has NOT blocked or been blocked by the job poster
-    // - User has NOT already been notified about this specific job (dedupe)
-    // - User has NOT received a new-job alert in the last 12 hours (anti-spam frequency cap)
-    // - User account is active (not suspended)
-    const candidatesQuery = await env.DB.prepare(`
-      SELECT 
-        pd.user_id as userId,
-        MAX(CASE WHEN sp.id IS NOT NULL THEN 1 ELSE 0 END) as hasCategoryProfile,
-        MAX(CASE WHEN prev_int.id IS NOT NULL THEN 1 ELSE 0 END) as hasPastCategoryHistory,
-        u.area as userArea,
-        COALESCE(ul.latitude, sp_loc.latitude) as savedLat,
-        COALESCE(ul.longitude, sp_loc.longitude) as savedLng
-      FROM push_devices pd
-      JOIN users u ON u.id = pd.user_id
-      LEFT JOIN service_profiles sp ON sp.user_id = pd.user_id 
-        AND sp.status = 'ACTIVE' 
-        AND (sp.category_id = ? OR sp.role_id = ?)
-      LEFT JOIN interactions prev_int ON prev_int.worker_id = pd.user_id 
-        AND prev_int.kind = 'job'
-        AND prev_int.job_id IN (SELECT id FROM jobs WHERE category_id = ? OR role_id = ?)
-      LEFT JOIN user_locations ul ON ul.user_id = pd.user_id AND ul.is_default = 1
-      LEFT JOIN saved_places sp_loc ON sp_loc.user_id = pd.user_id
-      WHERE pd.active = 1
-        AND pd.user_id <> ?
-        AND u.suspended = 0
-        -- Trust gate: neither user has blocked the other
-        AND pd.user_id NOT IN (
-          SELECT target_id FROM blocks WHERE user_id = ?
-          UNION
-          SELECT user_id FROM blocks WHERE target_id = ?
+    if (!validCoordinates(job.latitude, job.longitude)) return 0;
+    const box = boundingBox(job.latitude, job.longitude, MAX_WORK_RADIUS_KM);
+    const longitudeFilter = box.allLongitudes ? "1=1" : box.minLon <= box.maxLon
+      ? "b.longitude BETWEEN ? AND ?" : "(b.longitude >= ? OR b.longitude <= ?)";
+    const lonBindings = box.allLongitudes ? [] : [box.minLon, box.maxLon];
+    let cursor = "";
+    let topCandidates: RankedCandidate[] = [];
+    while (true) {
+      const page = await env.DB.prepare(`
+        WITH bases AS (
+          SELECT 'W:' || w.user_id AS baseKey, w.user_id AS userId,
+            w.latitude, w.longitude, w.radius_km AS radiusKm
+          FROM worker_location_preferences w WHERE w.enabled=1
+          UNION ALL
+          SELECT 'S:' || sp.id AS baseKey, sp.user_id AS userId,
+            sp.latitude, sp.longitude, sp.radius_km AS radiusKm
+          FROM service_profiles sp
+          WHERE sp.available=1 AND sp.archived_at IS NULL
+            AND sp.category_id=?
+            AND NOT EXISTS (SELECT 1 FROM worker_location_preferences w WHERE w.user_id=sp.user_id)
         )
-        -- Deduplication gate: never notify the same worker twice for this exact job
-        AND pd.user_id NOT IN (
-          SELECT user_id 
-          FROM notifications 
-          WHERE type = 'NEW_JOB_NEARBY' 
-            AND json_extract(data, '$.jobId') = ?
-        )
-        -- Anti-spam gate: max 1 job alert per worker per 12 hours
-        AND pd.user_id NOT IN (
-          SELECT user_id 
-          FROM notifications 
-          WHERE type = 'NEW_JOB_NEARBY' 
-            AND created_at > ?
-        )
-      GROUP BY pd.user_id
-      LIMIT 100;
-    `).bind(
-      job.categoryId,
-      job.roleId,
-      job.categoryId,
-      job.roleId,
-      job.ownerId,
-      job.ownerId,
-      job.ownerId,
-      job.id,
-      twelveHoursAgo
-    ).all<CandidateRow>();
-
-    const candidateRows = candidatesQuery.results || [];
-    if (candidateRows.length === 0) {
-      return 0;
+        SELECT b.*,
+          EXISTS(SELECT 1 FROM service_profiles sp WHERE sp.user_id=b.userId
+            AND sp.available=1 AND sp.archived_at IS NULL
+            AND sp.category_id=?) AS hasCategoryProfile,
+          EXISTS(SELECT 1 FROM interactions i JOIN jobs j ON j.id=i.job_id
+            WHERE i.worker_id=b.userId AND i.kind='job'
+              AND (j.category_id=? OR j.role_id=?)) AS hasPastCategoryHistory
+        FROM bases b JOIN users u ON u.id=b.userId
+        WHERE b.baseKey > ? AND b.latitude BETWEEN ? AND ? AND ${longitudeFilter}
+          AND b.radiusKm BETWEEN 1 AND ?
+          AND u.suspended=0 AND b.userId<>?
+          AND EXISTS(SELECT 1 FROM push_devices pd WHERE pd.user_id=b.userId AND pd.active=1)
+          AND NOT EXISTS(SELECT 1 FROM blocks bl
+            WHERE (bl.user_id=? AND bl.target_id=b.userId) OR (bl.target_id=? AND bl.user_id=b.userId))
+          AND NOT EXISTS(SELECT 1 FROM notifications n WHERE n.user_id=b.userId AND n.type='NEW_JOB_NEARBY'
+            AND (json_extract(CASE WHEN json_valid(n.data) THEN n.data ELSE '{}' END,'$.jobId')=? OR n.created_at>?))
+        ORDER BY b.baseKey LIMIT ?
+      `).bind(job.categoryId, job.categoryId, job.categoryId, job.roleId,
+        cursor, box.minLat, box.maxLat, ...lonBindings, MAX_WORK_RADIUS_KM,
+        job.ownerId, job.ownerId, job.ownerId, job.id, twelveHoursAgo, PAGE_SIZE).all<CandidateRow>();
+      const rows = page.results ?? [];
+      const bestByUser = new Map(topCandidates.map((candidate) => [candidate.userId, candidate]));
+      for (const candidate of rows) {
+        if (!validCoordinates(candidate.latitude, candidate.longitude) || !Number.isFinite(candidate.radiusKm)) continue;
+        const distance = distanceKm(job, candidate);
+        // Coverage is a hard eligibility rule, never overridden by relevance.
+        if (candidate.radiusKm < 1 || candidate.radiusKm > MAX_WORK_RADIUS_KM || distance > candidate.radiusKm) continue;
+        const score = (candidate.hasCategoryProfile ? 50 : 0) + (candidate.hasPastCategoryHistory ? 30 : 0) +
+          (distance <= 3 ? 40 : distance <= 7 ? 25 : distance <= 15 ? 10 : 5);
+        const ranked = { userId: candidate.userId, score, distanceKm: distance };
+        const prior = bestByUser.get(candidate.userId);
+        if (!prior || compareCandidates(ranked, prior) < 0) bestByUser.set(candidate.userId, ranked);
+      }
+      topCandidates = [...bestByUser.values()].sort(compareCandidates).slice(0, ALERT_LIMIT);
+      const last = rows[rows.length - 1];
+      if (rows.length < PAGE_SIZE || !last || last.baseKey <= cursor) break;
+      cursor = last.baseKey;
     }
-
-    // 2. Score and rank candidates based on multi-signal matching
-    const scoredCandidates: Array<{ userId: string; score: number; distanceKm: number | null }> = [];
-    const hasJobCoords =
-      typeof job.latitude === "number" &&
-      typeof job.longitude === "number" &&
-      !isNaN(job.latitude) &&
-      !isNaN(job.longitude) &&
-      (job.latitude !== 0 || job.longitude !== 0);
-
-    for (const c of candidateRows) {
-      let score = 0;
-      let distanceKm: number | null = null;
-
-      // Signal A: Role / Category profile match (+50 pts)
-      if (c.hasCategoryProfile) {
-        score += 50;
-      }
-
-      // Signal B: Past application or work history in this category (+30 pts)
-      if (c.hasPastCategoryHistory) {
-        score += 30;
-      }
-
-      // Signal C: Area text match (+15 pts)
-      if (c.userArea && job.area && c.userArea.toLowerCase().includes(job.area.toLowerCase())) {
-        score += 15;
-      }
-
-      // Signal D: Geo-distance from coordinates
-      if (
-        hasJobCoords &&
-        c.savedLat != null &&
-        c.savedLng != null &&
-        !isNaN(c.savedLat) &&
-        !isNaN(c.savedLng) &&
-        (c.savedLat !== 0 || c.savedLng !== 0)
-      ) {
-        distanceKm = haversineKm(job.latitude, job.longitude, c.savedLat, c.savedLng);
-
-        if (distanceKm <= 3) {
-          score += 40;
-        } else if (distanceKm <= 7) {
-          score += 25;
-        } else if (distanceKm <= 15) {
-          score += 10;
-        } else if (distanceKm > 25) {
-          // If too far (> 25 km) and no direct category match, skip
-          if (!c.hasCategoryProfile && !c.hasPastCategoryHistory) {
-            continue;
-          }
-          score -= 15;
-        }
-      } else {
-        // If candidate doesn't have exact GPS coordinates yet, but has category match: give baseline
-        if (!c.hasCategoryProfile && !c.hasPastCategoryHistory) {
-          continue;
-        }
-      }
-
-      if (score > 0) {
-        scoredCandidates.push({ userId: c.userId, score, distanceKm });
-      }
-    }
-
-    // Sort by score descending and take the top 25 candidates
-    scoredCandidates.sort((a, b) => b.score - a.score);
-    const topCandidates = scoredCandidates.slice(0, 25);
 
     if (topCandidates.length === 0) {
       return 0;
@@ -202,7 +112,7 @@ export async function matchAndNotifyNearbyWorkers(job: JobForMatching, env: Env)
     const notificationMessage = `${payFormatted} in ${job.area || "your area"}. Tap to review and apply.`;
 
     // 4. Create notification records for each candidate
-    // Note: Do not pass env inside the loop so dispatch runs once as an atomic batch below
+    // Do not pass env inside the loop: dispatch once after durable inserts.
     for (const candidate of topCandidates) {
       await createNotification(
         env.DB,
@@ -210,6 +120,8 @@ export async function matchAndNotifyNearbyWorkers(job: JobForMatching, env: Env)
           userId: candidate.userId,
           recipientRole: "provider",
           type: "NEW_JOB_NEARBY",
+          idempotencyKey: job.id,
+          cooldownSeconds: 12 * 3600,
           title: notificationTitle,
           message: notificationMessage,
           data: {
@@ -230,7 +142,7 @@ export async function matchAndNotifyNearbyWorkers(job: JobForMatching, env: Env)
 
     console.log(
       JSON.stringify({
-        event: "NEARBY_JOB_NOTIFICATIONS_SENT",
+        event: "NEARBY_JOB_CANDIDATES_PROCESSED",
         jobId: job.id,
         matchedCount: topCandidates.length,
       })

@@ -5,6 +5,13 @@ import { api } from "../api/client";
 import { apiBaseUrl } from "../api/config";
 import { fetchWithTimeout } from "../api/network";
 import { getExistingInstallationId, getInstallationId } from "../utils/installationId";
+import { secureStorage } from "../store/secureStorage";
+
+const PUSH_DISABLED_KEY = "bulao-push-disabled";
+
+async function pushDisabled() {
+  return (await secureStorage.getItem(PUSH_DISABLED_KEY)) === "true";
+}
 
 export type PushEnableResult =
   | { status: "enabled" }
@@ -70,6 +77,7 @@ export async function enableAndroidPush(): Promise<PushEnableResult> {
     if (!permission.granted) return { status: "denied" };
     const token = (await Notifications.getExpoPushTokenAsync({ projectId: easProjectId })).data;
     await registerCurrentAndroidInstallation(token);
+    await secureStorage.setItem(PUSH_DISABLED_KEY, "false");
     return { status: "enabled" };
   } catch (error) {
     console.warn("Push registration could not be completed.", error instanceof Error ? error.name : "unknown");
@@ -78,6 +86,7 @@ export async function enableAndroidPush(): Promise<PushEnableResult> {
 }
 
 export async function autoPromptAndroidPushOnLaunch(): Promise<PushEnableResult> {
+  if (await pushDisabled()) return { status: "denied" };
   if (isExpoGo()) return { status: "expo_go" };
   if (Platform.OS !== "android" || !Device.isDevice) return { status: "unsupported" };
   const easProjectId = projectId();
@@ -107,7 +116,7 @@ export async function autoPromptAndroidPushOnLaunch(): Promise<PushEnableResult>
 }
 
 export async function syncGrantedAndroidPush() {
-  if (isExpoGo() || Platform.OS !== "android" || !Device.isDevice || !projectId()) return;
+  if (await pushDisabled() || isExpoGo() || Platform.OS !== "android" || !Device.isDevice || !projectId()) return;
   try {
     const Notifications = await import("expo-notifications");
     const permission = await Notifications.getPermissionsAsync();
@@ -119,6 +128,23 @@ export async function syncGrantedAndroidPush() {
     // Registration is retried on the next foreground/token refresh. Never block app startup.
     console.warn("Push registration sync failed.", error instanceof Error ? error.name : "unknown");
   }
+}
+
+export async function getAndroidPushEnabled() {
+  if (Platform.OS !== "android" || !Device.isDevice || isExpoGo()) return false;
+  try {
+    const Notifications = await import("expo-notifications");
+    const permission = await Notifications.getPermissionsAsync();
+    return permission.granted && !(await pushDisabled());
+  } catch {
+    return false;
+  }
+}
+
+export async function disableAndroidPush() {
+  const id = await getExistingInstallationId();
+  if (id) await api("/notifications/devices/unregister", { installationId: id });
+  await secureStorage.setItem(PUSH_DISABLED_KEY, "true");
 }
 
 export async function unregisterAndroidPush(sessionToken: string | null) {

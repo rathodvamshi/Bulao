@@ -29,7 +29,7 @@ function classifyMsg91Failure(status: number | null, message: string): { code: s
   if (/invalid.*mobile|invalid.*number|recipient/.test(normalized)) {
     return { code: "PROVIDER_INVALID_RECIPIENT", retryable: false };
   }
-  if (status === 429 || (status !== null && status >= 500)) {
+  if (status === 429 || (status !== null && status >= 500) || /rate.?limit|too many|limit exceeded/.test(normalized)) {
     return { code: "PROVIDER_TRANSIENT_ERROR", retryable: true };
   }
   if (status !== null && status >= 400 && status < 500) {
@@ -139,22 +139,53 @@ export class Msg91OtpProvider implements OtpProvider {
     }
   }
 
-  /**
-   * Sends a backend-generated OTP using MSG91's /api/v5/otp endpoint with custom `otp` parameter.
-   * Retries ONLY clearly transient errors (never timeouts, never permanent template/auth/recipient failures).
-   * Never logs OTP, phone number, or authkey.
-   */
-  async sendCustomOtp(phone: string, otp: string): Promise<SmsDeliveryResult> {
-    const mobile = phone.replace(/^\+/, "");
-    const url = new URL("https://control.msg91.com/api/v5/otp");
-    url.search = new URLSearchParams({
-      mobile,
-      template_id: this.templateId,
-      otp,
-      otp_length: String(AUTH_POLICY.otpDigits),
-      otp_expiry: String(Math.ceil(AUTH_POLICY.otpLifetime / 60)),
-    }).toString();
+  private sanitizeProviderId(rawId: unknown, secrets: string[]): string | undefined {
+    if (typeof rawId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(rawId)) return undefined;
+    return secrets.some((s) => s && rawId.includes(s)) ? undefined : rawId;
+  }
 
+  private async executeJsonPost(
+    url: URL,
+    headers: Record<string, string>,
+    body: string,
+  ): Promise<{ status: number; ok: boolean; redirect: boolean; payload: Record<string, unknown> | null }> {
+    const transport = this.transport;
+    const response = await transport(url, {
+      method: "POST",
+      headers,
+      body,
+      signal: AbortSignal.timeout(AUTH_POLICY.providerTimeoutMs),
+      redirect: "manual",
+    });
+
+    const status = response.status;
+    if (status >= 300 && status < 400) {
+      return { status, ok: false, redirect: true, payload: null };
+    }
+
+    let payload: Record<string, unknown> | null = null;
+    try {
+      const parsed: unknown = await response.json();
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        payload = parsed as Record<string, unknown>;
+      }
+    } catch {
+      payload = null;
+    }
+    return { status, ok: response.ok, redirect: false, payload };
+  }
+
+  private async executeDeliveryWithRetry(
+    eventPrefix: string,
+    operation: "send" | "resend",
+    runAttempt: (attempt: number) => Promise<{
+      status: number;
+      ok: boolean;
+      redirect: boolean;
+      payload: Record<string, unknown> | null;
+      extractSuccessId: (payload: Record<string, unknown>) => { ok: boolean; id?: string };
+    }>,
+  ): Promise<SmsDeliveryResult> {
     const maxAttempts = 1 + AUTH_POLICY.maxSmsRetries;
     let lastResult: SmsDeliveryResult = {
       status: "FAILED",
@@ -165,74 +196,37 @@ export class Msg91OtpProvider implements OtpProvider {
     };
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      let status: number | null = null;
       try {
-        console.log(JSON.stringify({
-          event: "MSG91_CUSTOM_OTP_SEND",
-          requestId: this.requestId,
-          attempt,
-          mobileFormat: { startsWith91: mobile.startsWith("91"), length: mobile.length, isNumeric: /^\d+$/.test(mobile) },
-        }));
-
-        const transport = this.transport;
-        const response = await transport(url, {
-          method: "POST",
-          headers: { authkey: this.key, "Content-Type": "application/json" },
-          body: "{}",
-          signal: AbortSignal.timeout(AUTH_POLICY.providerTimeoutMs),
-          redirect: "manual",
-        });
-
-        status = response.status;
-        if (status >= 300 && status < 400) {
-          console.log(JSON.stringify({ event: "MSG91_DEBUG", requestId: this.requestId, operation: "send", status, code: "PROVIDER_REDIRECT_ERROR" }));
+        const res = await runAttempt(attempt);
+        if (res.redirect) {
+          console.error(JSON.stringify({ event: `${eventPrefix}_ERROR`, requestId: this.requestId, operation, status: res.status, code: "PROVIDER_REDIRECT_ERROR", attempt }));
           return { status: "FAILED", provider: "msg91", errorCode: "PROVIDER_REDIRECT_ERROR", retryable: false, attempts: attempt };
         }
 
-        let payload: unknown = null;
-        try {
-          payload = await response.json();
-        } catch {
-          payload = null;
+        if (res.ok && res.payload) {
+          const parsed = res.extractSuccessId(res.payload);
+          if (parsed.ok) {
+            console.log(JSON.stringify({
+              event: `${eventPrefix}_RESPONSE`,
+              requestId: this.requestId,
+              operation,
+              status: res.status,
+              code: "PROVIDER_SUCCESS",
+              hasProviderRequestId: Boolean(parsed.id),
+            }));
+            return {
+              status: "ACCEPTED",
+              provider: "msg91",
+              providerMessageId: parsed.id,
+              retryable: false,
+              attempts: attempt,
+            };
+          }
         }
 
-        if (response.ok && payload && typeof payload === "object" && !Array.isArray(payload) && (payload as { type?: unknown }).type === "success") {
-          const rawReqId = (payload as { request_id?: unknown }).request_id;
-          const safeReqId = typeof rawReqId === "string" &&
-            /^[a-zA-Z0-9_-]{1,128}$/.test(rawReqId) &&
-            ![this.key, mobile, otp].some((secret) => secret && rawReqId.includes(secret))
-            ? rawReqId : undefined;
-
-          console.log(JSON.stringify({
-            event: "MSG91_DEBUG",
-            requestId: this.requestId,
-            operation: "send",
-            status,
-            code: "PROVIDER_SUCCESS",
-            hasProviderRequestId: Boolean(safeReqId),
-          }));
-
-          return {
-            status: "ACCEPTED",
-            provider: "msg91",
-            providerMessageId: safeReqId,
-            retryable: false,
-            attempts: attempt,
-          };
-        }
-
-        const errMessage = payload && typeof payload === "object" && "message" in payload && typeof (payload as { message?: unknown }).message === "string"
-          ? (payload as { message: string }).message
-          : "";
-        const classified = classifyMsg91Failure(status, errMessage);
-
-        console.log(JSON.stringify({
-          event: "MSG91_DEBUG",
-          requestId: this.requestId,
-          operation: "send",
-          status,
-          code: classified.code,
-        }));
+        const errMessage = res.payload && typeof res.payload.message === "string" ? res.payload.message : "";
+        const classified = classifyMsg91Failure(res.status, errMessage);
+        console.error(JSON.stringify({ event: `${eventPrefix}_ERROR`, requestId: this.requestId, operation, status: res.status, code: classified.code, attempt }));
 
         lastResult = {
           status: "FAILED",
@@ -241,7 +235,6 @@ export class Msg91OtpProvider implements OtpProvider {
           retryable: classified.retryable,
           attempts: attempt,
         };
-
         if (!classified.retryable || attempt === maxAttempts) {
           return lastResult;
         }
@@ -249,8 +242,7 @@ export class Msg91OtpProvider implements OtpProvider {
       } catch (error) {
         const isTimeout = error instanceof Error && ["AbortError", "TimeoutError"].includes(error.name);
         if (isTimeout) {
-          // Do NOT retry on timeout: MSG91 may have already accepted & queued the SMS.
-          console.log(JSON.stringify({ event: "MSG91_DEBUG", requestId: this.requestId, operation: "send", status: null, code: "PROVIDER_TIMEOUT" }));
+          console.error(JSON.stringify({ event: `${eventPrefix}_ERROR`, requestId: this.requestId, operation, status: null, code: "PROVIDER_TIMEOUT", attempt }));
           return {
             status: "UNKNOWN",
             provider: "msg91",
@@ -260,7 +252,7 @@ export class Msg91OtpProvider implements OtpProvider {
           };
         }
 
-        console.log(JSON.stringify({ event: "MSG91_DEBUG", requestId: this.requestId, operation: "send", status, code: "PROVIDER_TRANSPORT_ERROR" }));
+        console.error(JSON.stringify({ event: `${eventPrefix}_ERROR`, requestId: this.requestId, operation, status: null, code: "PROVIDER_TRANSPORT_ERROR", attempt }));
         lastResult = {
           status: "FAILED",
           provider: "msg91",
@@ -278,33 +270,98 @@ export class Msg91OtpProvider implements OtpProvider {
     return lastResult;
   }
 
+  /**
+   * Sends a backend-generated OTP using MSG91's /api/v5/otp endpoint with custom `otp` parameter.
+   * Retries ONLY clearly transient errors (never timeouts, never permanent template/auth/recipient failures).
+   * Never logs OTP, phone number, or authkey.
+   */
+  async sendCustomOtp(phone: string, otp: string): Promise<SmsDeliveryResult> {
+    const mobile = phone.replace(/^\+/, "");
+    const url = new URL("https://control.msg91.com/api/v5/otp");
+    url.search = new URLSearchParams({
+      mobile,
+      template_id: this.templateId,
+      otp,
+      otp_length: String(AUTH_POLICY.otpDigits),
+      otp_expiry: String(Math.ceil(AUTH_POLICY.otpLifetime / 60)),
+    }).toString();
+
+    return this.executeDeliveryWithRetry("MSG91_CUSTOM_OTP", "send", async (attempt) => {
+      console.log(JSON.stringify({
+        event: "MSG91_CUSTOM_OTP_SEND",
+        requestId: this.requestId,
+        attempt,
+        mobileFormat: { startsWith91: mobile.startsWith("91"), length: mobile.length, isNumeric: /^\d+$/.test(mobile) },
+      }));
+      const res = await this.executeJsonPost(url, { authkey: this.key, "Content-Type": "application/json" }, "{}");
+      return {
+        ...res,
+        extractSuccessId: (payload) => ({
+          ok: payload.type === "success",
+          id: this.sanitizeProviderId(payload.request_id, [this.key, mobile, otp]),
+        }),
+      };
+    });
+  }
+
+  async sendWidgetOtp(phone: string): Promise<SmsDeliveryResult> {
+    if (!this.widgetId || !this.tokenAuth) {
+      return { status: "FAILED", provider: "msg91", errorCode: "PROVIDER_AUTH_REJECTED", retryable: false, attempts: 0 };
+    }
+    const mobile = phone.replace(/^\+/, "");
+    const url = new URL("https://api.msg91.com/api/v5/widget/sendOtp");
+    const body = JSON.stringify({ widgetId: this.widgetId, tokenAuth: this.tokenAuth, identifier: mobile });
+
+    return this.executeDeliveryWithRetry("MSG91_WIDGET", "send", async () => {
+      const res = await this.executeJsonPost(url, { "Content-Type": "application/json" }, body);
+      return {
+        ...res,
+        extractSuccessId: (payload) => {
+          const msg = typeof payload.message === "string" && payload.message.length > 0 && !payload.message.includes(this.tokenAuth!)
+            ? payload.message
+            : undefined;
+          return { ok: payload.type === "success" && Boolean(msg), id: msg };
+        },
+      };
+    });
+  }
+
+  async resendWidgetOtp(phone: string, msg91RequestId?: string): Promise<SmsDeliveryResult> {
+    if (!this.widgetId || !this.tokenAuth) {
+      return { status: "FAILED", provider: "msg91", errorCode: "PROVIDER_AUTH_REJECTED", retryable: false, attempts: 0 };
+    }
+    if (msg91RequestId) {
+      try {
+        const retryUrl = new URL("https://api.msg91.com/api/v5/widget/retryOtp");
+        const res = await this.executeJsonPost(
+          retryUrl,
+          { "Content-Type": "application/json" },
+          JSON.stringify({ widgetId: this.widgetId, tokenAuth: this.tokenAuth, reqId: msg91RequestId, retryChannel: 11 }),
+        );
+        if (res.ok && res.payload?.type === "success") {
+          return { status: "ACCEPTED", provider: "msg91", providerMessageId: msg91RequestId, retryable: false, attempts: 1 };
+        }
+        const errMessage = res.payload && typeof res.payload.message === "string" ? res.payload.message : "";
+        const code = res.redirect ? "PROVIDER_REDIRECT_ERROR" : classifyMsg91Failure(res.status, errMessage).code;
+        console.error(JSON.stringify({ event: "MSG91_WIDGET_RETRY_ERROR", requestId: this.requestId, status: res.status, code }));
+      } catch (error) {
+        const isTimeout = error instanceof Error && ["AbortError", "TimeoutError"].includes(error.name);
+        console.error(JSON.stringify({ event: "MSG91_WIDGET_RETRY_ERROR", requestId: this.requestId, status: null, code: isTimeout ? "PROVIDER_TIMEOUT" : "PROVIDER_TRANSPORT_ERROR" }));
+        if (isTimeout) {
+          return { status: "UNKNOWN", provider: "msg91", errorCode: "PROVIDER_TIMEOUT", retryable: false, attempts: 1 };
+        }
+      }
+    }
+    return this.sendWidgetOtp(phone);
+  }
+
   async send(phone: string): Promise<string> {
     if (this.widgetId && this.tokenAuth) {
-      const url = new URL("https://control.msg91.com/api/v5/widget/sendOtpMobile");
-      const transport = this.transport;
-      const response = await transport(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          widgetId: this.widgetId,
-          tokenAuth: this.tokenAuth,
-          identifier: phone.replace(/^\+/, ""),
-        }),
-        signal: AbortSignal.timeout(AUTH_POLICY.providerTimeoutMs),
-      });
-
-      if (!response.ok) {
-        console.error(JSON.stringify({ event: "MSG91_WIDGET_SEND_ERROR", status: response.status }));
+      const delivery = await this.sendWidgetOtp(phone);
+      if (delivery.status !== "ACCEPTED" || !delivery.providerMessageId) {
         throw new ApiError("PROVIDER_UNAVAILABLE", 503, "We couldn't send a code. Please try again later.");
       }
-
-      const data = await response.json() as { type?: string; message?: string };
-      console.log(JSON.stringify({ event: "MSG91_WIDGET_SEND_RESPONSE", requestId: this.requestId, data }));
-      if (data.type !== "success" || !data.message) {
-        throw new ApiError("PROVIDER_UNAVAILABLE", 503, "We couldn't send a code. Please try again later.");
-      }
-
-      return data.message;
+      return delivery.providerMessageId;
     }
 
     const url = new URL("https://control.msg91.com/api/v5/otp");
@@ -333,28 +390,30 @@ export class Msg91OtpProvider implements OtpProvider {
 
   async verify(phone: string, code: string, msg91RequestId?: string): Promise<boolean> {
     if (this.widgetId && this.tokenAuth && msg91RequestId) {
-      const url = new URL("https://control.msg91.com/api/v5/widget/verifyOtp");
-      const transport = this.transport;
-      const response = await transport(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          widgetId: this.widgetId,
-          tokenAuth: this.tokenAuth,
-          reqId: msg91RequestId,
-          otp: code,
-        }),
-        signal: AbortSignal.timeout(AUTH_POLICY.providerTimeoutMs),
-      });
+      const url = new URL("https://api.msg91.com/api/v5/widget/verifyOtp");
+      let res: Awaited<ReturnType<Msg91OtpProvider["executeJsonPost"]>>;
+      try {
+        res = await this.executeJsonPost(
+          url,
+          { "Content-Type": "application/json" },
+          JSON.stringify({ widgetId: this.widgetId, tokenAuth: this.tokenAuth, reqId: msg91RequestId, otp: code }),
+        );
+      } catch {
+        console.error(JSON.stringify({ event: "MSG91_WIDGET_VERIFY_ERROR", requestId: this.requestId, code: "PROVIDER_TRANSPORT_ERROR" }));
+        throw new ApiError("PROVIDER_UNAVAILABLE", 503, "Phone verification is temporarily unavailable. Please try again.");
+      }
 
-      if (!response.ok) {
-        console.error(JSON.stringify({ event: "MSG91_WIDGET_VERIFY_ERROR", status: response.status }));
+      if (res.redirect || res.status >= 500) {
+        console.error(JSON.stringify({ event: "MSG91_WIDGET_VERIFY_ERROR", requestId: this.requestId, status: res.status, code: res.redirect ? "PROVIDER_REDIRECT_ERROR" : "PROVIDER_TRANSIENT_ERROR" }));
+        throw new ApiError("PROVIDER_UNAVAILABLE", 503, "Phone verification is temporarily unavailable. Please try again.");
+      }
+      if (!res.ok) {
+        console.error(JSON.stringify({ event: "MSG91_WIDGET_VERIFY_ERROR", requestId: this.requestId, status: res.status }));
         return false;
       }
 
-      const data = await response.json() as { type?: string; message?: string };
-      console.log(JSON.stringify({ event: "MSG91_WIDGET_VERIFY_RESPONSE", requestId: this.requestId, type: data.type }));
-      return data.type === "success";
+      console.log(JSON.stringify({ event: "MSG91_WIDGET_VERIFY_RESPONSE", requestId: this.requestId, type: res.payload?.type }));
+      return res.payload?.type === "success";
     }
 
     const url = new URL("https://control.msg91.com/api/v5/otp/verify");
@@ -371,30 +430,13 @@ export class Msg91OtpProvider implements OtpProvider {
     );
   }
 
-  async resend(phone: string, msg91RequestId?: string): Promise<void> {
+  async resend(phone: string, msg91RequestId?: string): Promise<string | void> {
     if (this.widgetId && this.tokenAuth) {
-      if (msg91RequestId) {
-        try {
-          const url = new URL("https://control.msg91.com/api/v5/widget/retryOtp");
-          const transport = this.transport;
-          const response = await transport(url, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              widgetId: this.widgetId,
-              tokenAuth: this.tokenAuth,
-              reqId: msg91RequestId,
-            }),
-            signal: AbortSignal.timeout(AUTH_POLICY.providerTimeoutMs),
-          });
-          const data = await response.json() as { type?: string };
-          if (data.type === "success") return;
-        } catch {
-          // fallback to sendOtpMobile
-        }
+      const delivery = await this.resendWidgetOtp(phone, msg91RequestId);
+      if (delivery.status !== "ACCEPTED") {
+        throw new ApiError("PROVIDER_UNAVAILABLE", 503, "We couldn't resend a code. Please try again later.");
       }
-      await this.send(phone);
-      return;
+      return delivery.providerMessageId;
     }
 
     const url = new URL("https://control.msg91.com/api/v5/otp/retry");

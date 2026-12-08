@@ -25,14 +25,26 @@ import { LinearGradient } from "expo-linear-gradient";
 import { BlurView } from "expo-blur";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  type InfiniteData,
+  keepPreviousData,
+  useInfiniteQuery,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { JobCompletionConfirmationSheet, type CompletionInteraction } from "../src/components/JobCompletionConfirmationSheet";
 import { invalidateJobLifecycleQueries } from "../src/api/jobLifecycleCache";
-import * as Location from "expo-location";
+import {
+  CACHE_TIERS,
+  normalizeLocationKey,
+  queryKeys,
+  queryScopeId,
+  shouldShowSkeleton,
+} from "../src/api/queryConfig";
 import { colors } from "../src/components/ui";
 import { useLocation } from "../src/store/location";
 import { useAuth } from "../src/auth";
-import { jobApi } from "../src/api/jobApi";
+import { jobApi, type SearchJobsResult } from "../src/api/jobApi";
 import { api } from "../src/api/client";
 import { getNotificationInbox } from "../src/api/notifications";
 import type { Job, ApplicationItem } from "../src/api/types";
@@ -111,11 +123,9 @@ function useReduceMotion() {
 interface WorkSearchBarProps {
   query: string;
   setQuery: (q: string) => void;
-  refreshing: boolean;
-  onRefresh: () => void;
 }
 
-function WorkSearchBar({ query, setQuery, refreshing, onRefresh }: WorkSearchBarProps) {
+function WorkSearchBar({ query, setQuery }: WorkSearchBarProps) {
   const inputRef = useRef<TextInput>(null);
   const [focused, setFocused] = useState(false);
 
@@ -157,16 +167,6 @@ function WorkSearchBar({ query, setQuery, refreshing, onRefresh }: WorkSearchBar
               <Ionicons name="close-circle" size={18} color={colors.muted} />
             </Pressable>
           ) : null}
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={refreshing ? "Refreshing nearby jobs" : "Reload nearby jobs"}
-            accessibilityState={{ disabled: refreshing, busy: refreshing }}
-            disabled={refreshing}
-            onPress={onRefresh}
-            style={({ pressed }) => [styles.reloadIcon, pressed && styles.actionPressed]}
-          >
-            {refreshing ? <ActivityIndicator size="small" color={colors.green} /> : <Ionicons name="refresh-outline" size={18} color={colors.green} />}
-          </Pressable>
         </View>
       </View>
     </View>
@@ -714,14 +714,17 @@ export default function FindWork() {
     ? params.completionInteractionId[0]
     : params.completionInteractionId;
   const queryClient = useQueryClient();
-  const { location, setLocation, setLocationSheetVisible } = useLocation();
+  const { location, setLocationSheetVisible } = useLocation();
   const insets = useSafeAreaInsets();
   const bottomNavAreaHeight = 68 + Math.max(insets.bottom, 8);
   const jobsBottomClearance = Math.max(108, bottomNavAreaHeight + 28);
   const jobsBottomFadeHeight = bottomNavAreaHeight + 56;
-  const locationSelectorWidth = Math.max(72, Math.min(195, screenWidth - 32 - 76 - 40 - 20));
+  const locationSelectorWidth = Math.max(72, Math.min(195, screenWidth - 32 - 96 - 40 - 24));
   const { session, user } = useAuth();
   const userId = user?.id || session?.userId || null;
+  const token = session?.token || null;
+  const scopeId = queryScopeId(userId, token);
+  const locKey = normalizeLocationKey(location);
   const reduceMotion = useReduceMotion();
   const resultsOpacity = useRef(new Animated.Value(1)).current;
   const resultsOffset = useRef(new Animated.Value(0)).current;
@@ -732,7 +735,6 @@ export default function FindWork() {
   const jobsDirectionTravel = useRef(0);
   const isJobsFingerDragging = useRef(false);
   const lastIntentDirection = useRef(0);
-  const filterTransitionPending = useRef(false);
 
   useEffect(() => {
     Animated.timing(bottomFadeOpacity, {
@@ -754,90 +756,156 @@ export default function FindWork() {
   const [radiusKm, setRadiusKm] = useState<number>(5);
   const [category, setCategory] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const searchQueryRef = useRef("");
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState("");
   useEffect(() => {
-    searchQueryRef.current = searchQuery;
+    const timer = setTimeout(() => setDebouncedSearchQuery(searchQuery.trim()), 250);
+    return () => clearTimeout(timer);
   }, [searchQuery]);
 
-  const [jobs, setJobs] = useState<Job[]>([]);
   const feedListRef = useRef<FlatList<FindWorkFeedItem>>(null);
   useEffect(() => {
     if (searchQuery) feedListRef.current?.scrollToOffset({ offset: 0, animated: true });
   }, [searchQuery]);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
-  const nextCursorRef = useRef<string | null>(null);
-  useEffect(() => {
-    nextCursorRef.current = nextCursor;
-  }, [nextCursor]);
-  const [isLoading, setIsLoading] = useState(false);
-  const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const refreshInProgress = useRef(false);
-  const [jobsError, setJobsError] = useState<string | null>(null);
-  const jobsRequestId = useRef(0);
-  const jobsSearchKey = useRef<string | null>(null);
   const applyingJobIds = useRef(new Set<string>());
   const [selectedJob, setSelectedJob] = useState<Job | null>(null);
   const [appsModalJob, setAppsModalJob] = useState<Job | null>(null);
 
-  const beginFilterTransition = useCallback(() => {
-    if (!location) return;
-    filterTransitionPending.current = true;
-    jobsRequestId.current += 1;
-    jobsSearchKey.current = null;
-    nextCursorRef.current = null;
-    setJobs([]);
-    setNextCursor(null);
-    setIsLoadingMore(false);
-    setIsLoading(true);
-    if (reduceMotion) return;
-    resultsOpacity.stopAnimation();
-    resultsOffset.stopAnimation();
-    Animated.parallel([
-      Animated.timing(resultsOpacity, { toValue: 0.62, duration: 120, useNativeDriver: true }),
-      Animated.timing(resultsOffset, { toValue: 3, duration: 120, useNativeDriver: true }),
-    ]).start();
-  }, [location, reduceMotion, resultsOpacity, resultsOffset]);
+  const jobsQueryKey = useMemo(
+    () => queryKeys.nearbyJobs(scopeId, locKey, radiusKm, category, debouncedSearchQuery),
+    [scopeId, locKey, radiusKm, category, debouncedSearchQuery],
+  );
+  const appsQueryKey = useMemo(() => queryKeys.seekerApplications(scopeId), [scopeId]);
+  const notificationsQueryKey = useMemo(
+    () => queryKeys.notifications(scopeId, "seeker", "work"),
+    [scopeId],
+  );
 
-  const handleRadiusChange = useCallback((nextRadius: number) => {
-    if (nextRadius === radiusKm) return;
-    beginFilterTransition();
-    setRadiusKm(nextRadius);
-  }, [beginFilterTransition, radiusKm]);
+  const skipMountAnimation = useRef(
+    queryClient.getQueryData(jobsQueryKey) !== undefined ||
+      queryClient.getQueryData(appsQueryKey) !== undefined,
+  ).current;
 
-  const handleCategoryChange = useCallback((nextCategory: string | null) => {
-    if (nextCategory === category) return;
-    beginFilterTransition();
-    setCategory(nextCategory);
-  }, [beginFilterTransition, category]);
+  const jobsQuery = useInfiniteQuery<
+    SearchJobsResult,
+    Error,
+    InfiniteData<SearchJobsResult, string | undefined>,
+    ReturnType<typeof queryKeys.nearbyJobs>,
+    string | undefined
+  >({
+    queryKey: jobsQueryKey,
+    initialPageParam: undefined,
+    enabled: Boolean(location),
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
+    placeholderData: keepPreviousData,
+    queryFn: ({ pageParam }) =>
+      jobApi.searchJobs(
+        {
+          latitude: location!.latitude,
+          longitude: location!.longitude,
+          radiusKm,
+          categoryId: category,
+          q: debouncedSearchQuery || undefined,
+          cursor: pageParam ? String(pageParam) : undefined,
+        },
+        token,
+      ),
+    getNextPageParam: (lastPage) =>
+      lastPage?.nextCursor != null ? String(lastPage.nextCursor) : undefined,
+  });
+
+  const jobs = useMemo(() => {
+    const uniqueMap = new Map<string, Job>();
+    for (const page of jobsQuery.data?.pages ?? []) {
+      for (const item of page?.items ?? []) {
+        if (item?.id) uniqueMap.set(item.id, item);
+      }
+    }
+    return Array.from(uniqueMap.values());
+  }, [jobsQuery.data]);
+
+  const isLoading = Boolean(location) && shouldShowSkeleton(jobsQuery.isPending, jobsQuery.data);
+  const isLoadingMore = jobsQuery.isFetchingNextPage;
+  const jobsError = jobsQuery.isError
+    ? jobsQuery.error instanceof Error
+      ? jobsQuery.error.message
+      : "Could not load nearby jobs."
+    : null;
 
   useEffect(() => {
-    if (isLoading || !filterTransitionPending.current) return;
-    filterTransitionPending.current = false;
     if (reduceMotion) {
       resultsOpacity.setValue(1);
       resultsOffset.setValue(0);
       return;
     }
-    Animated.parallel([
-      Animated.timing(resultsOpacity, { toValue: 1, duration: 240, useNativeDriver: true }),
-      Animated.timing(resultsOffset, { toValue: 0, duration: 240, useNativeDriver: true }),
-    ]).start();
-  }, [isLoading, reduceMotion, resultsOpacity, resultsOffset]);
+    Animated.timing(resultsOpacity, {
+      toValue: jobsQuery.isPlaceholderData ? 0.72 : 1,
+      duration: 160,
+      useNativeDriver: true,
+    }).start();
+  }, [jobsQuery.isPlaceholderData, reduceMotion, resultsOpacity, resultsOffset]);
+
+  const handleRadiusChange = useCallback(
+    (nextRadius: number) => {
+      if (nextRadius === radiusKm) return;
+      setRadiusKm(nextRadius);
+    },
+    [radiusKm],
+  );
+
+  const handleCategoryChange = useCallback(
+    (nextCategory: string | null) => {
+      if (nextCategory === category) return;
+      setCategory(nextCategory);
+    },
+    [category],
+  );
 
   // Applications tab state
-  const [applications, setApplications] = useState<ApplicationItem[]>([]);
+  const appsQuery = useQuery({
+    queryKey: appsQueryKey,
+    enabled: Boolean(token && userId),
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
+    queryFn: async () => {
+      const res = await api<ApplicationItem[]>("/applications?role=seeker&kind=job");
+      const seen = new Set<string>();
+      return (res || []).filter((item) => {
+        if (!item.id || seen.has(item.id)) return false;
+        seen.add(item.id);
+        return true;
+      });
+    },
+  });
+  const applications = appsQuery.data ?? [];
   const [historyLimit, setHistoryLimit] = useState(15);
-  const [appsLoading, setAppsLoading] = useState(false);
+  const appsLoading = Boolean(token && userId) && shouldShowSkeleton(appsQuery.isPending, appsQuery.data);
   const [appsRefreshing, setAppsRefreshing] = useState(false);
-  const [appsError, setAppsError] = useState<string | null>(null);
+  const appsError = appsQuery.isError
+    ? appsQuery.error instanceof Error
+      ? appsQuery.error.message
+      : "Could not load your applications."
+    : null;
   const [selectedAppFilter, setSelectedAppFilter] = useState<string>("all");
+  const enrichedJobTimesRef = useRef(new Set<string>());
   useEffect(() => {
     let cancelled = false;
     const missingTimes = applications
-      .filter((item) => item.status === "COMPLETED" && item.jobId && (!item.startTime || !item.endTime))
+      .filter(
+        (item) =>
+          item.status === "COMPLETED" &&
+          item.jobId &&
+          (!item.startTime || !item.endTime) &&
+          !enrichedJobTimesRef.current.has(item.jobId),
+      )
       .slice(0, historyLimit);
     if (missingTimes.length === 0) return;
+
+    for (const item of missingTimes) {
+      if (item.jobId) enrichedJobTimesRef.current.add(item.jobId);
+    }
 
     void Promise.allSettled(
       missingTimes.map(async (item) => ({
@@ -856,7 +924,8 @@ export default function FindWork() {
         }
       }
       if (timesByApplication.size === 0) return;
-      setApplications((current) => {
+      queryClient.setQueryData<ApplicationItem[]>(appsQueryKey, (current) => {
+        if (!current) return current;
         let changed = false;
         const updated = current.map((item) => {
           const times = timesByApplication.get(item.id);
@@ -868,15 +937,11 @@ export default function FindWork() {
       });
     });
 
-    return () => { cancelled = true; };
-  }, [applications, historyLimit]);
-  const [appsFilterLoading, setAppsFilterLoading] = useState(false);
-  useEffect(() => {
-    if (activeTab !== "applications") return;
-    setAppsFilterLoading(true);
-    const timer = setTimeout(() => setAppsFilterLoading(false), 360);
-    return () => clearTimeout(timer);
-  }, [activeTab, selectedAppFilter]);
+    return () => {
+      cancelled = true;
+    };
+  }, [applications, historyLimit, appsQueryKey, queryClient]);
+  const appsFilterLoading = false;
   useEffect(() => {
     if (notificationApplicationId) {
       setActiveTab("applications");
@@ -896,10 +961,11 @@ export default function FindWork() {
   const openedCompletionNotificationId = useRef<string | null>(null);
 
   const completionActivityQuery = useQuery({
-    queryKey: ["seeker-completion-activity", userId],
+    queryKey: queryKeys.seekerCompletionActivity(scopeId),
     queryFn: () => api<{ interactions: CompletionInteraction[] }>("/activity"),
     enabled: !!session?.token && !!userId,
-    staleTime: 30000,
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
   });
 
   const pendingCompletionPrompts = useMemo(() => {
@@ -972,9 +1038,8 @@ export default function FindWork() {
   );
 
   useEffect(() => {
-    // Clear user applications and prompt state immediately on account switch
-    setApplications([]);
-    setAppsError(null);
+    // Clear ephemeral prompt state immediately on account switch
+    enrichedJobTimesRef.current.clear();
     dismissedCompletionIds.current.clear();
     setCompletionPrompt(null);
   }, [userId]);
@@ -1040,119 +1105,20 @@ export default function FindWork() {
     setCancelConfirmApp(item);
   };
 
-  // Notifications state
-  const [unreadCount, setUnreadCount] = useState<number>(0);
+  // Notifications query shared with NotificationsScreen badge & inbox
+  const notificationsQuery = useQuery({
+    queryKey: notificationsQueryKey,
+    queryFn: () => getNotificationInbox("seeker", "work"),
+    enabled: Boolean(token && userId),
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
+  });
+  const unreadCount = notificationsQuery.data?.unreadCount || 0;
 
-  const checkUnread = useCallback(async () => {
-    if (!session?.token) return;
-    try {
-      const res = await getNotificationInbox("seeker", "work");
-      setUnreadCount(res?.unreadCount || 0);
-    } catch {
-      setUnreadCount(0);
-    }
-  }, [session?.token]);
-
-  useFocusEffect(
-    useCallback(() => {
-      void checkUnread();
-    }, [checkUnread])
-  );
-
-  // Auto-request location in background if not already set
-  useEffect(() => {
-    if (!location) {
-      void (async () => {
-        try {
-          const { status } = await Location.getForegroundPermissionsAsync();
-          if (status === "granted") {
-            const loc = await Location.getLastKnownPositionAsync() || await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
-            if (loc?.coords) {
-              let area = "Current Location";
-              try {
-                const [a] = await Location.reverseGeocodeAsync(loc.coords);
-                area = [a?.subregion || a?.district || a?.city, a?.region].filter(Boolean).join(", ") || "Current Location";
-              } catch {}
-              setLocation({ latitude: loc.coords.latitude, longitude: loc.coords.longitude, area });
-            }
-          }
-        } catch {}
-      })();
-    }
-  }, [location, setLocation]);
-
-  // Fetch jobs with cursor-based lazy loading
-  const fetchJobs = useCallback(async (reset = true) => {
-    if (!location) {
-      jobsRequestId.current += 1;
-      setJobs([]);
-      setNextCursor(null);
-      setJobsError(null);
-      setIsLoading(false);
-      setIsLoadingMore(false);
-      return;
-    }
-    const query = searchQueryRef.current.trim();
-    const searchKey = `${location.latitude}:${location.longitude}:${radiusKm}:${category ?? "all"}:${query.toLowerCase()}`;
-    if (reset && jobsSearchKey.current !== searchKey) {
-      jobsSearchKey.current = searchKey;
-      nextCursorRef.current = null;
-      setNextCursor(null);
-      setJobs([]);
-    }
-    const requestId = ++jobsRequestId.current;
-    try {
-      setJobsError(null);
-      if (reset) {
-        setIsLoading(true);
-      } else {
-        setIsLoadingMore(true);
-      }
-
-      const cursor = reset ? undefined : (nextCursorRef.current || undefined);
-
-      const res = await jobApi.searchJobs({
-        latitude: location.latitude,
-        longitude: location.longitude,
-        radiusKm,
-        categoryId: category,
-        q: query || undefined,
-        cursor: cursor ? String(cursor) : undefined,
-      }, session?.token);
-      if (requestId !== jobsRequestId.current) return;
-
-      const newItems = res?.items || [];
-      setJobs((prev) => {
-        const base = reset ? [] : prev;
-        const uniqueMap = new Map<string, Job>();
-        for (const item of base) {
-          if (item?.id) uniqueMap.set(item.id, item);
-        }
-        for (const item of newItems) {
-          if (item?.id) uniqueMap.set(item.id, item);
-        }
-        return Array.from(uniqueMap.values());
-      });
-
-      setNextCursor(res?.nextCursor != null ? String(res.nextCursor) : null);
-    } catch (err) {
-      console.error("Failed to fetch jobs:", err);
-      if (requestId === jobsRequestId.current) {
-        setJobsError(err instanceof Error ? err.message : "Could not load nearby jobs.");
-      }
-    } finally {
-      if (requestId === jobsRequestId.current) {
-        setIsLoading(false);
-        setIsLoadingMore(false);
-      }
-    }
-  }, [location, radiusKm, category, session?.token]);
-
-  useEffect(() => {
-    if (activeTab !== "jobs" || !location) return;
-    const timer = setTimeout(() => void fetchJobs(true), 300);
-    return () => clearTimeout(timer);
-  }, [searchQuery, activeTab, location, fetchJobs]);
+  const fetchJobs = useCallback(async () => {
+    if (!location) return;
+    await jobsQuery.refetch();
+  }, [jobsQuery, location]);
 
   const refreshJobs = useCallback(async () => {
     if (refreshInProgress.current) return;
@@ -1162,58 +1128,59 @@ export default function FindWork() {
     }
     refreshInProgress.current = true;
     setIsRefreshing(true);
-    void queryClient.invalidateQueries({ queryKey: ["seeker-completion-activity", userId] });
     try {
-      await fetchJobs(true);
+      await Promise.allSettled([
+        jobsQuery.refetch(),
+        completionActivityQuery.refetch(),
+        notificationsQuery.refetch(),
+      ]);
     } finally {
       refreshInProgress.current = false;
       setIsRefreshing(false);
     }
-  }, [fetchJobs, location, queryClient, setLocationSheetVisible, userId]);
+  }, [completionActivityQuery, jobsQuery, location, notificationsQuery, setLocationSheetVisible]);
 
-  // Fetch seeker applications
   const fetchApplications = useCallback(async () => {
-    try {
-      setAppsLoading(true);
-      setAppsError(null);
-      const res = await api<ApplicationItem[]>("/applications?role=seeker&kind=job");
-      const seen = new Set<string>();
-      const deduped = (res || []).filter((item) => {
-        if (!item.id || seen.has(item.id)) return false;
-        seen.add(item.id);
-        return true;
-      });
-      setApplications(deduped);
-    } catch (err) {
-      console.error("Failed to fetch applications:", err);
-      setAppsError(err instanceof Error ? err.message : "Could not load your applications.");
-    } finally {
-      setAppsLoading(false);
-    }
-  }, []);
+    await appsQuery.refetch();
+  }, [appsQuery]);
 
-  const fetchJobsRef = useRef(fetchJobs);
-  fetchJobsRef.current = fetchJobs;
-  const fetchApplicationsRef = useRef(fetchApplications);
-  fetchApplicationsRef.current = fetchApplications;
-
-  // Refresh data only when this screen is focused or active tab changes
+  // Background SWR sync when returning to this screen (only if stale)
   useFocusEffect(
     useCallback(() => {
-      dismissedCompletionIds.current.clear();
-      void queryClient.invalidateQueries({ queryKey: ["seeker-completion-activity", userId] });
-      if (activeTab === "jobs") {
-        void fetchJobsRef.current(true);
-      } else if (activeTab === "applications") {
-        void fetchApplicationsRef.current();
+      const refetches: Promise<unknown>[] = [];
+      if (token && userId) {
+        refetches.push(queryClient.refetchQueries({ queryKey: notificationsQueryKey, stale: true }));
+        refetches.push(
+          queryClient.refetchQueries({
+            queryKey: queryKeys.seekerCompletionActivity(scopeId),
+            stale: true,
+          }),
+        );
+        if (activeTab === "applications") {
+          refetches.push(queryClient.refetchQueries({ queryKey: appsQueryKey, stale: true }));
+        }
       }
-    }, [activeTab, queryClient, userId])
+      if (activeTab === "jobs" && location) {
+        refetches.push(queryClient.refetchQueries({ queryKey: jobsQueryKey, stale: true }));
+      }
+      if (refetches.length > 0) void Promise.allSettled(refetches);
+    }, [
+      activeTab,
+      appsQueryKey,
+      jobsQueryKey,
+      location,
+      notificationsQueryKey,
+      queryClient,
+      scopeId,
+      token,
+      userId,
+    ]),
   );
 
   // Load more jobs when end is reached
   const handleLoadMore = () => {
-    if (!isLoading && !isLoadingMore && nextCursor) {
-      fetchJobs(false);
+    if (jobsQuery.hasNextPage && !jobsQuery.isFetchingNextPage) {
+      void jobsQuery.fetchNextPage();
     }
   };
 
@@ -1254,34 +1221,46 @@ export default function FindWork() {
 
 
 
+  const patchNearbyJobCache = (
+    jobId: string,
+    updater: (job: Job) => Job,
+  ) => {
+    queryClient.setQueriesData<InfiniteData<SearchJobsResult, string | undefined>>(
+      { queryKey: ["jobs-nearby", scopeId] },
+      (old) => {
+        if (!old) return old;
+        return {
+          ...old,
+          pages: old.pages.map((page) => ({
+            ...page,
+            items: (page.items ?? []).map((item) =>
+              item.id === jobId ? updater(item) : item,
+            ),
+          })),
+        };
+      },
+    );
+  };
+
   // 1-Click apply handler with instant optimistic feedback
   const handleApplyJob = async (job: Job) => {
     if (job.myApplication || applyingJobIds.current.has(job.id)) return;
     applyingJobIds.current.add(job.id);
     const originalApplication = job.myApplication;
-    setJobs((prev) =>
-      prev.map((j) =>
-        j.id === job.id
-          ? { ...j, myApplication: { id: `optimistic-${job.id}`, status: "PENDING" } }
-          : j
-      )
-    );
+    patchNearbyJobCache(job.id, (j) => ({
+      ...j,
+      myApplication: { id: `optimistic-${job.id}`, status: "PENDING" },
+    }));
     try {
       await api(`/jobs/${job.id}/apply`, {});
-      void fetchApplications();
-      void fetchJobs(true);
-      void queryClient.invalidateQueries({ queryKey: ["activity"] });
-      void queryClient.invalidateQueries({ queryKey: ["job", job.id] });
-      void queryClient.invalidateQueries({ queryKey: ["nearby"] });
+      void invalidateJobLifecycleQueries(queryClient);
       showToast("Application sent successfully");
     } catch (err: any) {
       // Revert if API failed
-      setJobs((prev) =>
-        prev.map((j) =>
-          j.id === job.id && j.myApplication?.id === `optimistic-${job.id}`
-            ? { ...j, myApplication: originalApplication }
-            : j
-        )
+      patchNearbyJobCache(job.id, (j) =>
+        j.myApplication?.id === `optimistic-${job.id}`
+          ? { ...j, myApplication: originalApplication }
+          : j,
       );
       throw new Error(err?.message || "Failed to submit application.");
     } finally {
@@ -1296,11 +1275,10 @@ export default function FindWork() {
       setIsDeleting(true);
       await api(`/applications/${deletingApp.id}/action`, { action: "delete" });
       const targetId = deletingApp.id;
-      const targetJobId = deletingApp.jobId;
-      setApplications((prev) => prev.filter((a) => a.id !== targetId));
-      void queryClient.invalidateQueries({ queryKey: ["job", targetJobId] });
-      void queryClient.invalidateQueries({ queryKey: ["applications"] });
-      void queryClient.invalidateQueries({ queryKey: ["activity"] });
+      queryClient.setQueryData<ApplicationItem[]>(appsQueryKey, (prev) =>
+        (prev ?? []).filter((a) => a.id !== targetId),
+      );
+      void invalidateJobLifecycleQueries(queryClient);
       setDeletingApp(null);
       showToast("Removed from your history");
     } catch (err: any) {
@@ -1320,25 +1298,27 @@ export default function FindWork() {
         action: "cancel",
         reason,
       });
-      setApplications((prev) =>
-        prev.map((a) =>
+      queryClient.setQueryData<ApplicationItem[]>(appsQueryKey, (prev) =>
+        (prev ?? []).map((a) =>
           a.id === targetId
             ? { ...a, status: "CANCELLED_BY_SEEKER", cancellationReason: reason }
-            : a
-        )
+            : a,
+        ),
       );
-      setJobs((prev) => prev.map((job) =>
-        job.id === targetJobId && job.myApplication?.id === targetId
-          ? { ...job, myApplication: { id: targetId, status: "CANCELLED_BY_SEEKER" } }
-          : job,
-      ));
-      void queryClient.invalidateQueries({ queryKey: ["job", targetJobId] });
-      void queryClient.invalidateQueries({ queryKey: ["nearby"] });
-      void queryClient.invalidateQueries({ queryKey: ["provider-recent-jobs"] });
+      if (targetJobId) {
+        patchNearbyJobCache(targetJobId, (job) =>
+          job.myApplication?.id === targetId
+            ? { ...job, myApplication: { id: targetId, status: "CANCELLED_BY_SEEKER" } }
+            : job,
+        );
+      }
+      void invalidateJobLifecycleQueries(queryClient);
       showToast("Application cancelled");
       // Auto-remove from the list after 7 seconds so seeker history stays clean
       setTimeout(() => {
-        setApplications((prev) => prev.filter((a) => a.id !== targetId));
+        queryClient.setQueryData<ApplicationItem[]>(appsQueryKey, (prev) =>
+          (prev ?? []).filter((a) => a.id !== targetId),
+        );
       }, 7000);
     } catch (err: any) {
       throw new Error(err?.message || "Could not cancel application.");
@@ -1534,7 +1514,7 @@ export default function FindWork() {
   const jobTopHeader = (
     <View style={[styles.topBar, { paddingTop: 6 }]}>
       {brandNavigation}
-      <WorkSearchBar query={searchQuery} setQuery={setSearchQuery} refreshing={isRefreshing} onRefresh={() => void refreshJobs()} />
+      <WorkSearchBar query={searchQuery} setQuery={setSearchQuery} />
     </View>
   );
 
@@ -1545,7 +1525,7 @@ export default function FindWork() {
         <View style={styles.errorBanner}>
           <Ionicons name="cloud-offline-outline" size={17} color="#A64B35" />
           <Text style={styles.errorBannerText}>Couldn’t refresh jobs. Showing the last results.</Text>
-          <Pressable onPress={() => void fetchJobs(true)}><Text style={styles.errorBannerAction}>Retry</Text></Pressable>
+          <Pressable onPress={() => void fetchJobs()}><Text style={styles.errorBannerAction}>Retry</Text></Pressable>
         </View>
       ) : null}
     </View>
@@ -1564,7 +1544,7 @@ export default function FindWork() {
     >
       <StatusBar style="light" backgroundColor="#103F34" translucent={false} />
       {/* Main Tab Content */}
-      <PageTransition key={activeTab} style={{ flex: 1 }}>
+      <PageTransition skipAnimation={skipMountAnimation} style={{ flex: 1 }}>
       {activeTab !== "jobs" ? <View style={[styles.topBar, { paddingTop: insets.top + 6 }]}>{brandNavigation}</View> : null}
       {activeTab === "jobs" ? (
         <View style={styles.mainContent}>
@@ -1613,7 +1593,7 @@ export default function FindWork() {
                       <View style={styles.emptyStateIcon}><Ionicons name="cloud-offline-outline" size={27} color="#176B58" /></View>
                       <Text style={styles.emptyStateTitle}>Jobs didn’t load</Text>
                       <Text style={styles.emptyStateBody}>{jobsError}</Text>
-                      <Pressable accessibilityRole="button" style={styles.emptyStateAction} onPress={() => void fetchJobs(true)}>
+                      <Pressable accessibilityRole="button" style={styles.emptyStateAction} onPress={() => void fetchJobs()}>
                         <Ionicons name="refresh-outline" size={17} color="#FFFFFF" />
                         <Text style={styles.emptyStateActionText}>Try again</Text>
                       </Pressable>
@@ -1880,7 +1860,7 @@ export default function FindWork() {
                         <Text style={styles.appTitle} numberOfLines={2}>
                           {formatJobTitle(item.title)}
                         </Text>
-                        <View
+                        {!isCompleted && <View
                           style={[
                             styles.appBadge,
                             isAccepted && styles.appBadgeAccepted,
@@ -1922,7 +1902,7 @@ export default function FindWork() {
                               ? "Withdrawn"
                               : "Cancelled"}
                           </Text>
-                        </View>
+                        </View>}
                       </View>
 
                       {/* Location Capsule Row (matches JobCard location row) */}
@@ -1934,18 +1914,10 @@ export default function FindWork() {
                                 <Ionicons name="location" size={15} color="#176B58" />
                               </View>
                               <View style={styles.historyLocationCopy}>
-                                <Text style={styles.historyLocationLabel}>LOCATION</Text>
                                 <Text style={styles.historyLocationValue} numberOfLines={1}>
                                   {item.area || "Worksite location"}
                                 </Text>
                               </View>
-                            </View>
-                            <View style={styles.historyLocationDivider} />
-                            <View style={styles.historyCategoryCell}>
-                              <Text style={styles.historyLocationLabel}>CATEGORY</Text>
-                              <Text style={styles.historyLocationValue} numberOfLines={1}>
-                                {item.roleName || item.categoryName || "Work"}
-                              </Text>
                             </View>
                           </>
                         ) : (
@@ -1965,8 +1937,8 @@ export default function FindWork() {
                         )}
                       </View>
 
-                      {/* 3-Column Info Grid (matches JobCard info grid) */}
-                      <View style={[styles.appInfoGrid, isCompleted && styles.historyDateTimeGrid]}>
+                      {/* Completed history keeps date, time and category together in one compact grid. */}
+                      <View style={[styles.appInfoGrid, isCompleted && styles.historyInfoGrid]}>
                         <View style={styles.appInfoCell}>
                           <Text style={styles.appInfoLabel}>DATE</Text>
                           <Text style={styles.appInfoValue} numberOfLines={1}>
@@ -1980,13 +1952,13 @@ export default function FindWork() {
                             {isCompleted ? historyTimeDisplay : timeDisplay}
                           </Text>
                         </View>
-                        {!isCompleted ? <View style={styles.appInfoDivider} /> : null}
-                        {!isCompleted ? <View style={styles.appInfoCell}>
+                        <View style={styles.appInfoDivider} />
+                        <View style={styles.appInfoCell}>
                           <Text style={styles.appInfoLabel}>CATEGORY</Text>
                           <Text style={styles.appInfoValue} numberOfLines={1}>
                             {item.categoryName || item.roleName || "General"}
                           </Text>
-                        </View> : null}
+                        </View>
                       </View>
 
                       {/* Contact Unlocked Card (when accepted / in-progress) with direct Call button */}
@@ -2588,7 +2560,6 @@ const styles = StyleSheet.create({
   searchActions: { flexDirection: "row", alignItems: "center", gap: 2, paddingRight: 5 },
   searchIcon: { width: 42, minHeight: 46, alignItems: "center", justifyContent: "center" },
   clearSearchIcon: { width: 30, height: 38, alignItems: "center", justifyContent: "center" },
-  reloadIcon: { width: 38, height: 38, alignItems: "center", justifyContent: "center", borderRadius: 12, backgroundColor: "#E8F1EB" },
   // Ultra-Premium Category Rail Styles
   categoryRailContainer: {
     width: "100%",
@@ -3415,23 +3386,21 @@ const styles = StyleSheet.create({
     backgroundColor: "#F3F7F4",
   },
   historyLocationGrid: {
-    minHeight: 53,
+    minHeight: 46,
     flexDirection: "row",
-    paddingHorizontal: 9,
-    paddingVertical: 7,
-    gap: 10,
+    paddingHorizontal: 7,
+    paddingVertical: 5,
+    gap: 8,
     borderWidth: 1,
     borderColor: "#E7EEE9",
     backgroundColor: "#F8FAF8",
     borderRadius: 12,
   },
-  historyLocationCell: { flex: 1.2, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 7 },
+  historyLocationCell: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 7 },
   historyLocationCopy: { flex: 1, minWidth: 0, gap: 2 },
   historyLocationLabel: { fontSize: 8, lineHeight: 10, fontWeight: "800", color: "#87958D", letterSpacing: 0.65 },
   historyLocationValue: { color: "#243C30", fontSize: 11.5, lineHeight: 15, fontWeight: "700" },
-  historyLocationDivider: { width: 1, alignSelf: "stretch", backgroundColor: "#E1E9E3" },
-  historyCategoryCell: { flex: 0.8, minWidth: 0, justifyContent: "center", gap: 2 },
-  historyDateTimeGrid: { minHeight: 38, paddingVertical: 2, marginBottom: 5 },
+  historyInfoGrid: { minHeight: 38, paddingVertical: 2, marginBottom: 5 },
   appLocationIcon: {
     width: 22,
     height: 22,

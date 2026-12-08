@@ -1,139 +1,54 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { matchAndNotifyNearbyWorkers, type JobForMatching } from "../src/modules/jobs/matcher";
 import type { Env } from "../src/config/env";
-
-describe("Nearby Job Candidate Matcher", () => {
-  let mockPrepare: ReturnType<typeof vi.fn>;
-  let mockEnv: Env;
-
-  beforeEach(() => {
-    mockPrepare = vi.fn();
-    mockEnv = {
-      DB: {
-        prepare: mockPrepare,
-      } as any,
-      PUSH_DELIVERIES: {} as any,
-    } as Env;
+import { createNotification } from "../src/modules/notifications/service";
+vi.mock("../src/modules/notifications/service", () => ({ createNotification: vi.fn().mockResolvedValue(undefined) }));
+vi.mock("../src/modules/notifications/push", () => ({ dispatchPendingPushes: vi.fn().mockResolvedValue(undefined) }));
+const job: JobForMatching = { id: "job", ownerId: "owner", categoryId: "repair", roleId: "electrician", title: "Repair", area: "Hyderabad", latitude: 17.44, longitude: 78.39, payPaise: 50000, payUnit: "job" };
+const candidate = (id: string, overrides = {}) => ({ baseKey: `W:${id}`, userId: id, latitude: 17.441, longitude: 78.39, radiusKm: 10, hasCategoryProfile: 1, hasPastCategoryHistory: 0, ...overrides });
+function setup(pages: unknown[][]) {
+  const all = vi.fn();
+  for (const page of pages) all.mockResolvedValueOnce({ results: page });
+  all.mockResolvedValue({ results: [] });
+  const bind = vi.fn().mockReturnValue({ all });
+  const prepare = vi.fn().mockReturnValue({ bind });
+  return { env: { DB: { prepare } } as unknown as Env, prepare, bind, all };
+}
+beforeEach(() => vi.clearAllMocks());
+describe("nearby job alerts", () => {
+  it("does not query for invalid coordinates", async () => {
+    const { env, prepare } = setup([]);
+    expect(await matchAndNotifyNearbyWorkers({ ...job, latitude: NaN }, env)).toBe(0);
+    expect(prepare).not.toHaveBeenCalled();
   });
-
-  const testJob: JobForMatching = {
-    id: "job-101",
-    ownerId: "poster-001",
-    categoryId: "tuition",
-    roleId: "math-tutor",
-    title: "10th Class Math Tutor",
-    area: "Madhapur",
-    latitude: 17.4483,
-    longitude: 78.3915,
-    payPaise: 50000,
-    payUnit: "hr",
-  };
-
-  it("returns 0 if no candidates have active devices or matching signals", async () => {
-    mockPrepare.mockReturnValue({
-      bind: vi.fn().mockReturnThis(),
-      all: vi.fn().mockResolvedValue({ results: [] }),
-    });
-
-    const count = await matchAndNotifyNearbyWorkers(testJob, mockEnv);
-    expect(count).toBe(0);
+  it("enforces coverage even for a strong category match", async () => {
+    const { env } = setup([[candidate("far", { latitude: 17.54, radiusKm: 3 }), candidate("near")]]);
+    expect(await matchAndNotifyNearbyWorkers(job, env)).toBe(1);
+    expect(vi.mocked(createNotification).mock.calls[0]?.[1].userId).toBe("near");
   });
-
-  it("matches and scores candidate with role profile and proximity", async () => {
-    const candidateRow = {
-      userId: "worker-001",
-      hasCategoryProfile: 1,
-      hasPastCategoryHistory: 0,
-      userArea: "Madhapur",
-      savedLat: 17.4500, // ~300 meters away
-      savedLng: 78.3920,
-    };
-
-    const mockRun = vi.fn().mockResolvedValue({ success: true });
-    mockPrepare.mockImplementation((sql: string) => {
-      if (sql.includes("SELECT") && sql.includes("push_devices")) {
-        return {
-          bind: vi.fn().mockReturnThis(),
-          all: vi.fn().mockResolvedValue({ results: [candidateRow] }),
-        };
-      }
-      return {
-        bind: vi.fn().mockReturnThis(),
-        run: mockRun,
-        all: vi.fn().mockResolvedValue({ results: [] }),
-      };
-    });
-
-    const count = await matchAndNotifyNearbyWorkers(testJob, mockEnv);
-    expect(count).toBe(1);
-
-    // Verify notification was inserted
-    const insertCalls = mockPrepare.mock.calls.filter((c: any) =>
-      String(c[0]).includes("INSERT INTO notifications")
-    );
-    expect(insertCalls.length).toBe(1);
+  it("never substitutes missing work coordinates with an area-name match", async () => {
+    const { env } = setup([[candidate("missing", { latitude: null, longitude: null })]]);
+    expect(await matchAndNotifyNearbyWorkers(job, env)).toBe(0);
   });
-
-  it("skips candidate if distance is beyond 25km and has no category match", async () => {
-    const farCandidate = {
-      userId: "worker-far",
-      hasCategoryProfile: 0,
-      hasPastCategoryHistory: 0,
-      userArea: "Warangal",
-      savedLat: 17.9689, // ~150km away
-      savedLng: 79.5941,
-    };
-
-    mockPrepare.mockImplementation((sql: string) => {
-      if (sql.includes("SELECT") && sql.includes("push_devices")) {
-        return {
-          bind: vi.fn().mockReturnThis(),
-          all: vi.fn().mockResolvedValue({ results: [farCandidate] }),
-        };
-      }
-      return {
-        bind: vi.fn().mockReturnThis(),
-        run: vi.fn().mockResolvedValue({ success: true }),
-        all: vi.fn().mockResolvedValue({ results: [] }),
-      };
-    });
-
-    const count = await matchAndNotifyNearbyWorkers(testJob, mockEnv);
-    expect(count).toBe(0);
+  it("ranks eligible candidates from later pages before limiting recipients", async () => {
+    const first = Array.from({ length: 200 }, (_, i) => candidate(`a${String(i).padStart(3, "0")}`, { latitude: 17.48, hasCategoryProfile: 0 }));
+    const { env, all } = setup([first, [candidate("z-best")]]);
+    expect(await matchAndNotifyNearbyWorkers(job, env)).toBe(25);
+    expect(all).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(createNotification).mock.calls[0]?.[1].userId).toBe("z-best");
   });
-
-  it("gracefully handles invalid/zero coordinates without throwing", async () => {
-    const zeroCoordsJob: JobForMatching = {
-      ...testJob,
-      latitude: 0,
-      longitude: 0,
-    };
-
-    const candidateRow = {
-      userId: "worker-002",
-      hasCategoryProfile: 1,
-      hasPastCategoryHistory: 0,
-      userArea: "Madhapur",
-      savedLat: null,
-      savedLng: null,
-    };
-
-    const mockRun = vi.fn().mockResolvedValue({ success: true });
-    mockPrepare.mockImplementation((sql: string) => {
-      if (sql.includes("SELECT") && sql.includes("push_devices")) {
-        return {
-          bind: vi.fn().mockReturnThis(),
-          all: vi.fn().mockResolvedValue({ results: [candidateRow] }),
-        };
-      }
-      return {
-        bind: vi.fn().mockReturnThis(),
-        run: mockRun,
-        all: vi.fn().mockResolvedValue({ results: [] }),
-      };
-    });
-
-    const count = await matchAndNotifyNearbyWorkers(zeroCoordsJob, mockEnv);
-    expect(count).toBe(1);
+  it("sends one alert when multiple service bases belong to a user", async () => {
+    const { env } = setup([[candidate("same", { baseKey: "S:1" }), candidate("same", { baseKey: "S:2" })]]);
+    expect(await matchAndNotifyNearbyWorkers(job, env)).toBe(1);
+  });
+  it("uses explicit work preferences and actual service schema, never browsing history", async () => {
+    const { env, prepare } = setup([[]]);
+    await matchAndNotifyNearbyWorkers(job, env);
+    const sql = prepare.mock.calls[0]?.[0] as string;
+    expect(sql).toContain("worker_location_preferences");
+    expect(sql).not.toContain("user_locations");
+    expect(sql).not.toContain("saved_places");
+    expect(sql).not.toContain("sp.status");
+    expect(sql).not.toContain("sp.role_id");
   });
 });

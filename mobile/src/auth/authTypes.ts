@@ -31,7 +31,7 @@ export type AuthState = {
 export type BootstrapResult = 
   | { status: 'authenticated'; user: UserData; session: SessionData }
   | { status: 'unauthenticated'; reason?: 'no_session' | 'expired' | 'invalid' }
-  | { status: 'network_error'; error: Error };
+  | { status: 'network_error'; error: Error; session?: SessionData };
 
 export type ApiErrorCode =
   | 'AUTH_REQUIRED'

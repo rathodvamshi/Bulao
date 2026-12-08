@@ -42,7 +42,7 @@ for (const collection of collections) {
     if (!response.ok) throw new Error(`Cloudinary upload failed (${response.status}) for ${scene.id}`);
     const asset = await response.json();
     if (asset.public_id !== publicId || !asset.width || !asset.height || !asset.version || !asset.bytes || !['png','jpg','webp'].includes(asset.format)) throw new Error(`Invalid upload response for ${scene.id}`);
-    const url = `https://res.cloudinary.com/${cloud}/image/upload/c_limit,w_1122,q_auto,f_auto/v${asset.version}/${publicId}.${asset.format}`;
+    const url = `https://res.cloudinary.com/${cloud}/image/upload/c_scale,w_600,q_auto:good,f_auto/v${asset.version}/${publicId}.${asset.format}`;
     // Check delivery before publishing any database pointer.
     const check = await fetch(url, {method:'HEAD', signal:AbortSignal.timeout(60000)});
     if (!check.ok || !check.headers.get('content-type')?.startsWith('image/')) throw new Error(`Image delivery failed for ${scene.id}`);

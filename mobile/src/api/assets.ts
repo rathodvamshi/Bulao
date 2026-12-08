@@ -2,6 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useEffect, useSyncExternalStore } from 'react';
 import { apiBaseUrl } from './config';
 import { fetchWithTimeout } from './network';
+import { prefetchAppAssetUrl } from '../components/AppImage';
 
 export type AppAsset = {id:string;groupName:string;url:string;width:number;height:number;revision:string};
 const KEY='public-app-assets:v1';
@@ -22,7 +23,11 @@ function parse(value:unknown): Record<string,AppAsset> | null {
   }
   return next;
 }
-const publish=(next:Record<string,AppAsset>)=>{snapshot=next;listeners.forEach(fn=>fn());};
+const publish=(next:Record<string,AppAsset>)=>{
+  snapshot=next;
+  if(next['login-hero']?.url) prefetchAppAssetUrl(next['login-hero'].url,900);
+  listeners.forEach(fn=>fn());
+};
 export function refreshAppAssets(): Promise<void> {
   if(pending) return pending;
   if(Date.now()-refreshedAt<300000) return Promise.resolve();

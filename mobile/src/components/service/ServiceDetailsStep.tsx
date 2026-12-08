@@ -12,6 +12,7 @@ import {
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../../api/client";
+import { CACHE_TIERS, shouldShowSkeleton } from "../../api/queryConfig";
 import type { ServiceOption, ServiceOptionsResponse } from "../../api/types";
 import type { CategoryFormSchema, ServiceOffering } from "@bulao/domain";
 import { CategoryFormRenderer } from "./form-engine/CategoryFormRenderer";
@@ -246,7 +247,8 @@ export function ServiceDetailsStep({
       return api<ServiceOptionsResponse>(`/services/${serviceId}/options`);
     },
     enabled: Boolean(serviceId),
-    staleTime: 1000 * 60 * 60, // 1 hour cache
+    staleTime: CACHE_TIERS.static.staleTime,
+    gcTime: CACHE_TIERS.static.gcTime,
   });
 
   // Auto-fill smart default title if title is currently empty
@@ -467,11 +469,11 @@ export function ServiceDetailsStep({
 
         {/* Options Grid / Skeletons */}
         <View style={[styles.optionsGrid, { gap }]}>
-          {optionsQuery.isLoading ? (
+          {shouldShowSkeleton(optionsQuery.isPending, optionsQuery.data) ? (
             Array.from({ length: 8 }).map((_, i) => (
               <SkeletonOptionCard key={i} width={cardWidth} />
             ))
-          ) : optionsQuery.isError ? (
+          ) : optionsQuery.isError && !optionsQuery.data ? (
             <View style={styles.errorBox}>
               <Ionicons name="cloud-offline-outline" size={24} color="#EF4444" />
               <Text style={styles.errorText}>Could not load service options.</Text>

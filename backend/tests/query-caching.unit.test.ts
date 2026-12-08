@@ -1,0 +1,175 @@
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+
+vi.mock("react", () => ({
+  useEffect: vi.fn(),
+  useState: vi.fn((init: unknown) => [init, vi.fn()]),
+}));
+
+vi.mock("../../mobile/src/api/client", () => ({
+  api: vi.fn(),
+}));
+
+vi.mock("../../mobile/src/api/jobApi", () => ({
+  jobApi: { searchJobs: vi.fn() },
+}));
+
+vi.mock("../../mobile/src/api/notifications", () => ({
+  getNotificationInbox: vi.fn(),
+}));
+
+import {
+  CACHE_TIERS,
+  normalizeLocationKey,
+  queryKeys,
+  queryScopeId,
+  shouldShowSkeleton,
+} from "../../mobile/src/api/queryConfig";
+import { invalidateJobLifecycleQueries } from "../../mobile/src/api/jobLifecycleCache";
+import { invalidateServiceQueries } from "../../mobile/src/api/serviceApi";
+
+function walkFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    const stat = statSync(full);
+    if (stat.isDirectory()) {
+      out.push(...walkFiles(full));
+    } else if (full.endsWith(".ts") || full.endsWith(".tsx")) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+describe("mobile query caching & SWR architecture", () => {
+  it("defines distinct production cache tiers with long gcTime > staleTime", () => {
+    expect(CACHE_TIERS.static.staleTime).toBeGreaterThanOrEqual(24 * 60 * 60 * 1000);
+    expect(CACHE_TIERS.static.gcTime).toBeGreaterThan(CACHE_TIERS.static.staleTime);
+
+    expect(CACHE_TIERS.user.staleTime).toBeGreaterThanOrEqual(2 * 60 * 1000);
+    expect(CACHE_TIERS.user.gcTime).toBeGreaterThan(CACHE_TIERS.user.staleTime);
+
+    expect(CACHE_TIERS.feed.staleTime).toBeGreaterThanOrEqual(60 * 1000);
+    expect(CACHE_TIERS.feed.gcTime).toBeGreaterThan(CACHE_TIERS.feed.staleTime);
+
+    expect(CACHE_TIERS.detail.staleTime).toBeGreaterThanOrEqual(60 * 1000);
+    expect(CACHE_TIERS.detail.gcTime).toBeGreaterThan(CACHE_TIERS.detail.staleTime);
+  });
+
+  it("normalizes user scopes and coordinates to prevent redundant cache misses", () => {
+    expect(queryScopeId("user-42", "tok-abc")).toBe("user-42");
+    expect(queryScopeId(null, "tok-abc")).toBe("tok-abc");
+    expect(queryScopeId(null, null)).toBe("anon");
+
+    expect(normalizeLocationKey(null)).toBe("none");
+    expect(normalizeLocationKey({ latitude: 17.38504, longitude: 78.48668 })).toBe("17.3850,78.4867");
+    expect(normalizeLocationKey({ latitude: 17.385049, longitude: 78.486681 })).toBe("17.3850,78.4867");
+
+    expect(queryKeys.notifications("u1", "provider", "work")).toEqual([
+      "notifications",
+      "u1",
+      "provider",
+      "work",
+    ]);
+    expect(queryKeys.nearbyJobs("u1", "17.3850,78.4867", 5, null, "  Cook ")).toEqual([
+      "jobs-nearby",
+      "u1",
+      "17.3850,78.4867",
+      5,
+      "all",
+      "cook",
+    ]);
+  });
+
+  it("only shows skeletons when query is pending without cached data", () => {
+    expect(shouldShowSkeleton(true, undefined)).toBe(true);
+    expect(shouldShowSkeleton(true, null)).toBe(true);
+    expect(shouldShowSkeleton(true, [])).toBe(false);
+    expect(shouldShowSkeleton(true, { items: [] })).toBe(false);
+    expect(shouldShowSkeleton(false, undefined)).toBe(false);
+  });
+
+  it("invalidates every normalized job and service cache key across dashboards and feeds", async () => {
+    const invalidatedPrefixes: string[] = [];
+    const fakeClient = {
+      invalidateQueries: vi.fn(async (opts: { queryKey?: readonly unknown[]; predicate?: (q: { queryKey: readonly unknown[] }) => boolean }) => {
+        if (opts.queryKey) {
+          invalidatedPrefixes.push(String(opts.queryKey[0]));
+        } else if (opts.predicate) {
+          const probes = [
+            ["my-services", "u1"],
+            ["service-dashboard-recent-split", "u1"],
+            ["service-provider-stats", "u1"],
+            ["service-activity-summary", "u1"],
+            ["service-requests-interactions", "u1"],
+            ["notifications", "u1", "provider", "service"],
+          ];
+          for (const key of probes) {
+            if (opts.predicate({ queryKey: key })) {
+              invalidatedPrefixes.push(String(key[0]));
+            }
+          }
+        }
+      }),
+    };
+
+    await invalidateJobLifecycleQueries(fakeClient as any);
+    expect(invalidatedPrefixes).toContain("jobs-nearby");
+    expect(invalidatedPrefixes).toContain("seeker-applications");
+    expect(invalidatedPrefixes).toContain("provider-stats");
+    expect(invalidatedPrefixes).toContain("notifications");
+    expect(invalidatedPrefixes).toContain("connection");
+
+    invalidatedPrefixes.length = 0;
+    await invalidateServiceQueries(fakeClient as any);
+    expect(invalidatedPrefixes).toContain("my-services");
+    expect(invalidatedPrefixes).toContain("service-dashboard-recent-split");
+    expect(invalidatedPrefixes).toContain("service-provider-stats");
+    expect(invalidatedPrefixes).toContain("service-activity-summary");
+    expect(invalidatedPrefixes).toContain("service-requests-interactions");
+    expect(invalidatedPrefixes).toContain("notifications");
+  });
+
+  it("enforces zero staleTime: 0 and consistent QueryClient defaults across mobile UI screens", () => {
+    const mobileRoot = resolve(__dirname, "../../mobile");
+    const files = [
+      ...walkFiles(join(mobileRoot, "app")),
+      ...walkFiles(join(mobileRoot, "src/components")),
+      ...walkFiles(join(mobileRoot, "src/features")),
+    ];
+
+    const zeroStaleViolations: string[] = [];
+    for (const file of files) {
+      const text = readFileSync(file, "utf8");
+      if (/staleTime:\s*0\b/.test(text)) {
+        zeroStaleViolations.push(file);
+      }
+    }
+    expect(zeroStaleViolations).toEqual([]);
+
+    const layoutText = readFileSync(join(mobileRoot, "app/_layout.tsx"), "utf8");
+    expect(layoutText).toContain("staleTime: 2 * 60_000");
+    expect(layoutText).toContain("gcTime: 30 * 60_000");
+    expect(layoutText).toContain("refetchOnWindowFocus: false");
+
+    const findWorkText = readFileSync(join(mobileRoot, "app/find-work.tsx"), "utf8");
+    expect(findWorkText).toContain("useInfiniteQuery");
+    expect(findWorkText).toContain("placeholderData: keepPreviousData");
+    expect(findWorkText).not.toContain('["notifications", role, scope]');
+
+    const pageTransitionText = readFileSync(
+      join(mobileRoot, "src/components/PageTransition.tsx"),
+      "utf8",
+    );
+    expect(pageTransitionText).toContain("skipAnimation = false");
+
+    const serviceDashboardText = readFileSync(
+      join(mobileRoot, "src/components/service/ServiceDashboard.tsx"),
+      "utf8",
+    );
+    expect(serviceDashboardText).not.toContain("service-recent-data");
+    expect(serviceDashboardText).toContain("queryKeys.serviceDashboardRecent");
+  });
+});

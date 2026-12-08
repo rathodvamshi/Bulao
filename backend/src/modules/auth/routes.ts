@@ -7,7 +7,7 @@ import { audit } from "./audit";
 import { requestOtp, verifyOtp } from "./otpService";
 import { AUTH_POLICY as P, installationIdSchema, otpSchema, phoneSchema } from "./policy";
 import { enforceOtpVerifyRateLimits } from "./rateLimiter";
-import { createUserSession, findActiveSession, revokeSession, upsertOtpDevice } from "./repository";
+import { consumeRollingRateLimits, createUserSession, extendSessionExpiry, findActiveSession, revokeSession, upsertOtpDevice } from "./repository";
 import { authFingerprint, hash, now, requireAuth } from "./session";
 
 export const auth = new Hono<AppEnv>();
@@ -40,47 +40,11 @@ const verifySchema = z.object({
   installationId: installationIdSchema.optional(),
 });
 
-auth.post("/send-otp", async (c) => {
-  const input = sendSchema.parse(await c.req.json());
-  const ip = c.req.header("CF-Connecting-IP");
-  if (!ip) throw new ApiError("PROVIDER_UNAVAILABLE", 503, "Phone verification is temporarily unavailable.");
-
-  const [phoneHash, ipHash] = await Promise.all([
-    authFingerprint(c.env.AUTH_HASH_KEY, `phone:${input.phone}`),
-    authFingerprint(c.env.AUTH_HASH_KEY, `ip:${ip}`),
-  ]);
-
-  try {
-    const result = await requestOtp(c.env, {
-      phone: input.phone,
-      purpose: "login",
-      ip,
-      installationId: input.installationId,
-      idempotencyKey: input.idempotencyKey,
-      traceId: c.get("requestId"),
-    });
-    audit(c, { eventType: "AUTH_OTP_SEND_SUCCESS", success: true, userId: null, phoneHash, ipHash, code: null });
-    return ok(c, {
-      requestId: result.requestId,
-      expiresIn: result.expiresIn,
-      resendAfter: result.resendAfter,
-      otpLength: result.otpLength,
-    });
-  } catch (error) {
-    audit(c, {
-      eventType: "AUTH_OTP_SEND_FAILED",
-      success: false,
-      userId: null,
-      phoneHash,
-      ipHash,
-      code: error instanceof ApiError ? error.code : "INTERNAL_ERROR",
-    });
-    throw error;
-  }
-});
-
-auth.post("/resend-otp", async (c) => {
-  const input = resendSchema.parse(await c.req.json());
+async function dispatchLoginOtp(
+  c: import("hono").Context<AppEnv>,
+  input: { phone: string; requestId?: string; installationId?: string; idempotencyKey?: string },
+  eventPrefix: "AUTH_OTP_SEND" | "AUTH_OTP_RESEND",
+) {
   const ip = c.req.header("CF-Connecting-IP");
   if (!ip) throw new ApiError("PROVIDER_UNAVAILABLE", 503, "Phone verification is temporarily unavailable.");
 
@@ -99,7 +63,7 @@ auth.post("/resend-otp", async (c) => {
       idempotencyKey: input.idempotencyKey,
       traceId: c.get("requestId"),
     });
-    audit(c, { eventType: "AUTH_OTP_RESEND_SUCCESS", success: true, userId: null, phoneHash, ipHash, code: null });
+    audit(c, { eventType: `${eventPrefix}_SUCCESS`, success: true, userId: null, phoneHash, ipHash, code: null });
     return ok(c, {
       requestId: result.requestId,
       expiresIn: result.expiresIn,
@@ -108,7 +72,7 @@ auth.post("/resend-otp", async (c) => {
     });
   } catch (error) {
     audit(c, {
-      eventType: "AUTH_OTP_RESEND_FAILED",
+      eventType: `${eventPrefix}_FAILED`,
       success: false,
       userId: null,
       phoneHash,
@@ -117,6 +81,16 @@ auth.post("/resend-otp", async (c) => {
     });
     throw error;
   }
+}
+
+auth.post("/send-otp", async (c) => {
+  const input = sendSchema.parse(await c.req.json());
+  return dispatchLoginOtp(c, input, "AUTH_OTP_SEND");
+});
+
+auth.post("/resend-otp", async (c) => {
+  const input = resendSchema.parse(await c.req.json());
+  return dispatchLoginOtp(c, input, "AUTH_OTP_RESEND");
 });
 
 auth.post("/verify-otp", async (c) => {
@@ -183,13 +157,28 @@ auth.post("/verify-widget-otp", async (c) => {
   let userId: string | null = null;
   try {
     await enforceOtpVerifyRateLimits(c.env.DB, { ipHash, nowSec: now() });
+    const accessTokenHash = await hash(input.accessToken);
+    const widgetGuard = await consumeRollingRateLimits(
+      c.env.DB,
+      [
+        { key: `rl:wt:${accessTokenHash}`, bucketSeconds: 86400, windowSeconds: 86400, maxCount: 1 },
+        { key: `rl:wp:${phoneHash}`, bucketSeconds: 60, windowSeconds: 900, maxCount: 5 },
+      ],
+      now(),
+    );
+    if (!widgetGuard.allowed) {
+      if (widgetGuard.violatedKey?.startsWith("rl:wt:")) {
+        throw new ApiError("WIDGET_TOKEN_INVALID", 400, "Phone verification expired or was already used. Please request a new OTP.");
+      }
+      throw new ApiError("OTP_RATE_LIMITED", 429, "Too many attempts. Please try again later.", Math.max(1, widgetGuard.retryAfter ?? 60));
+    }
     const verifiedPhone = await verifyWidgetToken(c.env.MSG91_AUTH_KEY, input.accessToken);
     if (verifiedPhone !== input.identifier)
       throw new ApiError("WIDGET_PHONE_MISMATCH", 400, "The verified number does not match. Please request a new OTP.");
     const at = now();
     const token = [...crypto.getRandomValues(new Uint8Array(32))].map(b => b.toString(16).padStart(2, "0")).join("");
     const expiresAt = at + P.sessionLifetime;
-    const user = await createUserSession(c.env.DB, verifiedPhone.slice(1), await hash(token), at, expiresAt);
+    const user = await createUserSession(c.env.DB, verifiedPhone, await hash(token), at, expiresAt);
     if (!user) throw new ApiError("UNAUTHORIZED", 403, "This account cannot sign in. Please contact support.");
     userId = user.id;
     const isNewUser = !user.name || user.name.trim() === "" || user.name.trim().toLowerCase() === "user";
@@ -205,9 +194,17 @@ auth.post("/verify-widget-otp", async (c) => {
 
 for (const path of ["/session", "/me"]) auth.get(path, async (c) => {
   const header = c.req.header("Authorization");
-  if (!header?.startsWith("Bearer ")) throw new ApiError("AUTH_REQUIRED", 401, "Please sign in to continue.");
-  const session = await findActiveSession(c.env.DB, await hash(header.slice(7)), now());
+  const token = header?.startsWith("Bearer ") ? header.slice(7).trim() : "";
+  if (!token || token.length > 256) throw new ApiError("AUTH_REQUIRED", 401, "Please sign in to continue.");
+  const tokenHash = await hash(token);
+  const at = now();
+  const session = await findActiveSession(c.env.DB, tokenHash, at);
   if (!session) throw new ApiError("AUTH_REQUIRED", 401, "Please sign in to continue.");
+  if (session.expiresAt - at < P.sessionRefreshThreshold) {
+    const nextExpiresAt = at + P.sessionLifetime;
+    await extendSessionExpiry(c.env.DB, tokenHash, nextExpiresAt);
+    return ok(c, { ...session, expiresAt: nextExpiresAt });
+  }
   return ok(c, session);
 });
 

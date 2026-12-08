@@ -7,10 +7,6 @@ import { ServiceGrowthSheet } from "./ServiceGrowthSheet";
 import { ServiceRequestsModal } from "../../../components/service/ServiceRequestsModal";
 import type { ServiceItem } from "../types";
 import {
-  ServiceActionsPopover,
-  type ServiceMenuAnchor,
-} from "./ServiceActionsPopover";
-import {
   ServiceText as Text,
   serviceTheme as theme,
   serviceModeLabel,
@@ -26,9 +22,11 @@ const PAGE_SIZE = 3;
 export function MyServiceCollection({
   services,
   initialServiceId,
+  publicView = false,
 }: {
   services: ServiceItem[];
   initialServiceId?: string;
+  publicView?: boolean;
 }) {
   const [growthOpen, setGrowthOpen] = useState(false);
   const [filter, setFilter] = useState<Filter>("all");
@@ -94,8 +92,6 @@ export function MyServiceCollection({
       cardsOffset.setValue(0);
     };
   }, [filter, page, reduceMotion, cardsProgress, cardsOffset]);
-  const [anchor, setAnchor] = useState<ServiceMenuAnchor | null>(null);
-  const [moreId, setMoreId] = useState<string | null>(null);
   const [requestsService, setRequestsService] = useState<ServiceItem | null>(null);
   const [failedPhotos, setFailedPhotos] = useState<Record<string, boolean>>({});
   const active = services.filter((item) => item.available).length;
@@ -106,11 +102,10 @@ export function MyServiceCollection({
   );
   const lastPage = Math.max(0, Math.ceil(filtered.length / PAGE_SIZE) - 1);
   const currentPage = Math.min(page, lastPage);
-  const visible = filtered.slice(
+  const visible = publicView ? services : filtered.slice(
     currentPage * PAGE_SIZE,
     (currentPage + 1) * PAGE_SIZE,
   );
-  const more = services.find((item) => item.id === moreId);
   useEffect(() => {
     if (!initialServiceId) return;
     const index = services.findIndex((item) => item.id === initialServiceId);
@@ -119,18 +114,13 @@ export function MyServiceCollection({
       setPage(Math.floor(index / PAGE_SIZE));
     }
   }, [initialServiceId, services.length]);
-  const open = (item: ServiceItem, editing = false) => {
-    setMoreId(null);
-    router.push(
-      editing
-        ? { pathname: "/create-service", params: { editId: item.id } }
-        : { pathname: "/service-details", params: { id: item.id } },
-    );
+  const open = (item: ServiceItem) => {
+    router.push({ pathname: "/service-details", params: { id: item.id } });
   };
 
   return (
     <View style={s.section}>
-      <View style={s.sectionHeader}>
+      {!publicView ? <View style={s.sectionHeader}>
         <View style={s.info}>
           <View style={s.headingRow}>
             <Text style={s.heading}>My services</Text>
@@ -148,8 +138,16 @@ export function MyServiceCollection({
           <Ionicons name="add" size={17} color="white" />
           <Text style={s.addText}>Add service</Text>
         </Pressable>
-      </View>
-      <View style={s.toolbar}>
+      </View> : (
+        <View style={s.publicHeader}>
+          <View style={s.headingRow}>
+            <Text style={s.heading}>Available services</Text>
+            <Text style={s.count}>{services.length}</Text>
+          </View>
+          <Text style={s.subtitle}>Active services from this provider</Text>
+        </View>
+      )}
+      {!publicView ? <View style={s.toolbar}>
         <View style={s.filters}>
           {selectedFrame && <Animated.View pointerEvents="none" style={[s.filterIndicator, { width: selectedFrame.width, transform: [{ translateX: indicatorX }] }]} />}
           {(
@@ -188,7 +186,7 @@ export function MyServiceCollection({
             </Pressable>
           ))}
         </View>
-      </View>
+      </View> : null}
       <View style={s.cardsViewport}>
       <Animated.View style={[s.cardsContent, { opacity: cardsProgress, transform: [{ translateX: cardsOffset }] }]}>
       {visible.map((item) => {
@@ -236,12 +234,6 @@ export function MyServiceCollection({
                   <Text style={s.cardTitle} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75}>
                     {item.title || item.categoryName}
                   </Text>
-                  <ThreeDotAction
-                    onAnchor={(position) => {
-                      setAnchor(position);
-                      setMoreId(item.id);
-                    }}
-                  />
                 </View>
 
                 <View style={s.ratingRow}>
@@ -269,12 +261,9 @@ export function MyServiceCollection({
                       </Text>
                     ))}
                     {tasks.length > 2 && (
-                      <Pressable
-                        onPress={() => open(item)}
-                        style={s.moreChip}
-                      >
+                      <View style={s.moreChip}>
                         <Text style={s.moreChipText}>+{tasks.length - 2}</Text>
-                      </Pressable>
+                      </View>
                     )}
                   </View>
                 )}
@@ -310,33 +299,33 @@ export function MyServiceCollection({
             </View>
 
             <View style={s.actions}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`View requests for ${item.title || item.categoryName}`}
-                onPress={() => setRequestsService(item)}
-                style={[s.actionBtn, s.actionBtnPrimary]}
-              >
-                <Ionicons name="mail-unread-outline" size={14} color="#FFFFFF" />
-                <Text style={s.actionPrimaryText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>View Requests</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="View service details"
-                onPress={() => open(item)}
-                style={s.actionBtn}
-              >
-                <Ionicons name="eye-outline" size={14} color={theme.green} />
-                <Text style={s.actionSecondaryText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>Details</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Edit service"
-                onPress={() => open(item, true)}
-                style={s.actionBtn}
-              >
-                <Ionicons name="create-outline" size={14} color={theme.green} />
-                <Text style={s.actionSecondaryText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>Edit</Text>
-              </Pressable>
+              {publicView ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`View ${item.title || item.categoryName} details`}
+                  onPress={() => open(item)}
+                  style={s.actionBtn}
+                >
+                  <Ionicons name="eye-outline" size={14} color={theme.green} />
+                  <Text style={s.actionSecondaryText}>View service</Text>
+                </Pressable>
+              ) : (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`View requests for ${item.title || item.categoryName}`}
+                  onPress={() => setRequestsService(item)}
+                  style={({ pressed }) => [
+                    s.actionBtn,
+                    s.actionBtnPrimary,
+                    s.requestAction,
+                    pressed && s.requestActionPressed,
+                  ]}
+                >
+                  <Ionicons name="mail-unread-outline" size={17} color="#FFFFFF" />
+                  <Text style={s.actionPrimaryText}>View requests</Text>
+                  <Ionicons name="chevron-forward" size={16} color="#FFFFFF" />
+                </Pressable>
+              )}
             </View>
           </View>
         );
@@ -416,13 +405,6 @@ export function MyServiceCollection({
           onClose={() => setGrowthOpen(false)}
         />
       )}
-      {more && anchor && (
-        <ServiceActionsPopover
-          service={more}
-          anchor={anchor}
-          onClose={() => setMoreId(null)}
-        />
-      )}
       <ServiceRequestsModal
         visible={!!requestsService}
         onClose={() => setRequestsService(null)}
@@ -433,65 +415,12 @@ export function MyServiceCollection({
   );
 }
 
-function ThreeDotAction({
-  onAnchor,
-}: {
-  onAnchor: (anchor: ServiceMenuAnchor) => void;
-}) {
-  const button = useRef<View>(null);
-  return (
-    <Pressable
-      ref={button}
-      accessibilityRole="button"
-      accessibilityLabel="Service options"
-      hitSlop={8}
-      style={s.threeDotBtn}
-      onPress={() =>
-        button.current?.measureInWindow((x, y, width, height) =>
-          onAnchor({ x, y, width, height }),
-        )
-      }
-    >
-      <Ionicons name="ellipsis-vertical" size={16} color="#61718A" />
-    </Pressable>
-  );
-}
-
-function CardAction({
-  label,
-  icon,
-  onPress,
-  onAnchor,
-}: {
-  label: string;
-  icon: keyof typeof Ionicons.glyphMap;
-  onPress: () => void;
-  onAnchor?: (anchor: ServiceMenuAnchor) => void;
-}) {
-  const button = useRef<View>(null);
-  return (
-    <Pressable
-      ref={button}
-      accessibilityRole="button"
-      onPress={() =>
-        onAnchor
-          ? button.current?.measureInWindow((x, y, width, height) =>
-              onAnchor({ x, y, width, height }),
-            )
-          : onPress()
-      }
-      style={s.action}
-    >
-      <Ionicons name={icon} size={15} color={theme.green} />
-      <Text style={s.actionText}>{label}</Text>
-    </Pressable>
-  );
-}
 const s = StyleSheet.create({
   section: { gap: 8 },
   cardsViewport: { overflow: "hidden" },
   cardsContent: { gap: 8 },
   sectionHeader: { flexDirection: "row", alignItems: "center", gap: 12 },
+  publicHeader: { gap: 2, marginBottom: 4 },
   headingRow: { flexDirection: "row", alignItems: "center", gap: 9 },
   count: {
     color: "#9A650D",
@@ -628,12 +557,7 @@ const s = StyleSheet.create({
   statusText: { fontSize: 10, fontWeight: "700", color: "#15803D" },
   statusTextPaused: { fontSize: 10, fontWeight: "700", color: "#64748B" },
   info: { flex: 1, minWidth: 0 },
-  titleHeaderRow: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    justifyContent: "space-between",
-    gap: 6,
-  },
+  titleHeaderRow: { flexDirection: "row", alignItems: "flex-start" },
   cardTitle: {
     flex: 1,
     minWidth: 0,
@@ -643,13 +567,6 @@ const s = StyleSheet.create({
     lineHeight: 20,
     color: "#0F172A",
     letterSpacing: -0.3,
-  },
-  threeDotBtn: {
-    width: 26,
-    height: 26,
-    borderRadius: 13,
-    alignItems: "center",
-    justifyContent: "center",
   },
   categoryBreadcrumb: {
     fontSize: 11,
@@ -749,42 +666,29 @@ const s = StyleSheet.create({
     height: 24,
     backgroundColor: "#E2E8F0",
   },
-  actions: { flexDirection: "row", gap: 6, width: "100%" },
+  actions: { flexDirection: "row", width: "100%" },
   actionBtn: {
     flex: 1,
     minWidth: 0,
     minHeight: 40,
     flexDirection: "row",
-    gap: 4,
+    gap: 8,
     alignItems: "center",
     justifyContent: "center",
-    paddingHorizontal: 6,
+    paddingHorizontal: 14,
     borderRadius: 12,
     backgroundColor: "#F0FDF4",
     borderWidth: 1,
     borderColor: "#DCFCE7",
   },
   actionBtnPrimary: {
-    flex: 1,
     backgroundColor: "#034E3B",
     borderColor: "#034E3B",
   },
-  actionPrimaryText: { flexShrink: 1, minWidth: 0, fontSize: 11.5, lineHeight: 14, fontWeight: "700", color: "#FFFFFF" },
+  requestAction: { minHeight: 46, justifyContent: "space-between", borderRadius: 14 },
+  requestActionPressed: { opacity: 0.88, transform: [{ scale: 0.99 }] },
+  actionPrimaryText: { flex: 1, fontSize: 13, lineHeight: 18, fontWeight: "700", color: "#FFFFFF" },
   actionSecondaryText: { flexShrink: 1, minWidth: 0, fontSize: 11.5, lineHeight: 14, fontWeight: "700", color: "#034E3B" },
-  action: {
-    flex: 1,
-    minHeight: 40,
-    flexDirection: "row",
-    gap: 6,
-    alignItems: "center",
-    justifyContent: "center",
-    paddingHorizontal: 12,
-    borderRadius: 12,
-    backgroundColor: "#F0FDF4",
-    borderWidth: 1,
-    borderColor: "#DCFCE7",
-  },
-  actionText: { fontSize: 12.5, fontWeight: "700", color: "#034E3B" },
   empty: {
     padding: 22,
     alignItems: "center",

@@ -12,6 +12,7 @@ import {
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../../api/client";
+import { CACHE_TIERS, shouldShowSkeleton } from "../../api/queryConfig";
 import type { CategoryService } from "../../api/types";
 import { AppImage as Image } from '../AppImage';
 
@@ -211,7 +212,8 @@ export function ServiceSelectStep({
     queryKey: ["category-services", categoryId],
     queryFn: () => api<CategoryService[]>(`/categories/${categoryId}/services`),
     enabled: Boolean(categoryId),
-    staleTime: 1000 * 60 * 60, // 1 hour
+    staleTime: CACHE_TIERS.static.staleTime,
+    gcTime: CACHE_TIERS.static.gcTime,
   });
 
   // Append "Other Service" client-side if not already in list
@@ -234,7 +236,7 @@ export function ServiceSelectStep({
   const selectedService = allServices.find((s) => s.id === selectedServiceId);
 
   // Loading skeleton
-  if (servicesQuery.isLoading) {
+  if (shouldShowSkeleton(servicesQuery.isPending, servicesQuery.data)) {
     const skeletonCount = columns * 3;
     return (
       <View style={styles.content} onLayout={(e) => setContainerWidth(e.nativeEvent.layout.width)}>

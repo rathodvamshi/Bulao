@@ -11,12 +11,13 @@ import {
 } from "react-native";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { router, useLocalSearchParams } from "expo-router";
-import type { Location, CategoryFormSchema, ServiceOffering, ProviderCommonProfile } from "@bulao/domain";
+import type { Location, CategoryFormSchema, ServiceOffering } from "@bulao/domain";
 import { CATEGORY_SCHEMAS } from "@bulao/domain";
 import type { ServiceItem } from "../../features/profile/types";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { api } from "../../api/client";
+import { CACHE_TIERS, queryKeys, queryScopeId, shouldShowSkeleton } from "../../api/queryConfig";
 import type { Catalog } from "../../api/types";
 import { useLocation } from "../../store/location";
 import { useAuth } from "../../auth";
@@ -55,18 +56,17 @@ export function CreateServiceWizard() {
   const hydratedId = useRef<string | null>(null);
   const [hydrated, setHydrated] = useState(false);
   const [editSchedule, setEditSchedule] = useState(false);
-  const { user } = useAuth();
+  const { session, user } = useAuth();
   const storedLocation = useLocation((x) => x.location);
+  const [draftLocation, setDraftLocation] = useState<Location | null>(() =>
+    storedLocation ? { area: storedLocation.area, latitude: storedLocation.latitude, longitude: storedLocation.longitude } : null
+  );
   const [editedLocation, setEditedLocation] = useState<Location | null>(null);
-  const location = isEditing ? editedLocation : storedLocation;
+  const location = isEditing ? editedLocation : draftLocation;
   const setLocation = (value: Location) =>
-    isEditing
-      ? setEditedLocation(value)
-      : useLocation.getState().setLocation(value);
+    isEditing ? setEditedLocation(value) : setDraftLocation(value);
   const clearLocation = () =>
-    isEditing
-      ? setEditedLocation(null)
-      : useLocation.getState().clearLocation();
+    isEditing ? setEditedLocation(null) : setDraftLocation(null);
   const client = useQueryClient();
 
   const [step, setStep] = useState<number>(0);
@@ -88,7 +88,6 @@ export function CreateServiceWizard() {
   const [pricingModel, setPricingModel] = useState<PricingModel>("visit_quote");
   const [rateRupees, setRateRupees] = useState<string>("");
   const [showPricingDetails, setShowPricingDetails] = useState(false);
-  const [operatingHours, setOperatingHours] = useState<string>("");
   const [experienceYears, setExperienceYears] = useState<string>("0");
 
   // Stage 5 State: Availability
@@ -131,18 +130,16 @@ export function CreateServiceWizard() {
   const [facebook, setFacebook] = useState<string>("");
   const [dynamicAnswers, setDynamicAnswers] = useState<Record<string, any>>({});
   const [offerings, setOfferings] = useState<ServiceOffering[]>([]);
-  const [commonProfile, setCommonProfile] = useState<Partial<ProviderCommonProfile>>({});
-
-
   const schemaQuery = useQuery({
     queryKey: ["category-schema", categoryId],
     queryFn: () => api<CategoryFormSchema>(`/service/categories/${categoryId}/schema`).catch(() => CATEGORY_SCHEMAS[categoryId]),
     enabled: Boolean(categoryId),
-    staleTime: 60 * 60 * 1000,
+    staleTime: CACHE_TIERS.static.staleTime,
+    gcTime: CACHE_TIERS.static.gcTime,
   });
 
   const catalogQuery = useQuery({
-    queryKey: ["categories"],
+    queryKey: ["service-categories-catalog"],
     queryFn: async () => {
       try {
         const res = await api<any[]>("/service/categories");
@@ -164,13 +161,16 @@ export function CreateServiceWizard() {
       }
       return api<Catalog>("/categories");
     },
-    staleTime: 5 * 60 * 1000,
+    staleTime: CACHE_TIERS.static.staleTime,
+    gcTime: CACHE_TIERS.static.gcTime,
     retry: 2,
   });
 
   const editQuery = useQuery({
-    queryKey: ["my-services", user?.id, "edit"],
-    enabled: isEditing && !!user,
+    queryKey: queryKeys.myServices(queryScopeId(user?.id, session?.token)),
+    enabled: isEditing && !!(user || session?.token),
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
     queryFn: () => api<ServiceItem[]>("/services/mine"),
   });
   const existingService = editQuery.data?.find((item) => item.id === editId);
@@ -178,18 +178,26 @@ export function CreateServiceWizard() {
     if (!existingService || hydratedId.current === existingService.id) return;
     hydratedId.current = existingService.id;
     const saved = existingService.wizardState || {};
+    const hasSavedTaskSelection = Boolean(
+      saved.offeredServices?.length || saved.customServices?.length,
+    );
     setCategory(existingService.categoryId);
     setServiceId(saved.serviceId || "");
     setTitle(existingService.title || "");
     setBusinessName(saved.businessName || "");
     setDescription(existingService.description || "");
-    setOfferedServices(saved.offeredServices || []);
-    setCustomServices(
-      saved.customServices ||
-        (saved.offeredServices ? [] : existingService.offeredServices || []),
+    setOfferedServices(
+      Array.isArray(saved.offeredServices) && saved.offeredServices.length > 0
+        ? saved.offeredServices
+        : [],
     );
-    setServiceMode(existingService.serviceMode);
-    setRadius(existingService.radiusKm);
+    setCustomServices(
+      hasSavedTaskSelection
+        ? saved.customServices || []
+        : existingService.offeredServices || [],
+    );
+    setServiceMode(existingService.serviceMode || "doorstep");
+    setRadius(Number.isFinite(existingService.radiusKm) ? existingService.radiusKm : 10);
     setPricingModel(existingService.pricingModel || "visit_quote");
     setRateRupees(
       existingService.basePricePaise
@@ -201,16 +209,23 @@ export function CreateServiceWizard() {
       (existingService.pricingModel && existingService.pricingModel !== "visit_quote") ||
       existingService.basePricePaise || existingService.experienceYears,
     ));
-    setOperatingHours(existingService.operatingHours || "");
     setOperatingHoursSummary(existingService.operatingHours || "");
     setServicePhotos(
-      saved.servicePhotos || existingService.portfolioUrls || [],
+      Array.isArray(saved.servicePhotos) && saved.servicePhotos.length > 0
+        ? saved.servicePhotos
+        : existingService.portfolioUrls || [],
     );
-    setShopPhotos(saved.shopPhotos || []);
+    setShopPhotos(Array.isArray(saved.shopPhotos) ? saved.shopPhotos : []);
     setPhoneVisible(!!existingService.phoneVisible);
-    setWebsite(saved.website || "");
-    setInstagram(saved.instagram || "");
-    setFacebook(saved.facebook || "");
+    setWebsite(typeof saved.website === "string" ? saved.website : existingService.socialLinks?.website || "");
+    setInstagram(typeof saved.instagram === "string" ? saved.instagram : existingService.socialLinks?.instagram || "");
+    setFacebook(typeof saved.facebook === "string" ? saved.facebook : existingService.socialLinks?.facebook || "");
+    setDynamicAnswers({ ...(existingService.dynamicAnswers || {}), ...(saved.dynamicAnswers || {}) });
+    setOfferings(
+      Array.isArray(saved.offerings) && saved.offerings.length > 0
+        ? saved.offerings
+        : existingService.offerings || [],
+    );
     if (
       typeof existingService.latitude === "number" &&
       typeof existingService.longitude === "number"
@@ -231,8 +246,12 @@ export function CreateServiceWizard() {
       setBreakToTime(saved.breakToTime || "02:00 PM");
       setDaySchedules(saved.daySchedules);
       setEditSchedule(true);
+    } else {
+      setEditSchedule(false);
     }
-    setStep(2);
+    // Always start editing at Stage 1 so users can review the category and
+    // service selection before moving through the fully hydrated wizard.
+    setStep(0);
     setHydrated(true);
   }, [existingService]);
   const selectedCategory =
@@ -296,6 +315,7 @@ export function CreateServiceWizard() {
         area: location.area,
         categoryId,
         wizardState: {
+          ...(existingService?.wizardState || {}),
           serviceId,
           businessName,
           offeredServices,
@@ -403,6 +423,7 @@ export function CreateServiceWizard() {
   };
 
   const handleCategorySelect = (catId: string) => {
+    if (catId === categoryId) return;
     setCategory(catId);
     setServiceId("");
     setTitle("");
@@ -596,8 +617,8 @@ export function CreateServiceWizard() {
             }
             selectedId={categoryId}
             onSelect={handleCategorySelect}
-            loading={catalogQuery.isLoading}
-            failed={catalogQuery.isError}
+            loading={shouldShowSkeleton(catalogQuery.isPending, catalogQuery.data)}
+            failed={catalogQuery.isError && !catalogQuery.data}
             onRetry={() => catalogQuery.refetch()}
           />
         )}

@@ -64,6 +64,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
 
   // Prevent multiple simultaneous bootstrap attempts
   const bootstrapInProgress = useRef(false);
+  const logoutInProgress = useRef<string | null>(null);
+  const sessionTokenRef = useRef<string | null>(null);
 
   /**
    * Bootstrap authentication on mount
@@ -82,26 +84,30 @@ export function AuthProvider({ children }: AuthProviderProps) {
       const result = await authService.bootstrapAuth();
 
       if (result.status === 'authenticated') {
+        sessionTokenRef.current = result.session.token;
         setAuthTokenGetter(() => result.session.token);
         setUser(result.user);
         setSession(result.session);
         setStatus('authenticated');
         setError(null);
       } else if (result.status === 'unauthenticated') {
+        sessionTokenRef.current = null;
         setAuthTokenGetter(() => null);
         setUser(null);
         setSession(null);
         setStatus('unauthenticated');
         setError(null);
       } else if (result.status === 'network_error') {
-        // Network error - don't change authenticated state
-        // Keep existing session if we had one, show error
+        // Network error - preserve any stored session so the user can retry
+        // without being forced back to the login screen.
         setError(result.error);
-        // If we have a session, optimistically stay in authenticated state
-        // Otherwise, go to unauthenticated
-        if (session) {
-          setStatus('authenticated');
+        if (result.session) {
+          sessionTokenRef.current = result.session.token;
+          setAuthTokenGetter(() => result.session!.token);
+          setSession(result.session);
+          setStatus('bootstrapping');
         } else {
+          sessionTokenRef.current = null;
           setStatus('unauthenticated');
         }
       }
@@ -112,7 +118,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     } finally {
       bootstrapInProgress.current = false;
     }
-  }, [session]);
+  }, []);
 
   /**
    * Bootstrap on mount
@@ -129,6 +135,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     console.log('Auth context: Login');
     usePostWorkStore.getState().resetFlow();
     // Publish the token before navigating or mounting protected queries.
+    sessionTokenRef.current = session.token;
     setAuthTokenGetter(() => session.token);
     setUser(user);
     setSession(session);
@@ -147,13 +154,16 @@ export function AuthProvider({ children }: AuthProviderProps) {
    * Logout - revoke session and clear state
    */
   const logout = useCallback(async () => {
+    const currentToken = sessionTokenRef.current;
+    if (currentToken && logoutInProgress.current === currentToken) return;
+    if (currentToken) logoutInProgress.current = currentToken;
     console.log('Auth context: Logout');
     usePostWorkStore.getState().resetFlow();
     // Detach this installation before revoking its bearer session. UI state is
     // cleared immediately, while the server calls remain ordered for privacy.
-    const unregisterDevice = unregisterAndroidPush(session?.token || null);
-    
-    const currentToken = session?.token || null;
+    const unregisterDevice = unregisterAndroidPush(currentToken);
+
+    sessionTokenRef.current = null;
     setAuthTokenGetter(() => null);
 
     // Clear state immediately for responsive UX
@@ -163,9 +173,12 @@ export function AuthProvider({ children }: AuthProviderProps) {
     setError(null);
 
     // Revoke on server (async, non-blocking)
-    await unregisterDevice;
-    await authService.performLogout(currentToken);
-  }, [session?.token]);
+    try {
+      await Promise.all([unregisterDevice, authService.performLogout(currentToken)]);
+    } finally {
+      if (logoutInProgress.current === currentToken) logoutInProgress.current = null;
+    }
+  }, []);
 
   /**
    * Retry - attempt bootstrap again (for network errors)

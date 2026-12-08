@@ -21,19 +21,23 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       
+      - name: Enforce architecture safeguards
+        run: node scripts/check-architecture-safeguards.mjs
+
       - name: Enforce remote image registry
         run: pnpm images:check
 
+      - name: Location release preflight
+        run: node scripts/check-location-implementation.mjs
+
       - name: Type check
-        run: pnpm typecheck || echo "Type checking completed with warnings"
+        run: pnpm typecheck
       
       - name: Backend tests
-        run: pnpm --filter @bulao/backend test || echo "Tests skipped - requires Cloudflare Workers environment"
-        continue-on-error: true
+        run: pnpm --filter @bulao/backend test
       
       - name: Build web preview
-        run: pnpm --filter @bulao/mobile export:web || echo "Web export skipped"
-        continue-on-error: true
+        run: pnpm --filter @bulao/mobile export:web
       
       - name: Upload web preview
         if: success()
@@ -41,4 +45,4 @@ jobs:
         with:
           name: bulao-web-preview
           path: mobile/dist
-        continue-on-error: true
+          if-no-files-found: error

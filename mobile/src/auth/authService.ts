@@ -42,12 +42,19 @@ export async function bootstrapAuth(): Promise<BootstrapResult> {
 
     // Step 3: Validate with backend
     try {
-      const user = await authApi.validateSession(session.token);
+      const { user, expiresAt } = await authApi.validateSession(session.token);
+      const activeSession =
+        expiresAt && expiresAt > session.expiresAt
+          ? { ...session, expiresAt }
+          : session;
+      if (activeSession !== session) {
+        await authStorage.saveSession(activeSession);
+      }
       console.log('Auth bootstrap: Session valid');
       return {
         status: 'authenticated',
         user,
-        session,
+        session: activeSession,
       };
     } catch (error) {
       if (error instanceof AuthError) {
@@ -57,6 +64,7 @@ export async function bootstrapAuth(): Promise<BootstrapResult> {
           return {
             status: 'network_error',
             error,
+            session,
           };
         }
 
@@ -73,6 +81,7 @@ export async function bootstrapAuth(): Promise<BootstrapResult> {
           return {
             status: 'network_error',
             error,
+            session,
           };
         }
       }
@@ -82,6 +91,7 @@ export async function bootstrapAuth(): Promise<BootstrapResult> {
       return {
         status: 'network_error',
         error: error instanceof Error ? error : new Error('Unknown error'),
+        session,
       };
     }
   } catch (error) {
@@ -137,6 +147,10 @@ export async function completeLogin(
 export async function performLogout(token: string | null): Promise<void> {
   console.log('Auth: Logging out');
 
+  // Clear the device credential before network work so an app restart during
+  // logout cannot restore a session that has already ended locally.
+  await authStorage.clearSession();
+
   // Step 1: Revoke on server (if token exists)
   if (token) {
     try {
@@ -148,8 +162,6 @@ export async function performLogout(token: string | null): Promise<void> {
     }
   }
 
-  // Step 2: Clear local storage
-  await authStorage.clearSession();
   console.log('Auth: Local session cleared');
 }
 
@@ -165,7 +177,13 @@ export async function refreshSession(token: string): Promise<{
   error?: AuthError;
 }> {
   try {
-    const user = await authApi.validateSession(token);
+    const { user, expiresAt } = await authApi.validateSession(token);
+    if (expiresAt) {
+      const stored = await authStorage.getSession();
+      if (stored && stored.token === token && expiresAt > stored.expiresAt) {
+        await authStorage.saveSession({ ...stored, expiresAt });
+      }
+    }
     return { valid: true, user };
   } catch (error) {
     if (error instanceof AuthError) {

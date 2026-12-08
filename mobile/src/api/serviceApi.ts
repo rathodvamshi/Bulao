@@ -1,15 +1,10 @@
-import type { Location } from "@bulao/domain";
+import { tenDigitPhone, type Location } from "@bulao/domain";
 import type { QueryClient } from "@tanstack/react-query";
 import type { ServiceItem } from "../features/profile/types";
 import { api } from "./client";
+import { invalidateMarketplaceQueries } from "./queryConfig";
 
-export function tenDigitPhone(value: string | null | undefined): string | null {
-  const digits = String(value ?? "").replace(/\D/g, "");
-  if (digits.length === 10) return digits;
-  if (digits.length === 12 && digits.startsWith("91")) return digits.slice(2);
-  if (digits.length === 11 && digits.startsWith("0")) return digits.slice(1);
-  return null;
-}
+export { tenDigitPhone };
 
 export function servicePhoneVisible(value: unknown): boolean {
   return value === true || value === 1 || value === "1" || value === "true";
@@ -83,10 +78,5 @@ export const serviceApi = {
 };
 
 export async function invalidateServiceQueries(client: QueryClient) {
-  await client.invalidateQueries({ predicate: ({ queryKey }) => [
-    "my-services", "myServices", "nearby", "db-services-search", "service-detail",
-    "service-stats", "service-recent", "activity", "activity-interactions", "interaction",
-    "service-notifications", "notifications", "profile", "profile-services", "connection",
-    "service-reviews",
-  ].includes(String(queryKey[0])) });
+  await invalidateMarketplaceQueries(client);
 }

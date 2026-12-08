@@ -15,8 +15,14 @@ import Ionicons from "@expo/vector-icons/Ionicons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { api } from "../src/api/client";
 import { useAuth } from "../src/auth";
+import {
+  CACHE_TIERS,
+  queryKeys,
+  queryScopeId,
+  shouldShowSkeleton,
+} from "../src/api/queryConfig";
 import { colors, Failure, Button, Copy } from "../src/components/ui";
-import { ProfileScreenSkeleton } from "../src/components/SkeletonLoader";
+import { ProfileIdentityCardSkeleton } from "../src/components/TabScreenSkeletons";
 import { ProviderBottomNav } from "../src/components/provider/ProviderBottomNav";
 import { PageTransition } from "../src/components/PageTransition";
 
@@ -125,33 +131,51 @@ export default function ProviderProfileScreen() {
     extrapolate: "clamp",
   });
 
+  const scopeId = queryScopeId(userId, token);
+
   // 1. User Identity Query
   const meQuery = useQuery<CommonProfileData>({
-    queryKey: ["me", userId || token],
+    queryKey: queryKeys.me(scopeId),
     enabled: !!token,
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
     queryFn: () => api<CommonProfileData>("/users/me"),
   });
 
+  const resolvedScopeId = queryScopeId(userId || meQuery.data?.id, token);
+  const skipMountAnimation = useRef(
+    client.getQueryData(queryKeys.me(scopeId)) !== undefined ||
+      client.getQueryData(queryKeys.providerStats(resolvedScopeId, "all")) !== undefined ||
+      client.getQueryData(queryKeys.profiles(resolvedScopeId, "provider")) !== undefined,
+  ).current;
+
   // 2. Provider Stats Query
   const statsQuery = useQuery<ProviderStatsResponse>({
-    queryKey: ["provider-stats", userId, "all"],
-    enabled: !!token && !!userId,
+    queryKey: queryKeys.providerStats(resolvedScopeId, "all"),
+    enabled: !!token && !!resolvedScopeId,
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
     queryFn: () => api<ProviderStatsResponse>("/jobs/provider/stats?period=all"),
   });
 
   // 3. User Reputation & Reviews Query
   const profileDetailQuery = useQuery<ProfileDetailResponse>({
-    queryKey: ["profiles", userId || meQuery.data?.id, "provider"],
+    queryKey: queryKeys.profiles(resolvedScopeId, "provider"),
     enabled: !!token && !!(userId || meQuery.data?.id),
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
     queryFn: () => api<ProfileDetailResponse>(`/profiles/${userId || meQuery.data!.id}?role=provider`),
   });
 
   useFocusEffect(
     useCallback(() => {
-      if (meQuery.data?.id) {
-        void client.invalidateQueries({ queryKey: ["profiles", meQuery.data.id, "provider"] });
-      }
-    }, [meQuery.data?.id, client]),
+      if (!token) return;
+      void Promise.allSettled([
+        client.refetchQueries({ queryKey: queryKeys.me(scopeId), stale: true }),
+        client.refetchQueries({ queryKey: queryKeys.providerStats(resolvedScopeId, "all"), stale: true }),
+        client.refetchQueries({ queryKey: queryKeys.profiles(resolvedScopeId, "provider"), stale: true }),
+      ]);
+    }, [client, resolvedScopeId, scopeId, token]),
   );
 
   const isRefreshing = meQuery.isRefetching || statsQuery.isRefetching;
@@ -259,24 +283,6 @@ export default function ProviderProfileScreen() {
     );
   }
 
-  // Loading
-  if (meQuery.isPending && !meQuery.data) {
-    return (
-      <View style={styles.screen}>
-        <View style={[styles.fixedHeader, { paddingTop: Math.max(insets.top + 6, 14) }]}>
-          <View style={styles.topHeaderContent}>
-            <Text style={styles.screenTitle}>Profile</Text>
-            <View style={styles.settingsHeaderBtn}>
-              <Ionicons name="settings-outline" size={20} color="#075B43" />
-            </View>
-          </View>
-        </View>
-        <ProfileScreenSkeleton />
-        <ProviderBottomNav active="profile" />
-      </View>
-    );
-  }
-
   // Error
   if (meQuery.isError) {
     return (
@@ -300,7 +306,7 @@ export default function ProviderProfileScreen() {
 
   return (
     <View style={styles.screen}>
-      <PageTransition style={{ flex: 1 }}>
+      <PageTransition skipAnimation={skipMountAnimation} style={{ flex: 1 }}>
         {/* ── Fixed Profile Top Navbar ── */}
         <View
           style={[
@@ -414,10 +420,15 @@ export default function ProviderProfileScreen() {
           }
         >
           {/* 1. Unified Common Identity Card */}
-          <CommonIdentityCard profile={profileData} />
+          {shouldShowSkeleton(meQuery.isPending, meQuery.data) ? <ProfileIdentityCardSkeleton /> : <CommonIdentityCard profile={profileData} />}
 
           {/* 2. Focused Provider Role Profile (Reputation, Ratings, Active Postings & Feedback) */}
-          <ProviderProfileView data={providerData} isOwner={true} />
+          <ProviderProfileView
+            data={providerData}
+            isOwner={true}
+            overviewLoading={shouldShowSkeleton(statsQuery.isPending, statsQuery.data)}
+            contentLoading={shouldShowSkeleton(profileDetailQuery.isPending, profileDetailQuery.data)}
+          />
 
         </Animated.ScrollView>
       </PageTransition>

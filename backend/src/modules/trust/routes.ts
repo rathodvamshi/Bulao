@@ -4,6 +4,19 @@ import type { AppEnv } from "../../config/env";
 import { ApiError, ok } from "../../middleware/errors";
 import { requireAuth, now, rateLimit } from "../auth/session";
 export const trust = new Hono<AppEnv>();
+trust.post("/feedback", requireAuth, async (c) => {
+  const input = z.object({
+    category: z.enum(["App problem", "Account", "Safety", "Suggestion", "Other"]),
+    message: z.string().trim().min(10).max(500),
+  }).strict().parse(await c.req.json());
+  const userId = c.get("userId");
+  await rateLimit(c.env.DB, `feedback:${userId}`, 5, 3600);
+  const result = await c.env.DB.prepare(
+    "INSERT INTO app_feedback(id,user_id,category,message,created_at) VALUES(?,?,?,?,?) RETURNING id",
+  ).bind(crypto.randomUUID(), userId, input.category, input.message, now()).first();
+  if (!result) throw new ApiError("FEEDBACK_FAILED", 503, "Could not save your report. Please try again.");
+  return ok(c, { id: result.id, submitted: true });
+});
 trust.post("/reviews/bulk", requireAuth, async (c) => {
   const input = z
     .object({
@@ -17,6 +30,7 @@ trust.post("/reviews/bulk", requireAuth, async (c) => {
     })
     .parse(await c.req.json());
   const userId = c.get("userId");
+  await rateLimit(c.env.DB, `review-write:${userId}`, 30, 3600);
   const idMarks = input.interactionIds.map(() => "?").join(",");
   const eligible = await c.env.DB.prepare(
     `SELECT COUNT(*) AS eligibleCount, COUNT(DISTINCT job_id) AS jobCount
@@ -73,6 +87,7 @@ trust.post("/reviews", requireAuth, async (c) => {
       body: z.string().trim().max(1000),
     })
     .parse(await c.req.json());
+  await rateLimit(c.env.DB, `review-write:${c.get("userId")}`, 30, 3600);
   let result = await c.env.DB.prepare(
     "INSERT INTO reviews(id,interaction_id,author_id,target_id,stars,body,created_at) SELECT ?,id,?,CASE WHEN owner_id=? THEN worker_id ELSE owner_id END,?,?,? FROM interactions WHERE id=? AND status='COMPLETED' AND owner_confirmed_at IS NOT NULL AND worker_confirmed_at IS NOT NULL AND (owner_id=? OR worker_id=?) ON CONFLICT(interaction_id,author_id) DO NOTHING RETURNING id",
   )
@@ -110,6 +125,7 @@ trust.post("/blocks", requireAuth, async (c) => {
     .object({ targetId: z.string().uuid() })
     .parse(await c.req.json());
   if (targetId === c.get("userId")) throw new ApiError("INVALID_TARGET");
+  await rateLimit(c.env.DB, `block-write:${c.get("userId")}`, 60, 3600);
   await c.env.DB.prepare(
     "INSERT INTO blocks(id,user_id,target_id) SELECT ?,?,id FROM users WHERE id=? ON CONFLICT(user_id,target_id) DO NOTHING",
   )

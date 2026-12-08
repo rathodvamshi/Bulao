@@ -6,23 +6,30 @@ interface PageTransitionProps {
   style?: ViewStyle | ViewStyle[];
   duration?: number;
   initialY?: number;
+  skipAnimation?: boolean;
 }
 
 /**
  * PageTransition provides a silky-smooth, 60 FPS GPU-accelerated
- * entrance animation (soft fade + subtle upward glide) when a screen mounts.
- * This completely eliminates the jarring "pop-in" effect of complex pages.
+ * entrance animation (soft fade + subtle upward glide) when a screen mounts
+ * for the first time without cached data.
  */
 export function PageTransition({
   children,
   style,
-  duration = 220,
-  initialY = 8,
+  duration = 170,
+  initialY = 6,
+  skipAnimation = false,
 }: PageTransitionProps) {
-  const opacity = useRef(new Animated.Value(0)).current;
-  const translateY = useRef(new Animated.Value(initialY)).current;
+  const opacity = useRef(new Animated.Value(skipAnimation ? 1 : 0)).current;
+  const translateY = useRef(new Animated.Value(skipAnimation ? 0 : initialY)).current;
 
   useEffect(() => {
+    if (skipAnimation) {
+      opacity.setValue(1);
+      translateY.setValue(0);
+      return;
+    }
     Animated.parallel([
       Animated.timing(opacity, {
         toValue: 1,
@@ -37,7 +44,7 @@ export function PageTransition({
         useNativeDriver: true,
       }),
     ]).start();
-  }, [opacity, translateY, duration]);
+  }, [opacity, translateY, duration, skipAnimation]);
 
   return (
     <Animated.View

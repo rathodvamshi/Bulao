@@ -75,13 +75,14 @@ async function executeApi<T>(
     );
 
     // Handle 401 - session expired
-    // IMPORTANT: Only trigger logout if this is NOT the verify-widget-otp endpoint
+    // IMPORTANT: Only trigger logout if this is NOT an auth verification endpoint
     if (
       response.status === 401 &&
       token &&
       token === getAuthToken?.() &&
       handleAuthExpired &&
-      !path.includes("verify-widget-otp")
+      !path.includes("/auth/verify") &&
+      !path.includes("/auth/logout")
     ) {
       console.log("[API Auth Expired] Triggering logout handler");
       handleAuthExpired();
@@ -99,9 +100,14 @@ async function executeApi<T>(
   return result.data as T;
 }
 
-export async function api<T>(path: string, body?: unknown, method?: string): Promise<T> {
+export async function api<T>(
+  path: string,
+  body?: unknown,
+  method?: string,
+  tokenOverride?: string | null,
+): Promise<T> {
   const base = apiBaseUrl();
-  const token = getAuthToken?.() || null;
+  const token = tokenOverride !== undefined ? tokenOverride : (getAuthToken?.() || null);
   const reqMethod = method ?? (body ? "POST" : "GET");
 
   if (reqMethod === "GET") {

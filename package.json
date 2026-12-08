@@ -8,9 +8,10 @@
     "packages/domain"
   ],
   "scripts": {
-    "mobile": "cd mobile && node node_modules/expo/bin/cli start --lan --go --port 8082",
+    "mobile": "cd mobile && node ../scripts/start-mobile.cjs",
     "test": "pnpm --filter @bulao/backend test",
-    "typecheck": "node scripts/check-image-policy.mjs && pnpm -r typecheck",
+    "typecheck": "node scripts/check-image-policy.mjs && node scripts/check-architecture-safeguards.mjs && pnpm -r typecheck",
+    "safeguards:check": "node scripts/check-architecture-safeguards.mjs",
     "images:check": "node scripts/check-image-policy.mjs",
     "images:add": "node backend/scripts/publish-app-assets.mjs",
     "images:publish": "node backend/scripts/publish-app-assets.mjs",

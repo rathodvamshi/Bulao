@@ -9,7 +9,6 @@ import {
   Alert,
   Share,
   StyleSheet,
-  ActivityIndicator,
   Platform,
   Modal,
 } from "react-native";
@@ -19,10 +18,16 @@ import Ionicons from "@expo/vector-icons/Ionicons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../src/api/client";
 import { serviceApi } from "../../src/api/serviceApi";
+import {
+  CACHE_TIERS,
+  queryScopeId,
+} from "../../src/api/queryConfig";
 import { useAuth } from "../../src/auth";
 import { AppImage } from "../../src/components/AppImage";
+import { Skeleton, SkeletonCircle } from "../../src/components/SkeletonLoader";
 import { JobCard } from "../../src/components/JobCard";
 import type { Job } from "../../src/api/types";
+import { MyServiceCollection } from "../../src/features/profile/components/MyServiceCollection";
 
 export type ActiveJobItem = {
   id: string;
@@ -83,6 +88,8 @@ type PublicProfileData = {
     stars: number;
     body: string;
     author: string;
+    authorId?: string;
+    authorPhotoUrl?: string | null;
     jobTitle?: string;
     createdAt?: number;
   }[];
@@ -144,27 +151,31 @@ export default function PublicProfile() {
     .filter(Boolean)
     .join("&");
 
+  const scopeId = queryScopeId(user?.id || session?.userId, session?.token);
+
   const profileQuery = useQuery({
-    queryKey: ["profile", id, session?.token, jobId, serviceId, queryRole],
+    queryKey: ["profile", id, scopeId, jobId, serviceId, queryRole],
     enabled: Boolean(id),
     queryFn: () =>
       api<PublicProfileData>(
         `/profiles/${encodeURIComponent(id)}${queryParams ? `?${queryParams}` : ""}`,
       ),
-    staleTime: 3000,
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
   });
 
   const servicesQuery = useQuery({
-    queryKey: ["profile-services", id, session?.token],
+    queryKey: ["profile-services", id, scopeId],
     enabled: Boolean(id),
     queryFn: () => serviceApi.providerListings(id),
-    staleTime: 3000,
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
   });
 
   const isSeekerContext = queryRole === "seeker";
 
   const activeJobsQuery = useQuery({
-    queryKey: ["provider-active-jobs", id, session?.token],
+    queryKey: ["provider-active-jobs", id, scopeId],
     enabled: Boolean(id && !isSeekerContext),
     queryFn: async () => {
       try {
@@ -176,7 +187,8 @@ export default function PublicProfile() {
         return null;
       }
     },
-    staleTime: 5000,
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
   });
 
   const currentJobQuery = useQuery({
@@ -190,18 +202,20 @@ export default function PublicProfile() {
         return null;
       }
     },
-    staleTime: 30000,
+    staleTime: CACHE_TIERS.detail.staleTime,
+    gcTime: CACHE_TIERS.detail.gcTime,
   });
 
   useFocusEffect(
     useCallback(() => {
-      if (id) {
-        void client.invalidateQueries({ queryKey: ["public-profile", id] });
-        void client.invalidateQueries({ queryKey: ["profile-services", id] });
-        void client.invalidateQueries({ queryKey: ["provider-active-jobs", id] });
-        if (jobId) void client.invalidateQueries({ queryKey: ["profile-context-job", jobId] });
-      }
-    }, [id, jobId, client]),
+      if (!id) return;
+      void Promise.allSettled([
+        client.refetchQueries({ queryKey: ["profile", id], stale: true }),
+        client.refetchQueries({ queryKey: ["profile-services", id], stale: true }),
+        client.refetchQueries({ queryKey: ["provider-active-jobs", id], stale: true }),
+        ...(jobId ? [client.refetchQueries({ queryKey: ["profile-context-job", jobId], stale: true })] : []),
+      ]);
+    }, [client, id, jobId]),
   );
 
   const data = profileQuery.data;
@@ -222,8 +236,9 @@ export default function PublicProfile() {
   const canCallProvider = Boolean(data?.phone) && Boolean(jobId || serviceId) &&
     data?.contactUnlocked === true;
   const services = servicesQuery.data || [];
+  const activeServices = services.filter((service) => service.available);
   const primaryService =
-    services.find((service) => service.id === serviceId) || services[0];
+    services.find((service) => service.id === serviceId) || activeServices[0] || services[0];
 
   // Derived fields
   const providerName = data?.name || "Service Provider";
@@ -243,6 +258,10 @@ export default function PublicProfile() {
   const acceptedJobs = Number(data?.acceptedJobs ?? 0);
   const jobsPosted = data?.jobsPosted ?? 0;
   const activeJobsPosted = data?.activeJobsPosted ?? 0;
+  const completedServiceRequests = services.reduce(
+    (total, service) => total + (service.completedBookings || 0),
+    0,
+  );
   const completionRate = data?.completionRate;
   const memberSince = data?.createdAt
     ? new Date(data.createdAt * 1000).toLocaleDateString("en-IN", { month: "short", year: "numeric" })
@@ -255,6 +274,7 @@ export default function PublicProfile() {
     { stars: 1, count: data?.stars1 ?? 0 },
   ];
   const selectReputationTab = (tab: "rating" | "feedback") => {
+    if (tab === reputationTabRef.current) return;
     reputationTabRef.current = tab;
     setReputationTab(tab);
     reputationPagerRef.current?.scrollTo({
@@ -333,22 +353,6 @@ export default function PublicProfile() {
     primaryService?.description ||
     "No profile introduction has been added yet.";
 
-  // Skills chips
-  const skillsList: string[] = [];
-  if (
-    primaryService?.offeredServices &&
-    Array.isArray(primaryService.offeredServices)
-  ) {
-    skillsList.push(...primaryService.offeredServices);
-  } else if (typeof primaryService?.offeredServices === "string") {
-    try {
-      const parsed = JSON.parse(primaryService.offeredServices);
-      if (Array.isArray(parsed)) skillsList.push(...parsed);
-    } catch {
-      skillsList.push(primaryService.offeredServices);
-    }
-  }
-
   // Work photos
   const workPhotos: string[] = [];
   if (
@@ -388,25 +392,6 @@ export default function PublicProfile() {
     });
   };
 
-  const handleViewAvailableJobs = () => {
-    if (serviceId) {
-      router.push({
-        pathname: "/service-details",
-        params: { id: serviceId },
-      });
-    } else if (services.length > 0 && services[0]?.id) {
-      router.push({
-        pathname: "/service-details",
-        params: { id: services[0].id },
-      });
-    } else {
-      Alert.alert(
-        "Available Services",
-        "This provider has no available service listings at the moment.",
-      );
-    }
-  };
-
   const handleApplyJob = async (targetJob: Job) => {
     try {
       await api(`/jobs/${targetJob.id}/apply`, {});
@@ -417,12 +402,54 @@ export default function PublicProfile() {
     }
   };
 
-  if (profileQuery.isLoading) {
+  if (profileQuery.isPending && !profileQuery.data) {
     return (
-      <SafeAreaView style={styles.loadingContainer}>
-        <ActivityIndicator size="large" color={colors.marketplaceGreen} />
-        <Text style={styles.loadingText}>Loading provider profile...</Text>
-      </SafeAreaView>
+      <View style={styles.container}>
+        <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
+          <View style={styles.coverContainer}>
+            <Skeleton width="100%" height={205} borderRadius={0} />
+            <SafeAreaView edges={["top"]} style={styles.navBarOverlay}>
+              <Pressable onPress={() => router.back()} style={styles.navCircleBtn} accessibilityLabel="Back">
+                <Ionicons name="arrow-back" size={20} color={colors.marketplaceInk} />
+              </Pressable>
+              <Skeleton width={38} height={38} borderRadius={19} />
+            </SafeAreaView>
+          </View>
+          <View style={styles.profileCard} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+            <View style={styles.avatarRow}>
+              <SkeletonCircle size={76} />
+              <View style={{ flex: 1, gap: 8 }}>
+                <Skeleton width="70%" height={20} borderRadius={6} />
+                <Skeleton width="48%" height={13} borderRadius={4} />
+                <Skeleton width="82%" height={12} borderRadius={4} />
+              </View>
+            </View>
+            <View style={styles.overviewHeader}>
+              <Skeleton width={128} height={17} borderRadius={5} />
+              <Skeleton width={92} height={23} borderRadius={12} />
+            </View>
+            <View style={styles.overviewGrid}>
+              {[0, 1, 2, 3].map((item) => (
+                <View key={item} style={styles.overviewMetric}>
+                  <Skeleton width={19} height={19} borderRadius={8} />
+                  <Skeleton width={38} height={20} borderRadius={5} />
+                  <Skeleton width="68%" height={10} borderRadius={4} />
+                </View>
+              ))}
+            </View>
+          </View>
+          <View style={{ marginHorizontal: 16, marginTop: 16, gap: 12 }} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+            <Skeleton width="42%" height={18} borderRadius={5} />
+            <View style={{ height: 168, borderRadius: 18, padding: 16, backgroundColor: "#FFFFFF", gap: 12 }}>
+              <Skeleton width="62%" height={16} borderRadius={5} />
+              <Skeleton width="100%" height={13} borderRadius={4} />
+              <Skeleton width="88%" height={13} borderRadius={4} />
+              <Skeleton width="72%" height={13} borderRadius={4} />
+              <Skeleton width="100%" height={44} borderRadius={12} />
+            </View>
+          </View>
+        </ScrollView>
+      </View>
     );
   }
 
@@ -522,7 +549,7 @@ export default function PublicProfile() {
             <View style={styles.identityText}>
               {/* Name & Title */}
               <Text style={styles.providerName}>{providerName}</Text>
-              <Text style={styles.providerTitle}>{professionalTitle}</Text>
+              {!isServiceContext ? <Text style={styles.providerTitle}>{professionalTitle}</Text> : null}
               <View style={styles.identityMetaRow}>
                 {data?.area ? (
                   <View style={styles.identityMetaItem}>
@@ -540,19 +567,22 @@ export default function PublicProfile() {
           </View>
 
           <View style={styles.overviewHeader}>
-            <Text style={styles.overviewTitle}>Hiring overview</Text>
+            <Text style={styles.overviewTitle}>{isServiceContext ? "Service overview" : "Hiring overview"}</Text>
             <View style={styles.overviewStatus}>
               <View style={styles.overviewStatusDot} />
               <Text style={styles.overviewStatusText}>{isVerified ? "Verified provider" : "Provider profile"}</Text>
             </View>
           </View>
           <View style={styles.overviewGrid}>
-            {[
+            {(isServiceContext ? [
+              { label: "Services", value: services.length, icon: "storefront-outline" as const, tone: "#0C9B6A" },
+              { label: "Requests completed", value: completedServiceRequests, icon: "checkmark-done-outline" as const, tone: "#568271" },
+            ] : [
               { label: "Posted", value: jobsPosted, icon: "document-text-outline" as const, tone: "#5B8C75" },
               { label: "Active", value: activeJobsPosted, icon: "pulse-outline" as const, tone: "#0C9B6A" },
               { label: "Accepted", value: acceptedJobs, icon: "people-outline" as const, tone: "#C58B18" },
               { label: "Completed", value: completedJobs, icon: "checkmark-done-outline" as const, tone: "#568271" },
-            ].map((metric) => (
+            ]).map((metric) => (
               <View key={metric.label} style={styles.overviewMetric}>
                 <Ionicons name={metric.icon} size={19} color={metric.tone} />
                 <Text style={styles.overviewMetricValue}>{metric.value}</Text>
@@ -679,23 +709,42 @@ export default function PublicProfile() {
                       : feedbackPanelCaption}
                 </Text>
                   {feedbackCount > 0 ? (
-                    <View style={styles.feedbackReviewList}>
-                      {feedbackReviews.map((rev) => (
-                        <View key={rev.id} style={[styles.reviewCard, styles.feedbackReviewItem]}>
-                          <View style={styles.reviewTopRow}>
-                            <View style={styles.reviewerAvatar}><Text style={styles.reviewerAvatarText}>{getInitials(rev.author)}</Text></View>
-                            <View style={styles.reviewerInfo}>
-                              <Text style={styles.reviewerName} numberOfLines={1}>{rev.author || defaultReviewerName}</Text>
-                              <View style={styles.reviewStarsRow}>{[1, 2, 3, 4, 5].map((star) => <Ionicons key={star} name={star <= rev.stars ? "star" : "star-outline"} size={10} color="#F59E0B" />)}</View>
-                            </View>
-                            <Text style={styles.reviewDate}>{formatReviewDate(rev.createdAt)}</Text>
+                    <ScrollView nestedScrollEnabled showsVerticalScrollIndicator style={styles.feedbackReviewScroll}>
+                      <View style={styles.feedbackReviewList}>
+                        {feedbackReviews.map((rev) => (
+                          <View key={rev.id} style={[styles.reviewCard, styles.feedbackReviewItem]}>
+                            <Pressable
+                              disabled={!rev.authorId}
+                              onPress={() => rev.authorId && router.push({ pathname: "/profile/[id]", params: { id: rev.authorId } } as never)}
+                              style={styles.reviewTopRow}
+                            >
+                              <View style={[styles.reviewerAvatar, { overflow: "hidden" }]}>
+                                {rev.authorPhotoUrl ? (
+                                  <AppImage
+                                    source={{ uri: rev.authorPhotoUrl }}
+                                    style={{ width: "100%", height: "100%", borderRadius: 999 }}
+                                    accessibilityLabel={rev.author || defaultReviewerName}
+                                  />
+                                ) : (
+                                  <Text style={styles.reviewerAvatarText}>{getInitials(rev.author)}</Text>
+                                )}
+                              </View>
+                              <View style={styles.reviewerInfo}>
+                                <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                                  <Text style={styles.reviewerName} numberOfLines={1}>{rev.author || defaultReviewerName}</Text>
+                                  {rev.authorId ? <Ionicons name="chevron-forward" size={11} color="#8CA095" /> : null}
+                                </View>
+                                <View style={styles.reviewStarsRow}>{[1, 2, 3, 4, 5].map((star) => <Ionicons key={star} name={star <= rev.stars ? "star" : "star-outline"} size={10} color="#F59E0B" />)}</View>
+                              </View>
+                              <Text style={styles.reviewDate}>{formatReviewDate(rev.createdAt)}</Text>
+                            </Pressable>
+                            <Text style={styles.feedbackLabel}>{feedbackTagLabel}</Text>
+                            <Text style={styles.reviewBody} numberOfLines={6}>{rev.body}</Text>
+                            {rev.jobTitle ? <Text style={styles.feedbackJob} numberOfLines={1}>{rev.jobTitle}</Text> : null}
                           </View>
-                          <Text style={styles.feedbackLabel}>{feedbackTagLabel}</Text>
-                          <Text style={styles.reviewBody} numberOfLines={6}>{rev.body}</Text>
-                          {rev.jobTitle ? <Text style={styles.feedbackJob} numberOfLines={1}>{rev.jobTitle}</Text> : null}
-                        </View>
-                      ))}
-                    </View>
+                        ))}
+                      </View>
+                    </ScrollView>
                   ) : (
                     <View style={[styles.feedbackEmpty, styles.feedbackEmptyFull]}>
                       <Ionicons name="chatbubble-ellipses-outline" size={24} color="#93A79B" />
@@ -708,6 +757,17 @@ export default function PublicProfile() {
               </ScrollView>
             </View>
           </View>
+
+          {/* ── Active service listings ── */}
+          {activeServices.length > 0 ? (
+            <View style={styles.servicesJobsDivider} />
+          ) : null}
+          {activeServices.length > 0 ? (
+            <MyServiceCollection services={activeServices} publicView />
+          ) : null}
+          {activeServices.length > 0 && !isSeekerContext ? (
+            <View style={styles.servicesJobsDivider} />
+          ) : null}
 
           {/* ── Active Job Openings (Placed below employer reputation) ── */}
           {!isSeekerContext && (
@@ -814,78 +874,6 @@ export default function PublicProfile() {
               )}
             </View>
           )}
-
-          {/* ── Services Action Button (If Provider offers services) ── */}
-          {services.length > 0 ? (
-            <View style={styles.actionsContainer}>
-              <Pressable
-                onPress={handleViewAvailableJobs}
-                style={({ pressed }) => [styles.secondaryBtn, { opacity: pressed ? 0.75 : 1 }]}
-                accessibilityRole="button"
-              >
-                <Ionicons name="briefcase-outline" size={18} color={colors.marketplaceGreen} style={{ marginRight: 8 }} />
-                <Text style={styles.secondaryBtnText}>View Available Services</Text>
-              </Pressable>
-            </View>
-          ) : null}
-
-          {/* ── Section: Skills & Subjects ── */}
-          {skillsList.length > 0 ? (
-            <View style={styles.section}>
-            <View style={styles.sectionHeader}>
-              <Ionicons
-                name="book-outline"
-                size={18}
-                color={colors.marketplaceGreen}
-                style={{ marginRight: 6 }}
-              />
-              <Text style={styles.sectionTitle}>Skills & Subjects</Text>
-            </View>
-
-            <View style={styles.chipsContainer}>
-              {skillsList.map((skill, idx) => (
-                <View key={idx} style={styles.chip}>
-                  <Text style={styles.chipText}>{skill}</Text>
-                </View>
-              ))}
-            </View>
-            </View>
-          ) : null}
-
-          {/* ── Section: Availability ── */}
-          {primaryService ? (
-            <View style={styles.section}>
-            <View style={styles.sectionHeader}>
-              <Ionicons
-                name="calendar-outline"
-                size={18}
-                color={colors.marketplaceGreen}
-                style={{ marginRight: 6 }}
-              />
-              <Text style={styles.sectionTitle}>Availability</Text>
-            </View>
-
-            <View style={styles.availabilityRow}>
-              <Text style={styles.availabilityDays}>
-                {primaryService?.wizardState?.selectedDays?.join(" · ") ||
-                  "Schedule"}
-              </Text>
-              {primaryService && (
-                <View style={styles.availableBadge}>
-                  <View style={styles.onlineDot} />
-                  <Text style={styles.availableBadgeText}>
-                    {primaryService.available ? "Available" : "Unavailable"}
-                  </Text>
-                </View>
-              )}
-            </View>
-
-            <Text style={styles.availabilityHours}>
-              {primaryService?.operatingHours ||
-                "Contact provider for working hours"}
-            </Text>
-            </View>
-          ) : null}
 
           {/* ── Section: Photos from past work ── */}
           {workPhotos.length > 0 && (
@@ -1224,6 +1212,12 @@ const styles = StyleSheet.create({
     borderTopWidth: 0,
     borderTopColor: "#F1F5F3",
   },
+  servicesJobsDivider: {
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: "#DCE6DF",
+    marginTop: 16,
+    marginBottom: 2,
+  },
   sectionHeader: {
     flexDirection: "row",
     alignItems: "center",
@@ -1384,6 +1378,7 @@ const styles = StyleSheet.create({
   credentialTitle: { color: colors.marketplaceInk, fontSize: 11, fontWeight: "700" },
   credentialCaption: { marginTop: 3, color: colors.marketplaceMuted, fontSize: 9, lineHeight: 13 },
   feedbackReviewList: { gap: 9 },
+  feedbackReviewScroll: { maxHeight: 280 },
   feedbackReviewItem: { width: "100%", backgroundColor: "#FAFBFA" },
   feedbackEmpty: {
     flex: 1,

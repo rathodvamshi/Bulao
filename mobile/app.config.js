@@ -62,9 +62,6 @@ export default {
       permissions: [
         "ACCESS_COARSE_LOCATION",
         "ACCESS_FINE_LOCATION",
-        "CAMERA",
-        "READ_EXTERNAL_STORAGE",
-        "WRITE_EXTERNAL_STORAGE",
         "RECEIVE_BOOT_COMPLETED",
         "VIBRATE",
       ],
@@ -86,8 +83,6 @@ export default {
         projectId: process.env.EXPO_PUBLIC_EAS_PROJECT_ID || "a50c7b67-2355-4fc9-bc4b-0e4eb8b948ac",
       },
       apiUrl: process.env.EXPO_PUBLIC_API_BASE_URL || "https://bulao-api-staging.codecheck369.workers.dev/api/v1",
-      msg91WidgetId: process.env.EXPO_PUBLIC_MSG91_WIDGET_ID,
-      msg91TokenAuth: process.env.EXPO_PUBLIC_MSG91_TOKEN_AUTH,
     },
   },
 };

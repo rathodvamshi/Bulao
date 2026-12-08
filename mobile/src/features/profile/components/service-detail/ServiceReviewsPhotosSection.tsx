@@ -1,14 +1,15 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   View,
   Text,
   StyleSheet,
+  Animated,
   Pressable,
   ScrollView,
   ActivityIndicator,
   useWindowDimensions,
 } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import { AppImage as Image } from "../../../../components/AppImage";
 import type { ServiceFeedbackReview, StarDistribution } from "../../types";
 
@@ -67,14 +68,38 @@ export function ServiceReviewsPhotosSection({
   onOpenRateModal,
   onOpenImageViewer,
 }: ServiceReviewsPhotosSectionProps) {
-  const { width: SCREEN_WIDTH } = useWindowDimensions();
+  const { width: windowWidth } = useWindowDimensions();
   const [activeTab, setActiveTab] = useState<ServiceDetailTab>("rating");
+  const [photoGridWidth, setPhotoGridWidth] = useState<number | null>(null);
+  const panelTranslateX = useRef(new Animated.Value(0)).current;
+  const panelOpacity = useRef(new Animated.Value(1)).current;
+  const previousTab = useRef<ServiceDetailTab>("rating");
+
+  useEffect(() => {
+    if (previousTab.current === activeTab) return;
+    const tabs: ServiceDetailTab[] = ["rating", "feedback", "photos"];
+    const direction = Math.sign(tabs.indexOf(activeTab) - tabs.indexOf(previousTab.current)) || 1;
+    previousTab.current = activeTab;
+    panelTranslateX.setValue(direction * 22);
+    panelOpacity.setValue(0.65);
+    Animated.parallel([
+      Animated.timing(panelTranslateX, { toValue: 0, duration: 220, useNativeDriver: true }),
+      Animated.timing(panelOpacity, { toValue: 1, duration: 220, useNativeDriver: true }),
+    ]).start();
+  }, [activeTab, panelOpacity, panelTranslateX]);
 
   // Collect customer work photos from reviews to supplement service photos
-  const customerWorkPhotos = reviews.flatMap((r) => r.images || []);
-  const allPhotos = Array.from(new Set([...photos, ...customerWorkPhotos])).filter(
+  const serviceGalleryPhotos = Array.from(new Set(photos)).filter(
     (uri) => typeof uri === "string" && /^https?:\/\//i.test(uri)
   );
+  const customerWorkPhotos = Array.from(new Set(reviews.flatMap((r) => r.images || []))).filter(
+    (uri) => typeof uri === "string" && /^https?:\/\//i.test(uri) && !serviceGalleryPhotos.includes(uri)
+  );
+  const allPhotos = [...serviceGalleryPhotos, ...customerWorkPhotos];
+  const photoGroups = [
+    { label: "Service photos", photos: serviceGalleryPhotos },
+    { label: "Customer photos", photos: customerWorkPhotos },
+  ].filter((group) => group.photos.length > 0);
 
   // Compute distribution percentages
   const denom = totalReviewsCount > 0 ? totalReviewsCount : 1;
@@ -84,11 +109,10 @@ export function ServiceReviewsPhotosSection({
   const p2 = Math.min(100, Math.round(((reviewBreakdown.stars2 ?? 0) / denom) * 100));
   const p1 = Math.min(100, Math.round(((reviewBreakdown.stars1 ?? 0) / denom) * 100));
 
-  // Responsive tile size for 3-column photos grid
-  const photoCardPadding = 28; // 14px * 2
+  // Use the grid's actual width so nested and split-screen layouts fit correctly.
   const photoGridGap = 8;
   const photoTileSize = Math.floor(
-    (SCREEN_WIDTH - 32 - photoCardPadding - photoGridGap * 2) / 3
+    ((photoGridWidth ?? Math.max(0, windowWidth - 60)) - photoGridGap * 2) / 3
   );
 
   return (
@@ -152,7 +176,7 @@ export function ServiceReviewsPhotosSection({
 
       {/* ── B. Rating Tab Content ────────────────────────────────────────── */}
       {activeTab === "rating" && (
-        <View style={styles.tabContentBox}>
+        <Animated.View style={[styles.tabContentBox, { opacity: panelOpacity, transform: [{ translateX: panelTranslateX }] }]}>
           {/* Overview Score & Distribution Bars */}
           <View style={styles.ratingOverviewRow}>
             {/* Left Big Score */}
@@ -212,12 +236,12 @@ export function ServiceReviewsPhotosSection({
             <Ionicons name="star-outline" size={16} color="#FFFFFF" />
             <Text style={styles.rateServiceBtnText}>Rate Our Service</Text>
           </Pressable>
-        </View>
+        </Animated.View>
       )}
 
       {/* ── C. Feedback Tab Content ──────────────────────────────────────── */}
       {activeTab === "feedback" && (
-        <View style={styles.tabContentBox}>
+        <Animated.View style={[styles.tabContentBox, { opacity: panelOpacity, transform: [{ translateX: panelTranslateX }] }]}>
           {isLoadingReviews && reviews.length === 0 ? (
             <View style={styles.centerLoadingBox}>
               <ActivityIndicator size="small" color="#047857" />
@@ -334,29 +358,47 @@ export function ServiceReviewsPhotosSection({
               </Pressable>
             </View>
           )}
-        </View>
+        </Animated.View>
       )}
 
       {/* ── D. Photos Tab Content ────────────────────────────────────────── */}
       {activeTab === "photos" && (
-        <View style={styles.tabContentBox}>
+        <Animated.View style={[styles.tabContentBox, { opacity: panelOpacity, transform: [{ translateX: panelTranslateX }] }]}>
           {allPhotos.length > 0 ? (
-            <View style={styles.photosGridWrap}>
-              {allPhotos.map((photoUri, pIdx) => (
-                <Pressable
-                  key={`${photoUri}-${pIdx}`}
-                  onPress={() => onOpenImageViewer(allPhotos, pIdx)}
-                  style={[
-                    styles.photoGridTile,
-                    { width: photoTileSize, height: photoTileSize },
-                  ]}
-                >
-                  <Image
-                    source={{ uri: photoUri }}
-                    style={StyleSheet.absoluteFillObject}
-                    resizeMode="cover"
-                  />
-                </Pressable>
+            <View style={styles.photoGroupsList}>
+              {photoGroups.map((group) => (
+                <View key={group.label} style={styles.photoGroup}>
+                  <View style={styles.photoGroupHeader}>
+                    <Text style={styles.photoGroupTitle}>{group.label}</Text>
+                    <Text style={styles.photoGroupCount}>{group.photos.length}</Text>
+                  </View>
+                  <View
+                    style={styles.photosGridWrap}
+                    onLayout={(event) => {
+                      const nextWidth = event.nativeEvent.layout.width;
+                      setPhotoGridWidth((currentWidth) => currentWidth === null || Math.abs(currentWidth - nextWidth) > 1 ? nextWidth : currentWidth);
+                    }}
+                  >
+                    {group.photos.map((photoUri, pIdx) => (
+                      <Pressable
+                        key={`${group.label}-${photoUri}-${pIdx}`}
+                        accessibilityRole="imagebutton"
+                        accessibilityLabel={`Open ${group.label.toLowerCase()} ${pIdx + 1}`}
+                        onPress={() => onOpenImageViewer(allPhotos, allPhotos.indexOf(photoUri))}
+                        style={[
+                          styles.photoGridTile,
+                          { width: photoTileSize, height: photoTileSize },
+                        ]}
+                      >
+                        <Image
+                          source={{ uri: photoUri }}
+                          style={StyleSheet.absoluteFillObject}
+                          resizeMode="cover"
+                        />
+                      </Pressable>
+                    ))}
+                  </View>
+                </View>
               ))}
             </View>
           ) : (
@@ -378,7 +420,7 @@ export function ServiceReviewsPhotosSection({
               </Pressable>
             </View>
           )}
-        </View>
+        </Animated.View>
       )}
     </View>
   );
@@ -622,7 +664,13 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     flexWrap: "wrap",
     gap: 8,
+    width: "100%",
   },
+  photoGroupsList: { gap: 16 },
+  photoGroup: { gap: 8 },
+  photoGroupHeader: { flexDirection: "row", alignItems: "center", gap: 7 },
+  photoGroupTitle: { color: "#334155", fontSize: 12, fontWeight: "800" },
+  photoGroupCount: { color: "#64748B", fontSize: 10, fontWeight: "700", backgroundColor: "#F1F5F9", paddingHorizontal: 7, paddingVertical: 3, borderRadius: 10 },
   photoGridTile: {
     borderRadius: 10,
     overflow: "hidden",

@@ -71,6 +71,8 @@ describe("notification recipient and role isolation", () => {
     >);
     db = new DatabaseSync(":memory:");
     db.exec(`
+      CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT);
+      CREATE TABLE jobs (id TEXT PRIMARY KEY, title TEXT, area TEXT, pay_paise INTEGER, owner_id TEXT);
       CREATE TABLE notifications (id TEXT, user_id TEXT, type TEXT, title TEXT, message TEXT, data TEXT, read INTEGER DEFAULT 0, created_at INTEGER DEFAULT 1);
       CREATE TABLE interactions (id TEXT, owner_id TEXT, worker_id TEXT);
       CREATE TABLE push_devices (

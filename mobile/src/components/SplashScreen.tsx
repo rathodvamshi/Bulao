@@ -9,7 +9,7 @@ interface SplashScreenProps {
 
 const TITLE_FADE_MS = 560;
 const EXIT_FADE_MS = 220;
-const REQUIRED_SIGNAL_CYCLES = 2;
+const REQUIRED_SIGNAL_CYCLES = 1;
 const MIN_SIGNAL_ANIMATION_MS = SIGNAL_RAY_CYCLE_MS * REQUIRED_SIGNAL_CYCLES;
 
 /** Holds the lightweight brand screen until the first usable route is ready. */

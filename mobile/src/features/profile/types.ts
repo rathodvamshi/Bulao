@@ -30,6 +30,8 @@ export type ReviewItem = {
   stars: number;
   body: string;
   author: string;
+  authorId?: string;
+  authorPhotoUrl?: string | null;
   createdAt?: number | string;
   jobTitle?: string;
 };
@@ -72,6 +74,7 @@ export type ServiceFeedbackReview = {
   feedback?: string;
   createdAt: number;
   authorName: string;
+  authorId?: string;
   authorPhoto?: string | null;
   images?: string[];
 };
@@ -84,6 +87,8 @@ export type ServiceItem = {
     customServices?: string[];
     shopPhotos?: string[];
     servicePhotos?: string[];
+    dynamicAnswers?: Record<string, any>;
+    offerings?: import("@bulao/domain").ServiceOffering[];
     website?: string;
     instagram?: string;
     facebook?: string;

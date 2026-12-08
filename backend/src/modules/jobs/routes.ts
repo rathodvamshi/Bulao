@@ -32,8 +32,8 @@ async function resolveJobCategoryAndRole(
   categoryId: string,
   roleId: string,
 ): Promise<{ categoryId: string; roleId: string }> {
-  const cleanCatId = (categoryId || "general").trim().toLowerCase().replace(/[^a-z0-9-_]/g, "-") || "general";
-  const cleanRoleId = (roleId || "general-work").trim().toLowerCase().replace(/[^a-z0-9-_]/g, "-") || "general-work";
+  const cleanCatId = ((categoryId || "general").trim().toLowerCase().replace(/[^a-z0-9-_]/g, "-") || "general").slice(0, 64);
+  const cleanRoleId = ((roleId || "general-work").trim().toLowerCase().replace(/[^a-z0-9-_]/g, "-") || "general-work").slice(0, 64);
 
   // Check if category exists; if not, dynamically create it in database
   const cat = await db.select().from(categories).where(eq(categories.id, cleanCatId)).get();
@@ -152,6 +152,7 @@ export const deleteJobAndPurgeRelations = archiveJobAndCloseRelations;
 jobRoutes.delete("/:id", requireAuth, async (c) => {
   const jobId = c.req.param("id");
   const userId = c.get("userId");
+  await rateLimit(c.env.DB, `job-write:${userId}`, 60, 3600);
   const result = await archiveJobAndCloseRelations(c.env.DB, jobId, userId);
   return ok(c, result);
 });
@@ -164,6 +165,7 @@ jobRoutes.post("/:id/action", requireAuth, async (c) => {
 
   const jobId = c.req.param("id");
   const userId = c.get("userId");
+  await rateLimit(c.env.DB, `job-write:${userId}`, 60, 3600);
 
   if (action === "delete") {
     const result = await archiveJobAndCloseRelations(c.env.DB, jobId, userId);
@@ -221,6 +223,7 @@ jobRoutes.post("/:id/action", requireAuth, async (c) => {
 jobRoutes.post("/:id/complete-work", requireAuth, async (c) => {
   const jobId = c.req.param("id");
   const userId = c.get("userId");
+  await rateLimit(c.env.DB, `job-write:${userId}`, 60, 3600);
   const job = await c.env.DB.prepare(
     "SELECT id,owner_id,status FROM jobs WHERE id=?",
   ).bind(jobId).first<{ id: string; owner_id: string; status: string }>();
@@ -254,6 +257,20 @@ jobRoutes.post("/", requireAuth, async (c) => {
   if (input.startsAt < now() - 3600 || input.startsAt > now() + 366 * 86400)
     throw new ApiError("INVALID_DATE");
   const db = drizzle(c.env.DB);
+  if (input.repostedFromJobId) {
+    if (input.startsAt <= now()) throw new ApiError("INVALID_DATE", 400, "Choose a future start date before reposting.");
+    if (input.title.trim().length < 3) throw new ApiError("INVALID_JOB", 400, "Add a valid job title before reposting.");
+    const source = await c.env.DB.prepare(`
+      SELECT j.owner_id AS ownerId, j.status,
+        (SELECT COUNT(*) FROM interactions i WHERE i.job_id=j.id AND i.kind='job' AND i.status='COMPLETED') AS completedCount,
+        j.workers AS workers
+      FROM jobs j WHERE j.id=?
+    `).bind(input.repostedFromJobId).first<{ ownerId: string; status: string; completedCount: number; workers: number }>();
+    if (!source) throw new ApiError("JOB_NOT_FOUND", 404);
+    if (source.ownerId !== c.get("userId")) throw new ApiError("UNAUTHORIZED", 403);
+    const isCompleted = source.status === "COMPLETED" || (source.workers > 0 && source.completedCount >= source.workers);
+    if (!isCompleted) throw new ApiError("INVALID_STATE", 409, "Only completed jobs can be reposted.");
+  }
   const existing = await db
     .select({ id: jobs.id })
     .from(jobs)
@@ -384,37 +401,48 @@ jobRoutes.get("/provider/history", requireAuth, async (c) => {
   const total = asCount(totalCountRes?.count);
   const rows = historyQuery.results || [];
 
-  const items = await Promise.all(
-    rows.map(async (job: any) => {
-      const workersRes = await c.env.DB.prepare(`
-        SELECT 
-          u.id,
-          u.name,
-          u.photo_url as photoUrl,
-          i.id as interactionId,
-          i.status,
-          MAX(COALESCE(i.worker_confirmed_at, i.created_at), COALESCE(i.owner_confirmed_at, i.created_at)) as completedAt,
-          (SELECT stars FROM reviews WHERE interaction_id=i.id AND author_id=?) as myRating,
-          (SELECT body FROM reviews WHERE interaction_id=i.id AND author_id=?) as myFeedback,
-          (SELECT stars FROM reviews WHERE interaction_id=i.id AND target_id=?) as receivedRating,
-          (SELECT body FROM reviews WHERE interaction_id=i.id AND target_id=?) as receivedFeedback
-        FROM interactions i
-        JOIN users u ON u.id = i.worker_id
-        WHERE i.job_id = ? AND i.kind = 'job' AND i.status = 'COMPLETED'
-        ORDER BY MAX(COALESCE(i.worker_confirmed_at, i.created_at), COALESCE(i.owner_confirmed_at, i.created_at)) DESC
-        LIMIT 10
-      `).bind(userId, userId, userId, userId, job.id).all();
+  const items = await (async () => {
+    if (rows.length === 0) return [];
+    const jobIds = rows.map((j: any) => j.id);
+    const marks = jobIds.map(() => "?").join(",");
+    const workersRes = await c.env.DB.prepare(`
+      SELECT 
+        i.job_id as jobId,
+        u.id,
+        u.name,
+        u.photo_url as photoUrl,
+        i.id as interactionId,
+        i.status,
+        MAX(COALESCE(i.worker_confirmed_at, i.created_at), COALESCE(i.owner_confirmed_at, i.created_at)) as completedAt,
+        (SELECT stars FROM reviews WHERE interaction_id=i.id AND author_id=?) as myRating,
+        (SELECT body FROM reviews WHERE interaction_id=i.id AND author_id=?) as myFeedback,
+        (SELECT stars FROM reviews WHERE interaction_id=i.id AND target_id=?) as receivedRating,
+        (SELECT body FROM reviews WHERE interaction_id=i.id AND target_id=?) as receivedFeedback
+      FROM interactions i
+      JOIN users u ON u.id = i.worker_id
+      WHERE i.job_id IN (${marks}) AND i.kind = 'job' AND i.status = 'COMPLETED'
+      ORDER BY MAX(COALESCE(i.worker_confirmed_at, i.created_at), COALESCE(i.owner_confirmed_at, i.created_at)) DESC
+    `).bind(userId, userId, userId, userId, ...jobIds).all();
 
+    const workersByJob = new Map<string, any[]>();
+    for (const w of workersRes.results || []) {
+      const list = workersByJob.get((w as any).jobId) || [];
+      if (list.length < 10) list.push(w);
+      workersByJob.set((w as any).jobId, list);
+    }
+
+    return rows.map((job: any) => {
+      const completedWorkers = workersByJob.get(job.id) || [];
       return {
         ...job,
-        completedWorkers: workersRes.results || [],
+        completedWorkers,
         applicantCount: asCount(job.acceptedCount),
         completedCount: asCount(job.completedCount),
         remainingWorkers: Math.max(0, Number(job.workers || 0) - asCount(job.acceptedCount)),
-        hasReviews: (workersRes.results || []).some((w: any) => w.myRating || w.receivedRating),
+        hasReviews: completedWorkers.some((w: any) => w.myRating || w.receivedRating),
       };
-    })
-  );
+    });
+  })();
 
   return ok(c, {
     items,
@@ -445,12 +473,12 @@ jobRoutes.delete("/provider/history/:id", requireAuth, async (c) => {
   return ok(c, { id: jobId, deleted: true });
 });
 
-// ── GET /jobs/provider/:ownerId/active (Active jobs posted by an employer) ──
-jobRoutes.get("/provider/:ownerId/active", async (c) => {
-  const ownerId = c.req.param("ownerId");
-  const user = await identify(c.env.DB, c.req.header("Authorization"));
-  const hasUser = Boolean(user?.id);
-
+export async function fetchPublicActiveJobsForProvider(
+  db: D1Database,
+  ownerId: string,
+  viewerId?: string | null,
+) {
+  const hasUser = Boolean(viewerId);
   const activeJobsSql = `
     SELECT
       j.id,
@@ -492,9 +520,28 @@ jobRoutes.get("/provider/:ownerId/active", async (c) => {
     ORDER BY j.starts_at ASC, j.created_at DESC
     LIMIT 20
   `;
-  const binds = hasUser ? [user!.id, ownerId] : [ownerId];
-  const activeJobs = await c.env.DB.prepare(activeJobsSql).bind(...binds).all();
-  return ok(c, activeJobs?.results ?? []);
+  const binds = hasUser ? [viewerId!, ownerId] : [ownerId];
+  const activeJobs = await db.prepare(activeJobsSql).bind(...binds).all();
+  const isOwner = Boolean(viewerId && viewerId === ownerId);
+  return (activeJobs?.results ?? []).map((job: any) => {
+    const isOnline = String(job.area || "").trim().toLowerCase() === "online" || /work mode\s*:\s*online/i.test(String(job.details || ""));
+    const mapLatitude = !isOnline && job.latitude != null && Number.isFinite(Number(job.latitude)) ? Math.round(Number(job.latitude) * 10) / 10 : null;
+    const mapLongitude = !isOnline && job.longitude != null && Number.isFinite(Number(job.longitude)) ? Math.round(Number(job.longitude) * 10) / 10 : null;
+    return {
+      ...job,
+      latitude: isOwner && !isOnline ? job.latitude : null,
+      longitude: isOwner && !isOnline ? job.longitude : null,
+      mapLatitude,
+      mapLongitude,
+    };
+  });
+}
+
+// ── GET /jobs/provider/:ownerId/active (Active jobs posted by an employer) ──
+jobRoutes.get("/provider/:ownerId/active", async (c) => {
+  const ownerId = c.req.param("ownerId");
+  const user = await identify(c.env.DB, c.req.header("Authorization"));
+  return ok(c, await fetchPublicActiveJobsForProvider(c.env.DB, ownerId, user?.id));
 });
 
 // ── GET /jobs/provider/stats ──
@@ -667,50 +714,56 @@ jobRoutes.get("/provider/recent", requireAuth, async (c) => {
   if (jobsList.length === 0) {
     return ok(c, []);
   }
-  
-  const jobsWithApplicants = await Promise.all(
-    jobsList.map(async (job: any) => {
-      const countRes = await c.env.DB.prepare(`
-        SELECT COUNT(DISTINCT worker_id) as count
+
+  const jobIds = jobsList.map((j: any) => j.id);
+  const marks = jobIds.map(() => "?").join(",");
+  const countMap = new Map<string, number>();
+  const applicantsByJob = new Map<string, any[]>();
+
+  try {
+    const [countsRes, applicantsRes] = await Promise.all([
+      c.env.DB.prepare(`
+        SELECT job_id as jobId, COUNT(DISTINCT worker_id) as count
         FROM interactions
-        WHERE job_id = ? AND kind = 'job'
-      `).bind(job.id).first();
-      const applicantCount = asCount(countRes?.count);
+        WHERE job_id IN (${marks}) AND kind = 'job'
+        GROUP BY job_id
+      `).bind(...jobIds).all<{ jobId: string; count: number }>(),
+      c.env.DB.prepare(`
+        SELECT 
+          i.job_id as jobId,
+          u.id,
+          u.name,
+          u.photo_url as photoUrl
+        FROM interactions i
+        JOIN users u ON u.id = i.worker_id
+        WHERE i.job_id IN (${marks}) AND i.kind = 'job'
+          AND i.id=(SELECT latest.id FROM interactions latest WHERE latest.job_id=i.job_id AND latest.worker_id=i.worker_id AND latest.kind='job' ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1)
+        ORDER BY i.created_at DESC
+      `).bind(...jobIds).all<{ jobId: string; id: string; name: string; photoUrl: string | null }>(),
+    ]);
 
-      let applicants: any[] = [];
-      // Keep the count authoritative if optional applicant preview data is unavailable.
-      if (applicantCount > 0) {
-        try {
-          const applicantsRes = await c.env.DB.prepare(`
-            SELECT 
-              u.id,
-              u.name,
-              u.photo_url as photoUrl
-            FROM interactions i
-            JOIN users u ON u.id = i.worker_id
-            WHERE i.job_id = ? AND i.kind = 'job'
-              AND i.id=(SELECT latest.id FROM interactions latest WHERE latest.job_id=i.job_id AND latest.worker_id=i.worker_id AND latest.kind='job' ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1)
-            ORDER BY i.created_at DESC
-            LIMIT 4
-          `).bind(job.id).all();
-          applicants = applicantsRes.results || [];
-        } catch (err) {
-          console.error(`Error loading applicant previews for job ${job.id}:`, err);
-        }
-      }
+    for (const row of countsRes.results || []) {
+      countMap.set(row.jobId, asCount(row.count));
+    }
+    for (const app of applicantsRes.results || []) {
+      const list = applicantsByJob.get(app.jobId) || [];
+      if (list.length < 4) list.push({ id: app.id, name: app.name, photoUrl: app.photoUrl });
+      applicantsByJob.set(app.jobId, list);
+    }
+  } catch (err) {
+    console.error("Error loading batched applicant previews:", err);
+  }
 
-      return {
-        ...job,
-        applicantCount,
-        acceptedCount: asCount(job.acceptedCount),
-        completedCount: asCount(job.completedCount),
-        remainingWorkers: Math.max(0, Number(job.workers || 0) - asCount(job.acceptedCount)),
-        workAwaitingProviderCount: asCount(job.workAwaitingProviderCount),
-        workAwaitingSeekerCount: asCount(job.workAwaitingSeekerCount),
-        applicants,
-      };
-    })
-  );
+  const jobsWithApplicants = jobsList.map((job: any) => ({
+    ...job,
+    applicantCount: countMap.get(job.id) ?? 0,
+    acceptedCount: asCount(job.acceptedCount),
+    completedCount: asCount(job.completedCount),
+    remainingWorkers: Math.max(0, Number(job.workers || 0) - asCount(job.acceptedCount)),
+    workAwaitingProviderCount: asCount(job.workAwaitingProviderCount),
+    workAwaitingSeekerCount: asCount(job.workAwaitingSeekerCount),
+    applicants: applicantsByJob.get(job.id) || [],
+  }));
 
   return ok(c, jobsWithApplicants);
 });
@@ -744,12 +797,15 @@ jobRoutes.get("/:id", async (c) => {
       COALESCE(j.end_time, '17:00') AS endTime,
       j.workers,
       (SELECT COUNT(*) FROM interactions i WHERE i.job_id=j.id AND i.kind='job' AND i.status IN ('ACCEPTED','IN_PROGRESS','COMPLETED')) AS acceptedCount,
+      (SELECT COUNT(*) FROM interactions i WHERE i.job_id=j.id AND i.kind='job' AND i.status='COMPLETED') AS completedCount,
       COALESCE(j.experience, 'any') AS experience,
       j.pay_paise AS payPaise,
       j.pay_unit AS payUnit,
       COALESCE(j.paid_when, 'after') AS paidWhen,
       j.extras,
       COALESCE(j.details, '') AS details,
+      j.form_data AS formData,
+      j.reposted_from_job_id AS repostedFromJobId,
       CASE WHEN j.status IN ('PUBLISHED','PAUSED') AND NOT (j.duration='ongoing' OR (j.ends_at IS NOT NULL AND j.ends_at>=unixepoch()-86400*7) OR j.starts_at>=unixepoch()-86400*30) THEN 'EXPIRED' ELSE j.status END AS status,
       j.created_at AS createdAt,
       COALESCE(u.name, 'Employer') AS ownerName,
@@ -897,6 +953,7 @@ jobRoutes.get("/:id", async (c) => {
 jobRoutes.put("/:id", requireAuth, async (c) => {
   const jobId = c.req.param("id");
   const userId = c.get("userId");
+  await rateLimit(c.env.DB, `job-write:${userId}`, 60, 3600);
   const input = jobSchema.parse(await c.req.json());
 
   if (input.startsAt < now() - 86400 || input.startsAt > now() + 366 * 86400) {
@@ -960,6 +1017,7 @@ jobRoutes.put("/:id", requireAuth, async (c) => {
       paidWhen: input.paidWhen,
       extras: input.extras,
       details: input.details,
+      formData: input.formData || existing.formData || null,
       })
       .where(and(eq(jobs.id, jobId), eq(jobs.ownerId, userId)));
   } catch (error) {
@@ -975,6 +1033,7 @@ jobRoutes.put("/:id", requireAuth, async (c) => {
 
 // ── POST /jobs/:id/apply ──
 jobRoutes.post("/:id/apply", requireAuth, async (c) => {
+  await rateLimit(c.env.DB, `job-apply:${c.get("userId")}`, 40, 3600);
   const job = await drizzle(c.env.DB)
     .select()
     .from(jobs)

@@ -4,6 +4,7 @@ import { useState, useEffect } from "react";
 import {
   View,
   Text,
+  Alert,
   Pressable,
   StyleSheet,
   ActivityIndicator,
@@ -116,15 +117,28 @@ export function CommonIdentityCard({
         aspect: [1, 1],
         quality: 0.8,
       });
-      if (picked.canceled) return false;
+      if (picked.canceled) return null;
       const photo = picked.assets[0];
-      if (!photo) return false;
+      if (!photo) return null;
 
-      await uploadImage(photo, 'profile');
-      return true;
+      return uploadImage(photo, "profile");
     },
-    onSuccess: () => {
+    onSuccess: (uploaded) => {
+      if (!uploaded) return;
+      const nextPhotoUrl = uploaded.thumbnailUrl || uploaded.mediumUrl || uploaded.fullUrl;
+      if (nextPhotoUrl) {
+        client.setQueriesData<CommonProfileData>({ queryKey: ["me"] }, (old) =>
+          old ? { ...old, photoUrl: nextPhotoUrl } : old,
+        );
+        client.setQueriesData<Record<string, unknown>>({ queryKey: ["profiles"] }, (old) =>
+          old && typeof old === "object" ? { ...old, photoUrl: nextPhotoUrl } : old,
+        );
+      }
       void client.invalidateQueries({ queryKey: ["me"] });
+      void client.invalidateQueries({ queryKey: ["profiles"] });
+    },
+    onError: (err: any) => {
+      Alert.alert("Photo Upload Failed", err?.message || "Could not upload your profile picture. Please try again.");
     },
   });
 
@@ -213,7 +227,13 @@ export function CommonIdentityCard({
       {/* ── Top Row: Avatar + Info + Top-Right Edit Button ── */}
       <View style={styles.topRow}>
         {/* Avatar with Camera Button */}
-        <View style={styles.avatarWrap}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Change profile photo"
+          disabled={uploadAvatar.isPending}
+          onPress={() => uploadAvatar.mutate()}
+          style={styles.avatarWrap}
+        >
           {profile.photoUrl ? (
             <Image
               source={{ uri: profile.photoUrl }}
@@ -239,7 +259,7 @@ export function CommonIdentityCard({
               <Ionicons name="camera" size={13} color="#FFFFFF" />
             )}
           </Pressable>
-        </View>
+        </Pressable>
 
         {/* User Details Column */}
         <View style={styles.detailsCol}>
@@ -248,13 +268,13 @@ export function CommonIdentityCard({
               {profile.name || "Add Your Name"}
             </Text>
             {Boolean(profile.phoneVerified) && <View style={[styles.verifiedShield, compact && { backgroundColor: "#034E3B" }]}>
-              <Ionicons name="shield-checkmark" size={12} color={compact ? "white" : "#034E3B"} />
+              <Ionicons name="shield-checkmark" size={12} color={compact ? "white" : "#9FE0BF"} />
             </View>}
           </View>
 
           {/* Phone Row */}
           <View style={[styles.phoneRow, compact && { flexWrap: "wrap" }]}>
-            <Ionicons name="call" size={13} color="#034E3B" />
+            <Ionicons name="call" size={13} color="#B7D8C8" />
             <Text
               style={[styles.phoneText, compact && { fontFamily: Platform.OS === "android" ? "sans-serif" : "System", fontSize: 11 }]}
               numberOfLines={1}
@@ -273,11 +293,11 @@ export function CommonIdentityCard({
             onPress={() => useLocation.getState().setLocationSheetVisible(true)}
             style={[styles.locationPill, compact && { backgroundColor: "#034E3B" }]}
           >
-            <Ionicons name="location" size={12} color={compact ? "white" : "#034E3B"} />
+            <Ionicons name="location" size={12} color={compact ? "white" : "#B7D8C8"} />
             <Text style={[styles.locationText, compact && { fontFamily: Platform.OS === "android" ? "sans-serif" : "System", color: "white" }]} numberOfLines={1}>
               {displayArea}
             </Text>
-            <Ionicons name="chevron-down" size={11} color={compact ? "white" : "#034E3B"} />
+            <Ionicons name="chevron-down" size={11} color={compact ? "white" : "#B7D8C8"} />
           </Pressable>
         </View>
 
@@ -298,7 +318,7 @@ export function CommonIdentityCard({
           }}
           style={[styles.editCornerBtn, compact && { backgroundColor: "#034E3B" }]}
         >
-          <Ionicons name="pencil" size={13} color={compact ? "white" : "#034E3B"} />
+          <Ionicons name="pencil" size={13} color="#FFFFFF" />
           <Text style={[styles.editCornerBtnText, compact && { fontFamily: Platform.OS === "android" ? "sans-serif" : "System", color: "white" }]}>Edit</Text>
         </Pressable>
       </View>
@@ -316,7 +336,7 @@ export function CommonIdentityCard({
             </>
           ) : (
             <>
-              <Ionicons name="sparkles" size={12} color="#034E3B" />
+              <Ionicons name="sparkles" size={12} color="#9FE0BF" />
               <Text style={styles.trustPillScore}>New</Text>
               <Text style={styles.trustPillDivider}>·</Text>
             </>
@@ -586,12 +606,12 @@ export function CommonIdentityCard({
 }
 const styles = StyleSheet.create({
   card: {
-    backgroundColor: "#FFFFFF",
+    backgroundColor: "#164638",
     borderRadius: 22,
     padding: 16,
     borderWidth: 1,
-    borderColor: "#E6ECE8",
-    shadowColor: "#0D2318",
+    borderColor: "#2D6553",
+    shadowColor: "#061C16",
     shadowOffset: { width: 0, height: 2 },
     shadowOpacity: 0.05,
     shadowRadius: 8,
@@ -655,11 +675,11 @@ const styles = StyleSheet.create({
   nameText: {
     fontSize: 18,
     fontWeight: "900",
-    color: colors.ink,
+    color: "#FFFFFF",
     letterSpacing: -0.3,
   },
   verifiedShield: {
-    backgroundColor: "#E9F8EF",
+    backgroundColor: "#2A5B4B",
     padding: 2,
     borderRadius: 6,
   },
@@ -672,7 +692,7 @@ const styles = StyleSheet.create({
   },
   phoneText: {
     fontSize: 12.5,
-    color: colors.ink,
+    color: "#D7E8E0",
     fontWeight: "700",
     letterSpacing: 0.1,
     flexShrink: 1,
@@ -682,7 +702,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
-    backgroundColor: "#F4F7F4",
+    backgroundColor: "#205342",
     paddingHorizontal: 8,
     paddingVertical: 4,
     borderRadius: 10,
@@ -692,7 +712,7 @@ const styles = StyleSheet.create({
   },
   locationText: {
     fontSize: 11,
-    color: colors.ink,
+    color: "#E5F0EA",
     fontWeight: "700",
     flexShrink: 1,
   },
@@ -700,7 +720,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
-    backgroundColor: "#E9F8EF",
+    backgroundColor: "#205A47",
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: 12,
@@ -709,7 +729,7 @@ const styles = StyleSheet.create({
   editCornerBtnText: {
     fontSize: 12,
     fontWeight: "800",
-    color: "#034E3B",
+    color: "#FFFFFF",
   },
   cleanTrustRow: {
     flexDirection: "row",
@@ -717,36 +737,36 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     paddingTop: 10,
     borderTopWidth: 1,
-    borderTopColor: "#EEF3EF",
+    borderTopColor: "#356B58",
   },
   trustPill: {
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
-    backgroundColor: "#FAFBF9",
+    backgroundColor: "#205342",
     paddingHorizontal: 8,
     paddingVertical: 4,
     borderRadius: 8,
     borderWidth: 1,
-    borderColor: "#EAEFEA",
+    borderColor: "#39705B",
   },
   trustPillScore: {
     fontSize: 12,
     fontWeight: "900",
-    color: colors.ink,
+    color: "#FFFFFF",
   },
   trustPillDivider: {
     fontSize: 12,
-    color: colors.mutedLight,
+    color: "#9DBBAD",
   },
   trustPillText: {
     fontSize: 11,
     fontWeight: "700",
-    color: "#034E3B",
+    color: "#C6E2D4",
   },
   memberSinceText: {
     fontSize: 11,
-    color: colors.mutedLight,
+    color: "#A9C5B7",
     fontWeight: "600",
   },
 

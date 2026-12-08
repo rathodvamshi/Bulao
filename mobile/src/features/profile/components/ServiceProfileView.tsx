@@ -5,6 +5,7 @@ import {
   Pressable,
   StyleSheet,
   Animated,
+  ScrollView,
   LayoutAnimation,
   Platform,
   UIManager,
@@ -15,6 +16,7 @@ import { colors } from "../../../components/ui";
 import { ServiceProfileViewSkeleton } from "../../../components/SkeletonLoader";
 import { MyServiceCollection } from "./MyServiceCollection";
 import { ServiceGrowthSheet } from "./ServiceGrowthSheet";
+import { RoleReputationSection } from "./RoleReputationSection";
 import type { ServiceRoleData, ServiceFeedbackReview } from "../types";
 
 // Enable LayoutAnimation on Android for the Legacy Architecture only.
@@ -80,12 +82,12 @@ export function ServiceProfileView({
 }) {
   const [activeTab, setActiveTab] = useState<"rating" | "feedback">("rating");
   const [filterRating, setFilterRating] = useState<"all" | "5">("all");
-  const [showAllCustomerReviews, setShowAllCustomerReviews] = useState(false);
   const [viewportWidth, setViewportWidth] = useState(0);
   const [segmentWidth, setSegmentWidth] = useState(0);
   const slideAnim = useRef(new Animated.Value(0)).current;
 
   const handleTabChange = (tab: "rating" | "feedback") => {
+    if (tab === activeTab) return;
     setActiveTab(tab);
     Animated.spring(slideAnim, {
       toValue: tab === "rating" ? 0 : 1,
@@ -166,10 +168,6 @@ export function ServiceProfileView({
       ? allReviews.filter((r) => Number(r.stars) === 5 || Math.round(Number(r.stars)) === 5)
       : allReviews;
   }, [allReviews, filterRating]);
-
-  const visibleCustomerReviews = showAllCustomerReviews
-    ? reviewsToDisplay
-    : reviewsToDisplay.slice(0, 5);
 
   // Dynamic growth suggestions based on real metrics
   const suggestions = useMemo(() => {
@@ -336,12 +334,14 @@ export function ServiceProfileView({
             <Ionicons name="stats-chart" size={14} color="#047857" />
             <Text style={styles.perfTitle}>Performance</Text>
           </View>
-          <View style={[styles.perfStatusPill, activeServices > 0 ? styles.perfStatusPillActive : styles.perfStatusPillPaused]}>
-            <View style={[styles.perfStatusDot, { backgroundColor: activeServices > 0 ? "#10B981" : "#F59E0B" }]} />
-            <Text style={[styles.perfStatusText, { color: activeServices > 0 ? "#047857" : "#B45309" }]}>
-              {activeServices > 0 ? "Accepting Bookings" : "Paused"}
-            </Text>
-          </View>
+          {services.length > 0 && (
+            <View style={[styles.perfStatusPill, activeServices > 0 ? styles.perfStatusPillActive : styles.perfStatusPillPaused]}>
+              <View style={[styles.perfStatusDot, { backgroundColor: activeServices > 0 ? "#10B981" : "#F59E0B" }]} />
+              <Text style={[styles.perfStatusText, { color: activeServices > 0 ? "#047857" : "#B45309" }]}>
+                {activeServices > 0 ? "Accepting Bookings" : "Paused"}
+              </Text>
+            </View>
+          )}
         </View>
 
         {/* 2 Micro-Tiles: Total Services & Services Completed */}
@@ -357,323 +357,41 @@ export function ServiceProfileView({
             </View>
           </View>
 
-          {/* Tile 2: Services Completed */}
+          {/* Tile 2: Completed Bookings */}
           <View style={styles.perfTile}>
             <View style={[styles.perfTileIconBox, { backgroundColor: "#F0FDF4" }]}>
               <Ionicons name="checkmark-done-circle-outline" size={17} color="#059669" />
             </View>
             <View style={styles.perfTileTextCol}>
               <Text style={styles.perfTileVal}>{completedServices}</Text>
-              <Text style={styles.perfTileLabel} numberOfLines={1}>Services Completed</Text>
+              <Text style={styles.perfTileLabel} numberOfLines={1}>Completed</Text>
             </View>
           </View>
         </View>
       </View>
 
-      {/* ── 2. Side-by-Side Segmented Buttons (Rating vs Feedback with Moving Pill) ── */}
-      <View
-        style={styles.segmentContainer}
-        onLayout={(e) => setSegmentWidth(e.nativeEvent.layout.width)}
-      >
-        {segmentWidth > 0 && (
-          <Animated.View
-            style={[
-              styles.slidingPill,
-              {
-                width: (segmentWidth - 8) / 2,
-                transform: [
-                  {
-                    translateX: slideAnim.interpolate({
-                      inputRange: [0, 1],
-                      outputRange: [0, (segmentWidth - 8) / 2],
-                    }),
-                  },
-                ],
-              },
-            ]}
-          />
-        )}
-
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Show ratings and reputation"
-          onPress={() => handleTabChange("rating")}
-          style={styles.segmentBtn}
-        >
-          <Ionicons
-            name="star"
-            size={16}
-            color={activeTab === "rating" ? "#FFFFFF" : "#075B43"}
-          />
-          <Text
-            style={[
-              styles.segmentText,
-              activeTab === "rating" && styles.segmentTextActive,
-            ]}
-          >
-            Rating ({hasRating ? data?.rating!.toFixed(1) : "New"})
-          </Text>
-        </Pressable>
-
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Show customer feedback"
-          onPress={() => handleTabChange("feedback")}
-          style={styles.segmentBtn}
-        >
-          <Ionicons
-            name="chatbubbles"
-            size={16}
-            color={activeTab === "feedback" ? "#FFFFFF" : "#075B43"}
-          />
-          <Text
-            style={[
-              styles.segmentText,
-              activeTab === "feedback" && styles.segmentTextActive,
-            ]}
-          >
-            Feedback ({totalRev})
-          </Text>
-        </Pressable>
-      </View>
-
-      {/* ── 3. Moving Window Slide Container ────────────────────────── */}
-      <View
-        style={styles.sliderViewport}
-        onLayout={(e) => setViewportWidth(e.nativeEvent.layout.width)}
-      >
-        <Animated.View
-          style={[
-            styles.sliderTrack,
-            viewportWidth > 0 && {
-              width: viewportWidth * 2,
-              transform: [
-                {
-                  translateX: slideAnim.interpolate({
-                    inputRange: [0, 1],
-                    outputRange: [0, -viewportWidth],
-                  }),
-                },
-              ],
-            },
-          ]}
-        >
-          {/* ── 3A. Slide 1: Service Business Rating & Trust Showcase ─── */}
-          <View style={[styles.slidePane, viewportWidth > 0 && { width: viewportWidth }]}>
-            <View style={styles.card}>
-              <View style={styles.cardTopRow}>
-                <View>
-                  <View style={styles.reputationHeaderRow}>
-                    <Text style={styles.cardTitle}>Business Reputation</Text>
-                    <View style={styles.trustShield}>
-                      <Ionicons name="shield-checkmark" size={12} color="#075B43" />
-                      <Text style={styles.trustShieldText}>Verified Service</Text>
-                    </View>
-                  </View>
-                  <Text style={styles.cardSubtitle}>
-                    {totalRev > 0
-                      ? `Calculated from ${totalRev} verified customer review${totalRev === 1 ? "" : "s"}`
-                      : "Customer ratings appear here after completed service bookings."}
-                  </Text>
-                </View>
-              </View>
-
-              {/* Strong, Simple Rating Hero */}
-              <View style={styles.ratingHero}>
-                {/* Left: Score & Stars */}
-                <View style={styles.scoreBlock}>
-                  <Text style={styles.ratingBigNumber}>
-                    {hasRating ? data?.rating!.toFixed(1) : "New"}
-                  </Text>
-                  <View style={styles.starsRow}>
-                    {[1, 2, 3, 4, 5].map((star) => (
-                      <Ionicons
-                        key={star}
-                        name={hasRating && star <= Math.round(data?.rating || 0) ? "star" : "star-outline"}
-                        size={17}
-                        color={hasRating && star <= Math.round(data?.rating || 0) ? "#F59E0B" : "#AAB5AE"}
-                      />
-                    ))}
-                  </View>
-                  <Text style={styles.reviewCountText}>
-                    {totalRev > 0
-                      ? `${totalRev} verified customer rating${totalRev === 1 ? "" : "s"}`
-                      : "No customer ratings yet"}
-                  </Text>
-                </View>
-
-                {/* Right: Distribution Bars */}
-                <View style={styles.distributionBlock}>
-                  <View style={styles.distRow}>
-                    <Text style={styles.distStarLabel}>5 ★</Text>
-                    <View style={styles.distBarBg}>
-                      <View
-                        style={[
-                          styles.distBarFill,
-                          { width: `${totalRev > 0 ? p5 : 0}%` },
-                        ]}
-                      />
-                    </View>
-                    <Text style={styles.distPctText}>
-                      {totalRev > 0 ? `${p5}%` : "0%"}
-                    </Text>
-                  </View>
-                  <View style={styles.distRow}>
-                    <Text style={styles.distStarLabel}>4 ★</Text>
-                    <View style={styles.distBarBg}>
-                      <View
-                        style={[
-                          styles.distBarFill,
-                          { width: `${totalRev > 0 ? p4 : 0}%` },
-                        ]}
-                      />
-                    </View>
-                    <Text style={styles.distPctText}>
-                      {totalRev > 0 ? `${p4}%` : "0%"}
-                    </Text>
-                  </View>
-                  <View style={styles.distRow}>
-                    <Text style={styles.distStarLabel}>3 ★</Text>
-                    <View style={styles.distBarBg}>
-                      <View
-                        style={[
-                          styles.distBarFill,
-                          { width: `${totalRev > 0 ? p3 : 0}%` },
-                        ]}
-                      />
-                    </View>
-                    <Text style={styles.distPctText}>
-                      {totalRev > 0 ? `${p3}%` : "0%"}
-                    </Text>
-                  </View>
-                </View>
-              </View>
-            </View>
-          </View>
-
-          {/* ── 3B. Slide 2: Customer Feedback & Reviews ─────────── */}
-          <View style={[styles.slidePane, viewportWidth > 0 && { width: viewportWidth }]}>
-            <View style={styles.card}>
-              <View style={styles.cardTopRow}>
-                <View>
-                  <Text style={styles.cardTitle}>Customer Feedback</Text>
-                  <Text style={styles.cardSubtitle}>Direct reviews from completed service bookings</Text>
-                </View>
-                {allReviews.length > 0 && (
-                  <View style={styles.filterPillsRow}>
-                    <Pressable
-                      onPress={() => setFilterRating("all")}
-                      style={[
-                        styles.filterPill,
-                        filterRating === "all" && styles.filterPillActive,
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.filterPillText,
-                          filterRating === "all" && styles.filterPillTextActive,
-                        ]}
-                      >
-                        All ({allReviews.length})
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      onPress={() => setFilterRating("5")}
-                      style={[
-                        styles.filterPill,
-                        filterRating === "5" && styles.filterPillActive,
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.filterPillText,
-                          filterRating === "5" && styles.filterPillTextActive,
-                        ]}
-                      >
-                        ★ 5.0 ({s5})
-                      </Text>
-                    </Pressable>
-                  </View>
-                )}
-              </View>
-
-              {reviewsToDisplay.length === 0 ? (
-                <View style={styles.emptyReviewsBlock}>
-                  <View style={styles.emptyReviewsIconCircle}>
-                    <Ionicons name="chatbubbles-outline" size={26} color="#075B43" />
-                  </View>
-                  <Text style={styles.emptyReviewsTitle}>No Customer Reviews Yet</Text>
-                  <Text style={styles.emptyReviewsSub}>
-                    When customers complete service bookings, their verified ratings and reviews will appear here.
-                  </Text>
-                </View>
-              ) : (
-                <View style={styles.reviewsList}>
-                  {visibleCustomerReviews.map((rev, index) => (
-                    <View
-                      key={rev.id || index}
-                      style={[
-                        styles.reviewItem,
-                        index < visibleCustomerReviews.length - 1 && styles.reviewDivider,
-                      ]}
-                    >
-                      <View style={styles.reviewHeader}>
-                        <View style={styles.customerAvatar}>
-                          <Text style={styles.customerInitial}>
-                            {(rev.authorName || "C").charAt(0).toUpperCase()}
-                          </Text>
-                        </View>
-                        <View style={{ flex: 1, minWidth: 0 }}>
-                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                            <Text style={styles.customerName}>{rev.authorName || "Customer"}</Text>
-                            <View style={styles.verifiedCustomerBadge}>
-                              <Ionicons name="checkmark-circle" size={11} color="#075B43" />
-                              <Text style={styles.verifiedCustomerText}>Verified Customer</Text>
-                            </View>
-                          </View>
-                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, marginTop: 2 }}>
-                            <View style={styles.reviewServiceTagBadge}>
-                              <Ionicons name="pricetag-outline" size={9} color="#047857" />
-                              <Text style={styles.reviewServiceTagText} numberOfLines={1}>
-                                {rev.serviceTitle || "Service"}
-                              </Text>
-                            </View>
-                            <Text style={styles.reviewDateText}>• {formatReviewDate(rev.createdAt)}</Text>
-                          </View>
-                        </View>
-                        <View style={styles.starsPill}>
-                          <Ionicons name="star" size={12} color="#F5B928" />
-                          <Text style={styles.starsPillText}>{rev.stars?.toFixed(1) || "5.0"}</Text>
-                        </View>
-                      </View>
-                      {rev.body?.trim() ? (
-                        <Text style={styles.reviewBody}>{rev.body.trim()}</Text>
-                      ) : null}
-                    </View>
-                  ))}
-
-                  {reviewsToDisplay.length > 5 && (
-                    <Pressable
-                      onPress={() => setShowAllCustomerReviews(!showAllCustomerReviews)}
-                      style={styles.expandReviewsBtn}
-                      accessibilityRole="button"
-                    >
-                      <Text style={styles.expandReviewsText}>
-                        {showAllCustomerReviews ? "Show fewer reviews" : `Show all ${reviewsToDisplay.length} reviews`}
-                      </Text>
-                      <Ionicons
-                        name={showAllCustomerReviews ? "chevron-up" : "chevron-down"}
-                        size={14}
-                        color="#047857"
-                      />
-                    </Pressable>
-                  )}
-                </View>
-              )}
-            </View>
-          </View>
-        </Animated.View>
-      </View>
+      {/* ── 2. Unified Rating & Feedback (Matching Service Profile Design) ── */}
+      <RoleReputationSection
+        role="service"
+        rating={data?.rating ?? null}
+        totalReviews={totalRev}
+        starDistribution={data?.starDistribution}
+        reviews={allReviews.map((r) => ({
+          id: r.id,
+          stars: r.stars,
+          body: r.body,
+          authorName: r.authorName,
+          authorId: r.authorId,
+          authorPhotoUrl: r.authorPhoto,
+          jobTitle: r.serviceTitle,
+          createdAt: r.createdAt,
+        }))}
+        reputationTitle="Business Reputation"
+        verifiedBadgeText="Verified Service"
+        feedbackTitle="Customer Feedback"
+        feedbackSubtitle="Direct reviews from completed service bookings"
+        accentColor="#075B43"
+      />
 
       {/* ── 3. My Services Collection & Listings Management ───────────────── */}
       <MyServiceCollection
@@ -788,18 +506,18 @@ const styles = StyleSheet.create({
     lineHeight: 16,
   },
   perfCard: {
-    backgroundColor: "#FFFFFF",
+    backgroundColor: "#FBFDFB",
     borderRadius: 18,
     paddingHorizontal: 14,
     paddingTop: 12,
     paddingBottom: 12,
     borderWidth: 1,
-    borderColor: "#EAEFEA",
-    shadowColor: "#0F172A",
-    shadowOffset: { width: 0, height: 1.5 },
-    shadowOpacity: 0.04,
-    shadowRadius: 6,
-    elevation: 2,
+    borderColor: "#E7EFEA",
+    shadowColor: "#0D2318",
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.02,
+    shadowRadius: 3,
+    elevation: 1,
     gap: 10,
   },
   perfHeader: {
@@ -853,23 +571,25 @@ const styles = StyleSheet.create({
     flex: 1,
     flexDirection: "row",
     alignItems: "center",
-    backgroundColor: "#F8FAF8",
+    backgroundColor: "#FFFFFF",
     paddingVertical: 9,
     paddingHorizontal: 10,
     borderRadius: 13,
     borderWidth: 1,
-    borderColor: "#EAEFEA",
+    borderColor: "#E6ECE8",
     gap: 8,
   },
   perfTileIconBox: {
-    width: 32,
-    height: 32,
-    borderRadius: 9,
+    width: 30,
+    height: 30,
+    borderRadius: 8,
     alignItems: "center",
     justifyContent: "center",
+    flexShrink: 0,
   },
   perfTileTextCol: {
     flex: 1,
+    minWidth: 0,
     justifyContent: "center",
   },
   perfTileVal: {
@@ -1051,6 +771,7 @@ const styles = StyleSheet.create({
   reviewsList: {
     gap: 8,
   },
+  reviewsScroll: { maxHeight: 280 },
   reviewItem: {
     paddingVertical: 6,
   },
@@ -1110,23 +831,6 @@ const styles = StyleSheet.create({
     fontSize: 13,
     color: colors.muted,
     lineHeight: 18,
-  },
-  expandReviewsBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-    paddingVertical: 10,
-    backgroundColor: "#F1F7F3",
-    borderRadius: 12,
-    marginTop: 6,
-    borderWidth: 1,
-    borderColor: "#D9E9DF",
-  },
-  expandReviewsText: {
-    fontSize: 12.5,
-    fontWeight: "700",
-    color: "#075B43",
   },
   emptyReviewsBlock: {
     alignItems: "center",

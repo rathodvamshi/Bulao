@@ -68,6 +68,7 @@ output/
 
 # Sensitive
 secrets/
+backend/secrets.json
 *.pem
 *.cer
 *.crt

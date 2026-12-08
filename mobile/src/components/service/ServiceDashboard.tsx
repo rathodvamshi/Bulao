@@ -1,4 +1,4 @@
-import { useCallback, useState, useMemo } from "react";
+import { useCallback, useState, useMemo, useRef } from "react";
 import {
   View,
   Text,
@@ -15,10 +15,16 @@ import Ionicons from "@expo/vector-icons/Ionicons";
 import { BlurView } from "expo-blur";
 import { LinearGradient } from "expo-linear-gradient";
 import { router, useFocusEffect } from "expo-router";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { api } from "../../api/client";
 import { getNotificationInbox } from "../../api/notifications";
+import {
+  CACHE_TIERS,
+  queryKeys,
+  queryScopeId,
+  shouldShowSkeleton,
+} from "../../api/queryConfig";
 import { useAuth } from "../../auth";
 import { useLocation } from "../../store/location";
 import { Skeleton } from "../SkeletonLoader";
@@ -90,28 +96,35 @@ export default function ServiceDashboard() {
   const location = useLocation((s) => s.location);
   const [period, setPeriod] = useState<Period>("month");
   const [periodOpen, setPeriodOpen] = useState(false);
-  const [headerTint, setHeaderTint] = useState(0);
+  const headerTintAnim = useRef(new Animated.Value(0)).current;
 
   const token = auth.session?.token || null;
+  const userId = auth.user?.id || auth.session?.userId || null;
+  const scopeId = queryScopeId(userId, token);
 
   const me = useQuery({
-    queryKey: ["me", token],
+    queryKey: queryKeys.me(scopeId),
     enabled: !!token,
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
     queryFn: () =>
       api<{ id: string; name: string; area: string; photoUrl: string | null }>("/users/me"),
   });
 
   const statsQuery = useQuery<ServiceStats>({
-    queryKey: ["service-stats", token, period],
+    queryKey: queryKeys.serviceStats(scopeId, period),
     queryFn: () => api<ServiceStats>(`/services/provider/stats?period=${period}`),
     enabled: !!token,
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
+    placeholderData: keepPreviousData,
   });
 
   const recentDataQuery = useQuery<{
     customerRequests: RecentRequest[];
     myServices: RecentRequest[];
   }>({
-    queryKey: ["service-dashboard-recent-split", token],
+    queryKey: queryKeys.serviceDashboardRecent(scopeId),
     queryFn: async () => {
       let allItems: any[] = [];
       try {
@@ -174,30 +187,32 @@ export default function ServiceDashboard() {
       };
     },
     enabled: !!token,
-    refetchInterval: 30000,
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
   });
 
   const customerRequests = recentDataQuery.data?.customerRequests || [];
   const myServices = recentDataQuery.data?.myServices || [];
 
   const notificationsQuery = useQuery({
-    queryKey: ["service-notifications", token],
+    queryKey: queryKeys.notifications(scopeId, "provider", "service"),
     queryFn: () => getNotificationInbox("provider", "service"),
     enabled: !!token,
-    staleTime: 30000,
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
   });
 
   useFocusEffect(
     useCallback(() => {
-      if (token) {
-        void Promise.allSettled([
-          client.invalidateQueries({ queryKey: ["service-notifications", token] }),
-          client.invalidateQueries({ queryKey: ["service-recent-data", token] }),
-          client.invalidateQueries({ queryKey: ["service-stats", token] }),
-        ]);
-      }
-    }, [token, client]),
+      if (!token) return;
+      void Promise.allSettled([
+        client.refetchQueries({ queryKey: queryKeys.notifications(scopeId, "provider", "service"), stale: true }),
+        client.refetchQueries({ queryKey: queryKeys.serviceDashboardRecent(scopeId), stale: true }),
+        client.refetchQueries({ queryKey: ["service-stats", scopeId], stale: true }),
+      ]);
+    }, [client, scopeId, token]),
   );
+
   const photoUrl = me.data?.photoUrl;
   const unread = !notificationsQuery.isError && (notificationsQuery.data?.unreadCount ?? 0) > 0;
 
@@ -220,8 +235,9 @@ export default function ServiceDashboard() {
           scrollEventThrottle={16}
           onScroll={(e) => {
             const y = e.nativeEvent.contentOffset.y;
-            setHeaderTint(Math.min(1, Math.max(0, y / 90)));
-            setHeroVisible(y < heroH - headerHeight);
+            headerTintAnim.setValue(Math.min(1, Math.max(0, y / 90)));
+            const nextHeroVisible = y < heroH - headerHeight;
+            setHeroVisible((prev) => (prev === nextHeroVisible ? prev : nextHeroVisible));
           }}
           contentContainerStyle={{
             paddingBottom: 118 + Math.max(insets.bottom, 8),
@@ -266,14 +282,14 @@ export default function ServiceDashboard() {
           <View style={{ paddingHorizontal: sidePad, marginTop: 10 }}>
             <OverviewSection
               stats={statsQuery.data}
-              loading={statsQuery.isLoading}
-              error={statsQuery.isError}
+              loading={shouldShowSkeleton(statsQuery.isPending, statsQuery.data)}
+              error={statsQuery.isError && !statsQuery.data}
               period={period}
               onOpenPeriod={() => setPeriodOpen(true)}
             />
           </View>
 
-          <View style={{ paddingHorizontal: sidePad, marginTop: 24 }}>
+          <View style={{ paddingHorizontal: sidePad, marginTop: 18 }}>
             <View style={styles.sectionHead}>
               <Text style={styles.sectionTitle}>Recent Requests</Text>
               <Pressable onPress={() => router.push("/service-requests")} style={styles.seeAll} accessibilityRole="button">
@@ -281,12 +297,12 @@ export default function ServiceDashboard() {
                 <Ionicons name="arrow-forward" size={14} color={dash.primary} />
               </Pressable>
             </View>
-            {recentDataQuery.isLoading ? (
+            {shouldShowSkeleton(recentDataQuery.isPending, recentDataQuery.data) ? (
               <View style={styles.recentEmptyCard}>
                 <Skeleton width="48%" height={16} borderRadius={6} />
                 <Skeleton width="72%" height={13} borderRadius={6} />
               </View>
-            ) : recentDataQuery.isError ? (
+            ) : recentDataQuery.isError && !recentDataQuery.data ? (
               <View style={styles.recentEmptyCard}>
                 <Text style={styles.recentEmptyTitle}>Couldn’t load recent requests</Text>
                 <Pressable onPress={() => void recentDataQuery.refetch()}><Text style={styles.recentRetry}>Try again</Text></Pressable>
@@ -395,17 +411,20 @@ export default function ServiceDashboard() {
 
       {/* Sticky Home Header Controls */}
       <View pointerEvents="box-none" style={[styles.header, { paddingTop: insets.top + 6 }]}>
-        {headerTint > 0.08 ? (
-          <Animated.View
-            style={[
-              StyleSheet.absoluteFill,
-              {
-                backgroundColor: "#FFFFFF",
-                opacity: 0.55 + headerTint * 0.38,
-              },
-            ]}
-          />
-        ) : null}
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            StyleSheet.absoluteFill,
+            {
+              backgroundColor: "#FFFFFF",
+              opacity: headerTintAnim.interpolate({
+                inputRange: [0, 0.08, 1],
+                outputRange: [0, 0.58, 0.93],
+                extrapolate: "clamp",
+              }),
+            },
+          ]}
+        />
 
         <View style={[styles.headerRow, { marginHorizontal: sidePad }]}>
           <View style={styles.headerLeft}>
@@ -511,7 +530,7 @@ function OverviewSection({
   const cards = [
     {
       key: "posted" as const,
-      label: "Active Requests",
+      label: "Active",
       value: stats?.active ?? 0,
       bg: "#FFFCF7",
       borderColor: "#EEE4D7",
@@ -887,48 +906,51 @@ const styles = StyleSheet.create({
   statCard: {
     flex: 1,
     minWidth: 0,
-    borderRadius: 18,
-    borderWidth: 1.5,
+    borderRadius: 16,
+    borderWidth: 1,
     overflow: "visible",
-    paddingTop: 22,
+    paddingTop: 20,
     paddingBottom: 12,
-    paddingHorizontal: 8,
-    minHeight: 88,
+    paddingHorizontal: 6,
+    minHeight: 82,
     justifyContent: "center",
   },
   statCardInner: {
     flex: 1,
+    alignItems: "center",
     justifyContent: "center",
   },
   iconBadge: {
     position: "absolute",
     top: -14,
-    left: 8,
-    width: 32,
-    height: 32,
-    borderRadius: 16,
+    alignSelf: "center",
+    width: 30,
+    height: 30,
+    borderRadius: 15,
     alignItems: "center",
     justifyContent: "center",
-    borderWidth: 2,
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.25,
-    shadowRadius: 5,
-    elevation: 4,
+    borderWidth: 1.5,
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.18,
+    shadowRadius: 4,
+    elevation: 3,
     zIndex: 2,
   },
   statValue: {
-    fontSize: 22,
+    fontSize: 21,
     fontWeight: "900",
     color: "#111827",
     letterSpacing: -0.5,
-    lineHeight: 26,
+    lineHeight: 25,
+    textAlign: "center",
   },
   statLabel: {
-    fontSize: 10,
+    fontSize: 10.5,
     fontWeight: "700",
     color: "#4B5563",
-    marginTop: 3,
+    marginTop: 2,
     lineHeight: 13,
+    textAlign: "center",
     includeFontPadding: false,
   },
   seeAll: {
@@ -947,32 +969,32 @@ const styles = StyleSheet.create({
     backgroundColor: dash.white,
     borderWidth: 1,
     borderColor: dash.border,
-    paddingVertical: 20,
-    paddingHorizontal: 20,
+    paddingVertical: 16,
+    paddingHorizontal: 18,
     alignItems: "center",
     gap: 2,
   },
   recentEmptyIcon: {
-    width: 46,
-    height: 46,
-    borderRadius: 23,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
     backgroundColor: dash.softGreen,
     alignItems: "center",
     justifyContent: "center",
-    marginBottom: 8,
+    marginBottom: 6,
   },
-  recentEmptyTitle: { fontSize: 18, fontWeight: "800", color: dash.ink, textAlign: "center" },
-  recentEmptyCopy: { fontSize: 14, lineHeight: 20, color: dash.muted, marginTop: 6, textAlign: "center" },
+  recentEmptyTitle: { fontSize: 16, fontWeight: "800", color: dash.ink, textAlign: "center" },
+  recentEmptyCopy: { fontSize: 13, lineHeight: 18, color: dash.muted, marginTop: 4, textAlign: "center" },
   recentRetry: { fontSize: 12, fontWeight: "700", color: dash.primary },
   recentExplore: {
-    marginTop: 12,
+    marginTop: 10,
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
     backgroundColor: dash.primary,
-    paddingHorizontal: 18,
-    paddingVertical: 10,
-    borderRadius: 14,
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+    borderRadius: 12,
   },
   recentExploreText: { fontSize: 14, fontWeight: "800", color: dash.white },
   recentRequestList: { gap: 10, marginTop: 4 },

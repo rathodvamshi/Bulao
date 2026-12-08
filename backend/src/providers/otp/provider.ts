@@ -16,8 +16,10 @@ export interface SmsDeliveryResult {
 export interface OtpProvider {
   send(phone: string): Promise<string>;
   verify(phone: string, code: string, msg91RequestId?: string): Promise<boolean>;
-  resend(phone: string, msg91RequestId?: string): Promise<void>;
+  resend(phone: string, msg91RequestId?: string): Promise<string | void>;
   sendCustomOtp?(phone: string, otp: string): Promise<SmsDeliveryResult>;
+  sendWidgetOtp?(phone: string): Promise<SmsDeliveryResult>;
+  resendWidgetOtp?(phone: string, msg91RequestId?: string): Promise<SmsDeliveryResult>;
 }
 
 export function otpProvider(env: Env, requestId?: string): OtpProvider {

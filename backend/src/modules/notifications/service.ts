@@ -10,6 +10,7 @@ export interface CreateNotificationParams {
   message: string;
   data?: Record<string, unknown>;
   idempotencyKey?: string;
+  cooldownSeconds?: number;
 }
 
 export async function createNotification(
@@ -18,14 +19,22 @@ export async function createNotification(
   env?: any,
   ctx?: { waitUntil: (promise: Promise<unknown>) => void },
 ) {
-  // Do not dedupe by a time window: two real updates for the same job within
-  // five minutes are distinct events and each must reach the durable outbox.
-  // Operation-level state guards and database uniqueness already prevent
-  // duplicate applications, reviews, and lifecycle transitions.
-  const id = crypto.randomUUID();
+  // Lifecycle updates remain distinct by default. Nearby-work alerts opt into
+  // event identity and a cooldown, enforced atomically by the insert itself.
+  const id = params.idempotencyKey
+    ? `event-${Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",
+      new TextEncoder().encode(JSON.stringify([params.userId, params.type, params.idempotencyKey])))))
+      .map((byte) => byte.toString(16).padStart(2, "0")).join("")}`
+    : crypto.randomUUID();
+  const createdAt = now();
   await db
     .prepare(
-      "INSERT INTO notifications (id, user_id, type, title, message, data, read, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
+      `INSERT INTO notifications (id, user_id, type, title, message, data, read, created_at)
+       SELECT ?, ?, ?, ?, ?, ?, 0, ?
+       WHERE ? = 0 OR NOT EXISTS (
+         SELECT 1 FROM notifications WHERE user_id=? AND type=? AND created_at>?
+       )
+       ON CONFLICT(id) DO NOTHING`,
     )
     .bind(
       id,
@@ -34,7 +43,11 @@ export async function createNotification(
       params.title,
       params.message,
       JSON.stringify({ ...params.data, recipientRole: params.recipientRole }),
-      now(),
+      createdAt,
+      params.cooldownSeconds ?? 0,
+      params.userId,
+      params.type,
+      createdAt - (params.cooldownSeconds ?? 0),
     )
     .run();
 

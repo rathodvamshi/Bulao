@@ -18,7 +18,7 @@ import {
 import { useState, useMemo, useEffect, useRef } from "react";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { router, useLocalSearchParams } from "expo-router";
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
 import { api, ApiError } from "../src/api/client";
@@ -26,6 +26,12 @@ import { useAuth } from "../src/auth";
 import { dash } from "../src/components/provider/palette";
 import { ServiceBottomNav } from "../src/components/service/ServiceBottomNav";
 import { serviceApi, tenDigitPhone, servicePhoneVisible } from "../src/api/serviceApi";
+import {
+  CACHE_TIERS,
+  normalizeLocationKey,
+  queryKeys,
+  shouldShowSkeleton,
+} from "../src/api/queryConfig";
 import { useLocation } from "../src/store/location";
 import {
   ALL_CATEGORIES_LIST,
@@ -204,9 +210,11 @@ export default function ServiceSearchScreen() {
     );
   };
 
+  const locKey = normalizeLocationKey(location);
+
   // Live Database Fetch for Services (Zero Seed Defaults or Fake Data)
   const servicesDbQuery = useQuery({
-    queryKey: ["db-services-search", debouncedQuery, location],
+    queryKey: queryKeys.serviceSearch(locKey, debouncedQuery),
     queryFn: async () => {
       const queryParams = new URLSearchParams();
       if (!location) return [];
@@ -303,7 +311,9 @@ export default function ServiceSearchScreen() {
       });
     },
     enabled: !!location,
-    staleTime: 10000,
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
+    placeholderData: keepPreviousData,
   });
 
   // Category filtering is local because the service query already loads all categories.
@@ -319,7 +329,7 @@ export default function ServiceSearchScreen() {
     setVisibleCount(INITIAL_PAGE_SIZE);
   };
 
-  const dbServicesList = servicesDbQuery.data || [];
+  const dbServicesList = Array.isArray(servicesDbQuery.data) ? servicesDbQuery.data : [];
 
   const selectedRadiusOption = useMemo(() => {
     return (
@@ -654,12 +664,12 @@ export default function ServiceSearchScreen() {
               <Ionicons name="arrow-forward" size={15} color="#FFFFFF" />
             </Pressable>
           </View>
-        ) : servicesDbQuery.isLoading ? (
+        ) : shouldShowSkeleton(servicesDbQuery.isPending, servicesDbQuery.data) ? (
           <View style={styles.loadingState}>
             <ActivityIndicator size="small" color="#047857" />
             <Text style={styles.loadingText}>Finding services near you…</Text>
           </View>
-        ) : servicesDbQuery.isError ? (
+        ) : servicesDbQuery.isError && !servicesDbQuery.data ? (
           <View style={[styles.emptyState, keyboardVisible && styles.emptyStateCompact]}>
             <View style={styles.emptyIconCircle}>
               <Ionicons name="cloud-offline-outline" size={28} color="#047857" />

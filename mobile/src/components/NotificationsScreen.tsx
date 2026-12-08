@@ -1,8 +1,11 @@
-import React, { useEffect, useState, useCallback, useRef } from "react";
+import React, { useEffect, useState, useCallback, useRef, useMemo } from "react";
 import {
   View,
   Text,
   StyleSheet,
+  Animated,
+  Easing,
+  Keyboard,
   Pressable,
   FlatList,
   ActivityIndicator,
@@ -18,8 +21,15 @@ import Ionicons from "@expo/vector-icons/Ionicons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useQueryClient } from "@tanstack/react-query";
 import { colors } from "./ui";
+import { Skeleton, SkeletonCircle } from "./SkeletonLoader";
 import { api } from "../api/client";
 import { getNotificationInbox } from "../api/notifications";
+import { useAuth } from "../auth";
+import {
+  CACHE_TIERS,
+  queryKeys,
+  queryScopeId,
+} from "../api/queryConfig";
 import type { AppNotification } from "../api/types";
 
 export interface NotificationsScreenProps {
@@ -130,6 +140,30 @@ function notificationTarget(
   }
 }
 const jobIdFor = (item: AppNotification) => notificationTarget(item, "jobId");
+function notificationSearchText(item: AppNotification) {
+  const values: unknown[] = [
+    item.title,
+    item.message,
+    notificationIcon(item.type).label,
+    item.searchMetadata?.title,
+    item.searchMetadata?.location,
+    item.searchMetadata?.price,
+    item.searchMetadata?.ownerName,
+  ];
+  try {
+    const data = typeof item.data === "string" ? JSON.parse(item.data) : item.data;
+    if (data && typeof data === "object") {
+      for (const [key, value] of Object.entries(data)) {
+        if (/(title|location|area|price|pay|owner|provider|worker|name)/i.test(key)) {
+          values.push(value);
+        }
+      }
+    }
+  } catch {
+    // Search the notification fields even when legacy metadata is malformed.
+  }
+  return values.filter((value) => value != null).join(" ").toLocaleLowerCase();
+}
 export function NotificationsScreen({
   onBack,
   role,
@@ -147,17 +181,58 @@ export function NotificationsScreen({
 }: NotificationsScreenProps) {
   const insets = useSafeAreaInsets();
   const queryClient = useQueryClient();
-  const [notifications, setNotifications] = useState<AppNotification[]>([]);
-  const [unreadCount, setUnreadCount] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const { session, user } = useAuth();
+  const scopeId = queryScopeId(user?.id || session?.userId, session?.token);
+  const scope = context === "service" ? "service" : "work";
+  const inboxKey = useMemo(
+    () => queryKeys.notifications(scopeId, role, scope),
+    [role, scope, scopeId],
+  );
+  const cachedInbox = queryClient.getQueryData<{ items: AppNotification[]; unreadCount: number }>(inboxKey);
+  const [notifications, setNotifications] = useState<AppNotification[]>(() => cachedInbox?.items ?? []);
+  const [unreadCount, setUnreadCount] = useState(() => cachedInbox?.unreadCount ?? 0);
+  const [loading, setLoading] = useState(!cachedInbox);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("All");
   const [searchVisible, setSearchVisible] = useState(false);
+  const [headerWidth, setHeaderWidth] = useState(0);
+  const searchProgress = useRef(new Animated.Value(0)).current;
+  const searchInputRef = useRef<TextInput>(null);
   const [selected, setSelected] = useState<AppNotification | null>(null);
   const [inlineDeleteConfirm, setInlineDeleteConfirm] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+
+  const openSearch = () => {
+    setSearchVisible(true);
+    searchProgress.stopAnimation();
+    searchProgress.setValue(0);
+    Animated.timing(searchProgress, {
+      toValue: 1,
+      duration: 320,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: false,
+    }).start(({ finished }) => {
+      if (finished) searchInputRef.current?.focus();
+    });
+  };
+
+  const closeSearch = () => {
+    Keyboard.dismiss();
+    searchProgress.stopAnimation();
+    Animated.timing(searchProgress, {
+      toValue: 0,
+      duration: 220,
+      easing: Easing.inOut(Easing.cubic),
+      useNativeDriver: false,
+    }).start(({ finished }) => {
+      if (finished) {
+        setQuery("");
+        setSearchVisible(false);
+      }
+    });
+  };
 
   // Selection & Bulk Delete state
   const [isSelectionMode, setIsSelectionMode] = useState(false);
@@ -168,7 +243,6 @@ export function NotificationsScreen({
     setSelected(item);
   };
   const [busy, setBusy] = useState(false);
-  const scope = context === "service" ? "service" : "work";
   const lock = useRef(false);
   const request = useRef(0);
   const enterSelectionMode = useCallback((initialId: string) => {
@@ -211,28 +285,31 @@ export function NotificationsScreen({
       if (version !== request.current) return;
       setNotifications(res.items || []);
       setUnreadCount(res.unreadCount || 0);
+      queryClient.setQueryData(inboxKey, { items: res.items || [], unreadCount: res.unreadCount || 0 });
     } catch {
       if (version === request.current) {
-        setNotifications([]);
-        setUnreadCount(0);
         setError("Couldn't load notifications. Pull down to try again.");
       }
     }
-  }, [role, scope]);
+  }, [inboxKey, queryClient, role, scope]);
   useEffect(() => {
     setQuery("");
     setFilter("All");
     setSelected(null);
     setIsSelectionMode(false);
     setSelectedIds(new Set());
-    setNotifications([]);
-    setUnreadCount(0);
-    setLoading(true);
-    void fetchNotifications().finally(() => setLoading(false));
+    const cached = queryClient.getQueryData<{ items: AppNotification[]; unreadCount: number }>(inboxKey);
+    setNotifications(cached?.items ?? []);
+    setUnreadCount(cached?.unreadCount ?? 0);
+    const updatedAt = queryClient.getQueryState(inboxKey)?.dataUpdatedAt ?? 0;
+    const shouldRefresh = !cached || Date.now() - updatedAt > CACHE_TIERS.feed.staleTime;
+    setLoading(!cached);
+    if (shouldRefresh) void fetchNotifications().finally(() => setLoading(false));
+    else setLoading(false);
     return () => {
       request.current++;
     };
-  }, [fetchNotifications]);
+  }, [fetchNotifications, inboxKey, queryClient]);
   const refresh = async () => {
     if (lock.current || refreshing) return;
     setRefreshing(true);
@@ -269,6 +346,16 @@ export function NotificationsScreen({
                 n.id === item!.id ? { ...n, read: action === "read" } : n,
               ),
       );
+      queryClient.setQueryData(inboxKey, (current: { items?: AppNotification[]; unreadCount?: number } | undefined) => {
+        const currentItems = current?.items ?? notifications;
+        const items = action === "read-all"
+          ? currentItems.map((n) => ({ ...n, read: true }))
+          : action === "delete"
+            ? currentItems.filter((n) => n.id !== item!.id)
+            : currentItems.map((n) => n.id === item!.id ? { ...n, read: action === "read" } : n);
+        const nextUnread = action === "read-all" ? 0 : Math.max(0, (current?.unreadCount ?? unreadCount) + (action === "unread" ? (item!.read ? 1 : 0) : action === "read" && !item!.read ? -1 : 0));
+        return { ...(current ?? {}), items, unreadCount: nextUnread };
+      });
       if (action === "delete") {
         void queryClient.invalidateQueries({
           predicate: ({ queryKey }) =>
@@ -337,6 +424,12 @@ export function NotificationsScreen({
       setNotifications((prev) =>
         isAll ? [] : prev.filter((n) => !toDeleteSet.has(n.id)),
       );
+      queryClient.setQueryData(inboxKey, (current: { items?: AppNotification[]; unreadCount?: number } | undefined) => {
+        const currentItems = current?.items ?? notifications;
+        const items = isAll ? [] : currentItems.filter((n) => !toDeleteSet.has(n.id));
+        const deletedUnread = currentItems.filter((n) => toDeleteSet.has(n.id) && !n.read).length;
+        return { ...(current ?? {}), items, unreadCount: isAll ? 0 : Math.max(0, (current?.unreadCount ?? unreadCount) - deletedUnread) };
+      });
 
       setUnreadCount((prev) => {
         if (isAll) return 0;
@@ -505,9 +598,8 @@ export function NotificationsScreen({
         (filter === "Jobs" && (n.type.startsWith("JOB_") || n.type === "NEW_JOB_NEARBY")) ||
         (filter === "Applications" && n.type.startsWith("APPLICATION_")) ||
         (filter === "Services" && n.type.startsWith("SERVICE_"))) &&
-      `${n.title} ${n.message} ${notificationIcon(n.type).label}`
-        .toLocaleLowerCase()
-        .includes(search),
+      (!search || notificationSearchText(n).includes(search) ||
+        notificationSearchText(n).replace(/[₹,\s]/g, "").includes(search.replace(/[₹,\s]/g, ""))),
   );
 
   const isAllSelected =
@@ -616,7 +708,13 @@ export function NotificationsScreen({
             </View>
           </View>
         ) : (
-          <View style={styles.header}>
+          <View
+            style={styles.header}
+            onLayout={(event) => {
+              const width = event.nativeEvent.layout.width;
+              setHeaderWidth((current) => Math.abs(current - width) > 1 ? width : current);
+            }}
+          >
             <Pressable
               style={styles.iconButton}
               onPress={onBack}
@@ -625,22 +723,72 @@ export function NotificationsScreen({
             >
               <Ionicons name="arrow-back" size={22} color={colors.ink} />
             </Pressable>
-            <Text style={styles.modeLabel} numberOfLines={1}>{modeLabel}</Text>
-            <Pressable
-              style={styles.headerSearchButton}
-              onPress={() => {
-                if (searchVisible) {
-                  setQuery("");
-                  setSearchVisible(false);
-                } else {
-                  setSearchVisible(true);
-                }
-              }}
-              accessibilityRole="button"
-              accessibilityLabel={searchVisible ? "Close search" : "Search notifications"}
+            <Animated.Text
+              style={[
+                styles.modeLabel,
+                {
+                  opacity: searchProgress.interpolate({
+                    inputRange: [0, 0.35, 1],
+                    outputRange: [1, 0, 0],
+                  }),
+                  transform: [{
+                    translateX: searchProgress.interpolate({
+                      inputRange: [0, 1],
+                      outputRange: [0, -8],
+                    }),
+                  }],
+                },
+              ]}
+              numberOfLines={1}
             >
-              <Ionicons name={searchVisible ? "close" : "search-outline"} size={21} color={colors.ink} />
-            </Pressable>
+              {modeLabel}
+            </Animated.Text>
+            <Animated.View
+              style={[
+                styles.headerSearchArea,
+                {
+                  width: searchProgress.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [44, Math.max(44, headerWidth - 92)],
+                  }),
+                },
+              ]}
+            >
+              {searchVisible ? (
+                <View style={styles.inlineSearch}>
+                  <Ionicons name="search-outline" size={18} color={colors.muted} />
+                  <TextInput
+                    ref={searchInputRef}
+                    style={styles.searchInput}
+                    value={query}
+                    onChangeText={setQuery}
+                    placeholder="Title, location, price, owner"
+                    placeholderTextColor="#7A8882"
+                    accessibilityLabel="Search notifications"
+                    autoCorrect={false}
+                    returnKeyType="search"
+                    selectionColor={colors.green}
+                  />
+                  {!!query ? (
+                    <Pressable onPress={() => setQuery("")} style={styles.inlineSearchAction} accessibilityRole="button" accessibilityLabel="Clear search">
+                      <Ionicons name="close-circle" size={18} color={colors.muted} />
+                    </Pressable>
+                  ) : null}
+                  <Pressable onPress={closeSearch} style={styles.inlineSearchAction} accessibilityRole="button" accessibilityLabel="Close search">
+                    <Ionicons name="close" size={19} color={colors.ink} />
+                  </Pressable>
+                </View>
+              ) : (
+                <Pressable
+                  style={styles.headerSearchButton}
+                  onPress={openSearch}
+                  accessibilityRole="button"
+                  accessibilityLabel="Search notifications"
+                >
+                  <Ionicons name="search-outline" size={21} color={colors.ink} />
+                </Pressable>
+              )}
+            </Animated.View>
           </View>
         )}
         <View style={styles.heading}>
@@ -664,26 +812,6 @@ export function NotificationsScreen({
             </Pressable>
           </View>
         </View>
-        {searchVisible && (
-          <View style={styles.search}>
-            <Ionicons name="search-outline" size={18} color={colors.muted} />
-            <TextInput
-              style={styles.searchInput}
-              value={query}
-              onChangeText={setQuery}
-              placeholder="Search notifications"
-              placeholderTextColor="#7A8882"
-              accessibilityLabel="Search notifications"
-              autoCorrect={false}
-              returnKeyType="search"
-            />
-            {!!query && (
-              <Pressable onPress={() => setQuery("")} style={styles.clear} accessibilityRole="button" accessibilityLabel="Clear search">
-                <Ionicons name="close-circle" size={19} color={colors.muted} />
-              </Pressable>
-            )}
-          </View>
-        )}
         <ScrollView style={styles.tabsViewport} horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.tabs}>
             {tabs.map((value) => (
               <Pressable
@@ -721,9 +849,18 @@ export function NotificationsScreen({
           <ActivityIndicator color={colors.green} style={{ marginBottom: 8 }} />
         )}
         {loading ? (
-          <View style={styles.empty}>
-            <ActivityIndicator size="large" color={colors.green} />
-            <Text style={styles.emptyText}>Getting your updates...</Text>
+          <View style={{ gap: 10, paddingBottom: 20 }} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+            {[0, 1, 2, 3].map((item) => (
+              <View key={item} style={{ flexDirection: "row", alignItems: "flex-start", gap: 12, padding: 14, borderRadius: 18, backgroundColor: colors.white, borderWidth: 1, borderColor: "#E8EEE9" }}>
+                <SkeletonCircle size={42} />
+                <View style={{ flex: 1, gap: 8, paddingTop: 2 }}>
+                  <Skeleton width="58%" height={13} borderRadius={5} />
+                  <Skeleton width="94%" height={12} borderRadius={4} />
+                  <Skeleton width="76%" height={12} borderRadius={4} />
+                  <Skeleton width={72} height={10} borderRadius={4} />
+                </View>
+              </View>
+            ))}
           </View>
         ) : (
           <FlatList
@@ -765,7 +902,7 @@ export function NotificationsScreen({
                 </Text>
                 <Text style={styles.emptyText}>
                   {search
-                    ? "Try a different name, job or keyword."
+                    ? "Try a title, location, price or owner name."
                     : filter === "Unread"
                       ? "You've read all your recent notifications."
                       : role === "provider"
@@ -1141,6 +1278,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     borderRadius: 22,
   },
+  headerSearchArea: { height: 44, flexShrink: 0, justifyContent: "center", overflow: "hidden" },
   heading: { paddingHorizontal: 22, paddingTop: 17, paddingBottom: 7 },
   statusRow: {
     minHeight: 34,
@@ -1155,32 +1293,33 @@ const styles = StyleSheet.create({
   statusLabel: { color: "#758279", fontSize: 12 },
   readAll: { minHeight: 40, flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 4 },
   readAllText: { color: colors.green, fontSize: 12, fontWeight: "600" },
-  search: {
-    marginHorizontal: 22,
-    marginTop: 4,
-    marginBottom: 7,
-    paddingLeft: 13,
+  inlineSearch: {
+    width: "100%",
+    height: 42,
+    paddingLeft: 12,
     paddingRight: 4,
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
-    borderRadius: 13,
+    gap: 8,
+    borderRadius: 15,
     borderWidth: 1,
-    borderColor: "#E0E8E2",
-    backgroundColor: "#FFF",
+    borderColor: "#DCE8E0",
+    backgroundColor: "#F8FAF8",
   },
   searchInput: {
     flex: 1,
     minWidth: 0,
-    minHeight: 42,
-    fontSize: 13,
+    minHeight: 40,
+    paddingVertical: 0,
+    fontSize: 14,
     color: colors.ink,
   },
-  clear: {
-    width: 40,
-    height: 40,
+  inlineSearchAction: {
+    width: 30,
+    height: 34,
     alignItems: "center",
     justifyContent: "center",
+    borderRadius: 10,
   },
   tabsViewport: {
     height: 48,

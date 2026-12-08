@@ -191,9 +191,21 @@ export async function readServices(c: Context<AppEnv>, options: { ownerId: strin
       break;
     }
   }
+  const revealedServiceIds = new Set<string>();
+  if ("id" in options && viewer && rows[0] && rows[0].user_id !== viewer.id && rows[0].service_mode === "doorstep") {
+    try {
+      const booking = await c.env.DB.prepare(
+        "SELECT 1 FROM interactions WHERE service_id=? AND worker_id=? AND status IN ('ACCEPTED','IN_PROGRESS','COMPLETED') LIMIT 1",
+      ).bind(rows[0].id, viewer.id).first();
+      if (booking) revealedServiceIds.add(rows[0].id);
+    } catch {
+      // Fail closed on exact coordinates if interaction check fails
+    }
+  }
   return rows.map(row => {
     try {
       const owner = viewer?.id === row.user_id;
+      const canSeeExactLocation = owner || row.service_mode !== "doorstep" || revealedServiceIds.has(row.id);
     const wizard = object(row.wizard_state);
     const shopPhotos = wizard.shopPhotos;
     const shopPhotoUrl = Array.isArray(shopPhotos)
@@ -223,7 +235,14 @@ export async function readServices(c: Context<AppEnv>, options: { ownerId: strin
       title: row.title, description: row.description, offeredServices: array(row.offered_services),
       offerings: serviceOfferings.length > 0 ? serviceOfferings : (Array.isArray(wizard.offerings) ? wizard.offerings : []),
       dynamicAnswers: wizard.dynamicAnswers || {},
-      area: row.area, latitude: row.latitude, longitude: row.longitude, radiusKm: row.radius_km,
+      area: row.area,
+      latitude: canSeeExactLocation ? row.latitude : null,
+      longitude: canSeeExactLocation ? row.longitude : null,
+      ...(canSeeExactLocation ? {} : {
+        mapLatitude: typeof row.latitude === "number" ? Math.round(row.latitude * 10) / 10 : null,
+        mapLongitude: typeof row.longitude === "number" ? Math.round(row.longitude * 10) / 10 : null,
+      }),
+      radiusKm: row.radius_km,
       experienceYears: row.experience, available: row.available === 1, phoneVisible: row.phone_visible === 1,
       serviceMode: row.service_mode || null, pricingModel: row.pricing_model || null,
       basePricePaise: row.base_price_paise, operatingHours: row.operating_hours,

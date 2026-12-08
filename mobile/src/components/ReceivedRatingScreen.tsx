@@ -14,7 +14,9 @@ import Ionicons from "@expo/vector-icons/Ionicons";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
 import { api } from "../api/client";
+import { CACHE_TIERS, queryKeys, shouldShowSkeleton } from "../api/queryConfig";
 import { AppImage } from "./AppImage";
+import { Skeleton, SkeletonCircle } from "./SkeletonLoader";
 
 type ReceivedRating = {
   id: string;
@@ -237,8 +239,10 @@ function RateReviewerCard({
 export function ReceivedRatingScreen({ interactionId, role, onBack }: Props) {
   const insets = useSafeAreaInsets();
   const ratingQuery = useQuery({
-    queryKey: ["received-rating", interactionId],
+    queryKey: queryKeys.receivedRating(interactionId),
     enabled: Boolean(interactionId),
+    staleTime: CACHE_TIERS.detail.staleTime,
+    gcTime: CACHE_TIERS.detail.gcTime,
     queryFn: () => api<RatingInteraction>(`/interactions/${encodeURIComponent(interactionId)}`),
   });
   const data = ratingQuery.data;
@@ -277,11 +281,47 @@ export function ReceivedRatingScreen({ interactionId, role, onBack }: Props) {
         <View style={styles.headerSpacer} />
         </View>
 
-        {ratingQuery.isLoading ? (
-        <View style={styles.centerState}>
-          <ActivityIndicator size="large" color={green} />
-          <Text style={styles.stateText}>Loading rating details…</Text>
-        </View>
+        {shouldShowSkeleton(ratingQuery.isPending, ratingQuery.data) ? (
+        <ScrollView contentContainerStyle={[styles.content, { paddingBottom: Math.max(insets.bottom, 16) + 24 }]} showsVerticalScrollIndicator={false} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+          <View style={styles.intro}>
+            <Skeleton width={42} height={42} borderRadius={14} />
+            <View style={[styles.introCopy, { gap: 7 }]}>
+              <Skeleton width={90} height={10} borderRadius={4} />
+              <Skeleton width={200} height={20} borderRadius={6} />
+              <Skeleton width={140} height={12} borderRadius={4} />
+            </View>
+          </View>
+          <View style={styles.jobCard}>
+            <View style={styles.jobTopLine}><Skeleton width={105} height={10} borderRadius={4} /><Skeleton width={82} height={22} borderRadius={11} /></View>
+            <View style={styles.jobInfoPanel}>
+              <Skeleton width="70%" height={18} borderRadius={5} />
+              <Skeleton width="54%" height={12} borderRadius={4} />
+              <Skeleton width={90} height={11} borderRadius={4} />
+            </View>
+          </View>
+          <View style={styles.profileCard}>
+            <View style={styles.profileTop}>
+              <SkeletonCircle size={52} />
+              <View style={[styles.profileIdentity, { gap: 7 }]}><Skeleton width="68%" height={14} borderRadius={5} /><Skeleton width="52%" height={11} borderRadius={4} /></View>
+              <Skeleton width={72} height={32} borderRadius={11} />
+            </View>
+            <View style={styles.statsRow}>
+              {[0, 1, 2].map((item) => <View key={item} style={styles.statCell}><Skeleton width={46} height={15} borderRadius={5} /><Skeleton width={56} height={10} borderRadius={4} /></View>)}
+            </View>
+          </View>
+          <View style={styles.ratingCard}>
+            <Skeleton width="55%" height={17} borderRadius={5} />
+            <Skeleton width={120} height={32} borderRadius={8} />
+            <Skeleton width="100%" height={68} borderRadius={13} />
+            <Skeleton width="74%" height={11} borderRadius={4} />
+          </View>
+          <View style={styles.rateFormCard}>
+            <View style={styles.rateFormHeader}><SkeletonCircle size={42} /><View style={[styles.rateCopy, { gap: 6 }]}><Skeleton width="62%" height={14} borderRadius={5} /><Skeleton width="78%" height={10} borderRadius={4} /></View></View>
+            <Skeleton width="42%" height={12} borderRadius={4} />
+            <Skeleton width="72%" height={36} borderRadius={10} />
+            <Skeleton width="100%" height={46} borderRadius={13} />
+          </View>
+        </ScrollView>
       ) : ratingQuery.isError || !data ? (
         <View style={styles.centerState}>
           <View style={styles.stateIcon}><Ionicons name="alert-circle-outline" size={27} color="#A95745" /></View>

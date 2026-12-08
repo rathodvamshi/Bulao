@@ -2,9 +2,17 @@ import { useState, useEffect, useRef } from "react";
 import { Pressable, StyleSheet, Text, View, Platform, Modal, useWindowDimensions, Animated, Easing } from "react-native";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { router } from "expo-router";
+import { useQueryClient } from "@tanstack/react-query";
 import { BlurView } from "expo-blur";
 import { LinearGradient } from "expo-linear-gradient";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { useAuth } from "../../auth";
+import {
+  prefetchCategories,
+  prefetchProfile,
+  prefetchServiceHome,
+  prefetchServiceRequests,
+} from "../../api/queryConfig";
 import { dash } from "./palette";
 
 type NavId = "bulao" | "home" | "jobs" | "job" | "requests" | "post" | "activity" | "profile";
@@ -19,7 +27,7 @@ const ITEMS: {
 }[] = [
   { id: "bulao", label: "Bulao", icon: "home-outline", activeIcon: "home", path: "/(tabs)" },
   { id: "home", label: "Home", icon: "home-outline", activeIcon: "home", path: "/find-service" },
-  { id: "post", label: "Create Service", icon: "add", activeIcon: "add", path: "/create-service", center: true },
+  { id: "post", label: "Create", icon: "add", activeIcon: "add", path: "/create-service", center: true },
   { id: "requests", label: "Requests", icon: "document-text-outline", activeIcon: "document-text", path: "/service-requests" },
   { id: "profile", label: "Profile", icon: "person-outline", activeIcon: "person", path: "/service-profile" },
 ];
@@ -32,10 +40,20 @@ export function ServiceBottomNav({
   visible?: boolean;
 }) {
   const insets = useSafeAreaInsets();
+  const queryClient = useQueryClient();
+  const { session, user } = useAuth();
+  const userId = user?.id || session?.userId || null;
+  const token = session?.token || null;
+
+  const warmRoute = (id: string) => {
+    if (!token) return;
+    if (id === "home") prefetchServiceHome(queryClient, { userId, token });
+    else if (id === "requests") prefetchServiceRequests(queryClient, { userId, token });
+    else if (id === "profile") prefetchProfile(queryClient, { userId, token, role: "service" });
+    else if (id === "post") prefetchCategories(queryClient);
+  };
   const { width } = useWindowDimensions();
   const barWidth = Math.max(0, Math.min(width - 24, 560));
-  const slotGap = Math.max(0, Math.min(8, (width - 360) / 24));
-  const slotWidth = (barWidth - 16 - slotGap * 4) / 5;
   const labelSize = Math.max(9, Math.min(12, width / 36));
   const navLabel = [styles.label, { fontSize: labelSize, lineHeight: labelSize + 3 }];
   const bottomSpace = insets.bottom > 0 ? insets.bottom : 8;
@@ -120,50 +138,56 @@ export function ServiceBottomNav({
       <View style={[styles.floatingContainer, { width: barWidth }]}>
         <View style={styles.bar}>
           <View style={[StyleSheet.absoluteFill, styles.webFrost]} />
-          <View style={[styles.row, { gap: slotGap }]}>
+          <View style={styles.row}>
             {ITEMS.map((item) => {
               const isActive =
                 item.id === active ||
                 (item.id === "requests" && (active === "job" || active === "jobs" || active === "activity" || active === "requests"));
               if (item.center) {
-                const stackedCenterLabel = slotWidth < 76;
-                const centerLabelFontSize = stackedCenterLabel ? Math.min(labelSize, 10) : labelSize;
                 return (
-                  <View key={item.id} style={[styles.slot, { width: slotWidth, height: stackedCenterLabel ? 76 : 68 }]}>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel="Create Service"
-                      onPress={() => {
-                        router.push("/create-service");
-                      }}
-                      style={({ pressed }) => [
-                        styles.plus,
-                        { transform: [{ scale: pressed ? 0.94 : 1 }] },
-                      ]}
-                    >
-                      <View style={styles.plusRing}>
-                        <Ionicons name="add" size={26} color={dash.white} />
-                      </View>
-                    </Pressable>
-                    <Text
-                      style={[
-                        ...navLabel,
-                        styles.plusLabel,
-                        {
-                          width: slotWidth,
-                          height: stackedCenterLabel ? 22 : 14,
-                          fontSize: centerLabelFontSize,
-                          lineHeight: stackedCenterLabel ? centerLabelFontSize + 1 : centerLabelFontSize + 3,
-                        },
-                      ]}
-                      numberOfLines={stackedCenterLabel ? 2 : 1}
-                      adjustsFontSizeToFit
-                      minimumFontScale={0.85}
-                    >
-                      {stackedCenterLabel ? "Create\nService" : item.label}
-                    </Text>
-                    <View style={styles.indicatorContainer} />
-                  </View>
+                  <Pressable
+                    key={item.id}
+                    accessibilityRole="button"
+                    accessibilityLabel="Create Service"
+                    accessibilityState={{ selected: isActive }}
+                    hitSlop={{ top: 20, bottom: 4, left: 4, right: 4 }}
+                    onPressIn={() => warmRoute("post")}
+                    onPress={() => {
+                      router.push("/create-service");
+                    }}
+                    style={[styles.slot, styles.centerSlot]}
+                  >
+                    {({ pressed }) => (
+                      <>
+                        <View style={styles.iconBox} />
+                        <View
+                          style={[
+                            styles.plusFloating,
+                            { transform: [{ scale: pressed ? 0.94 : 1 }] },
+                          ]}
+                        >
+                          <View style={styles.plusRing}>
+                            <Ionicons name="add" size={26} color={dash.white} />
+                          </View>
+                        </View>
+                        <Text
+                          style={[
+                            ...navLabel,
+                            styles.plusLabel,
+                            isActive && styles.labelActive,
+                          ]}
+                          numberOfLines={1}
+                          adjustsFontSizeToFit
+                          minimumFontScale={0.8}
+                        >
+                          {item.label}
+                        </Text>
+                        <View style={styles.indicatorContainer}>
+                          {isActive ? <View style={styles.activeUnderline} /> : null}
+                        </View>
+                      </>
+                    )}
+                  </Pressable>
                 );
               }
 
@@ -172,6 +196,9 @@ export function ServiceBottomNav({
                   key={item.id}
                   accessibilityRole="button"
                   accessibilityState={{ selected: isActive }}
+                  onPressIn={() => {
+                    if (!isActive) warmRoute(item.id);
+                  }}
                   onPress={() => {
                     if (item.id === "jobs") {
                       showComingSoon("Jobs");
@@ -199,7 +226,7 @@ export function ServiceBottomNav({
                     }
                     router.push(item.path);
                   }}
-                  style={[styles.slot, { width: slotWidth }]}
+                  style={styles.slot}
                 >
                   <View style={styles.iconBox}>
                     {item.id === "bulao" ? (
@@ -296,6 +323,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   bar: {
+    width: "100%",
     overflow: "visible",
     paddingVertical: 0,
     paddingHorizontal: 8,
@@ -313,13 +341,13 @@ const styles = StyleSheet.create({
     borderRadius: 32,
   },
   row: {
+    width: "100%",
     flexDirection: "row",
     alignItems: "flex-end",
-    justifyContent: "center",
-    gap: 0,
+    justifyContent: "space-between",
   },
   slot: {
-    width: 58,
+    flex: 1,
     alignItems: "center",
     justifyContent: "flex-end",
     height: 68,
@@ -363,9 +391,14 @@ const styles = StyleSheet.create({
     borderRadius: 2,
     backgroundColor: dash.primary,
   },
-  plus: {
-    marginTop: -22,
-    marginBottom: 2,
+  centerSlot: {
+    overflow: "visible",
+  },
+  plusFloating: {
+    position: "absolute",
+    top: -15,
+    alignItems: "center",
+    justifyContent: "center",
   },
   plusRing: {
     width: 50,
@@ -383,14 +416,8 @@ const styles = StyleSheet.create({
     elevation: 8,
   },
   plusLabel: {
-    width: 58,
-    height: 14,
-    fontSize: 9,
     color: dash.primary,
     fontWeight: "700",
-    textAlign: "center",
-    includeFontPadding: false,
-    textAlignVertical: "center",
   },
   bulaoIcon: {
     minWidth: 32,

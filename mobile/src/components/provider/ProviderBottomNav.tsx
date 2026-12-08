@@ -2,9 +2,17 @@ import { useEffect, useRef } from "react";
 import { Pressable, StyleSheet, Text, View, Platform, Animated, Easing, useWindowDimensions } from "react-native";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { router } from "expo-router";
+import { useQueryClient } from "@tanstack/react-query";
 import { BlurView } from "expo-blur";
 import { LinearGradient } from "expo-linear-gradient";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { useAuth } from "../../auth";
+import {
+  prefetchActivity,
+  prefetchCategories,
+  prefetchProfile,
+  prefetchProviderHome,
+} from "../../api/queryConfig";
 import { dash } from "./palette";
 
 type NavId = "bulao" | "home" | "jobs" | "job" | "post" | "activity" | "profile";
@@ -39,6 +47,19 @@ export function ProviderBottomNav({
   onSeekerTabChange?: (tab: SeekerNavId) => void;
 }) {
   const insets = useSafeAreaInsets();
+  const queryClient = useQueryClient();
+  const { session, user } = useAuth();
+  const userId = user?.id || session?.userId || null;
+  const token = session?.token || null;
+
+  const warmRoute = (id: string) => {
+    if (!token) return;
+    if (id === "home") prefetchProviderHome(queryClient, { userId, token });
+    else if (id === "jobs") prefetchActivity(queryClient, { userId, token, isProvider: true });
+    else if (id === "profile") prefetchProfile(queryClient, { userId, token, role: "provider" });
+    else if (id === "seeker-profile") prefetchProfile(queryClient, { userId, token, role: "seeker" });
+    else if (id === "post") prefetchCategories(queryClient);
+  };
   const { width } = useWindowDimensions();
   const barWidth = Math.max(0, Math.min(width - 24, 560));
   const slotGap = Math.max(0, Math.min(8, (width - 360) / 24));
@@ -179,6 +200,7 @@ export function ProviderBottomNav({
                   accessibilityRole="button"
                   accessibilityLabel="Profile"
                   accessibilityState={{ selected: seekerActive === "profile" }}
+                  onPressIn={() => warmRoute("seeker-profile")}
                   onPress={() => router.push("/seeker-profile")}
                   style={[styles.slot, { width: slotWidth }]}
                 >
@@ -199,6 +221,7 @@ export function ProviderBottomNav({
                     <Pressable
                       accessibilityRole="button"
                       accessibilityLabel="Post a new job"
+                      onPressIn={() => warmRoute("post")}
                       onPress={() => {
                         if (active === "post") return;
                         router.push(item.path);
@@ -223,6 +246,9 @@ export function ProviderBottomNav({
                   key={item.id}
                   accessibilityRole="button"
                   accessibilityState={{ selected: isActive }}
+                  onPressIn={() => {
+                    if (!isActive) warmRoute(item.id);
+                  }}
                   onPress={() => {
                     // Prevent reloading if already on the current page
                     if (isActive) {

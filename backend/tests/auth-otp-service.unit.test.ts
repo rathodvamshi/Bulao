@@ -29,8 +29,11 @@ const repo = vi.hoisted(() => ({
   consumeOtpChallenge: vi.fn(),
   markOtpChallengeFailed: vi.fn(),
   recordOtpDelivery: vi.fn(),
+  updateOtpChallengePayload: vi.fn(),
   updateOtpDeliveryByProviderId: vi.fn(),
   updateUserPhone: vi.fn(),
+  findPhoneOwners: vi.fn(async () => []),
+  areSamePhoneNumber: vi.fn(() => false),
   cleanupExpiredOtpRecords: vi.fn(),
 }));
 vi.mock("../src/modules/auth/repository", () => repo);
@@ -398,5 +401,185 @@ describe("Production OTP System — Crypto, Lifecycle, Resend, Security & MSG91"
     );
     expect(goodVerify.status).toBe(200);
     expect(repo.updateUserPhone).toHaveBeenCalledWith(dbMock, "user-1", "+919876500001", expect.any(Number));
+  });
+
+  it("uses MSG91 Widget sendOtpMobile, retryOtp, and verifyOtp when widget credentials are configured", async () => {
+    const env = makeEnv({
+      MSG91_WIDGET_ID: "widget-123",
+      MSG91_TOKEN_AUTH: "token-456",
+    });
+
+    let storedChallenge: any = null;
+    repo.createOtpChallenge.mockImplementation(async (_db, record) => {
+      storedChallenge = {
+        ...record,
+        resendCount: 0,
+        lastSentAt: record.nowSec,
+        attempts: 0,
+        used: 0,
+        status: "PENDING",
+      };
+    });
+    repo.findActiveOtpChallenge.mockImplementation(async () => storedChallenge);
+    repo.findOtpChallengeById.mockImplementation(async () => storedChallenge);
+    repo.claimOtpResend.mockImplementation(async (_db, _id, nextCooldownUntil, at) => {
+      storedChallenge.resendCount += 1;
+      storedChallenge.lastSentAt = at;
+      storedChallenge.cooldownUntil = nextCooldownUntil;
+      return {
+        resendCount: storedChallenge.resendCount,
+        otpEncrypted: storedChallenge.otpEncrypted,
+        expiresAt: storedChallenge.expiresAt,
+      };
+    });
+    repo.updateOtpChallengePayload.mockImplementation(async (_db, _id, otpHmac, otpEncrypted) => {
+      storedChallenge.otpHmac = otpHmac;
+      storedChallenge.otpEncrypted = otpEncrypted;
+    });
+    repo.consumeOtpChallenge.mockImplementation(async () => ({ id: storedChallenge.id }));
+
+    vi.mocked(fetch).mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/widget/sendOtp")) {
+        return Response.json({ type: "success", message: "widget-req-1" });
+      }
+      if (url.endsWith("/widget/retryOtp")) {
+        return Response.json({ type: "success", message: "retried" });
+      }
+      if (url.endsWith("/widget/verifyOtp")) {
+        return Response.json({ type: "success", message: "verified" });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    // 1. Send OTP -> calls /widget/sendOtp
+    const first = await requestOtp(env, { phone, purpose: "login", ip: "192.0.2.10", installationId });
+    expect(first.requestId).toBe(storedChallenge.id);
+    expect(storedChallenge.otpHmac).toBe("WIDGET_MANAGED");
+    expect(String(vi.mocked(fetch).mock.calls[0]![0])).toContain("/widget/sendOtp");
+    expect(repo.recordOtpDelivery).toHaveBeenCalledWith(
+      env.DB,
+      expect.objectContaining({ providerMessageId: "widget-req-1", status: "ACCEPTED", attemptNumber: 1 }),
+    );
+
+    // 2. Resend after cooldown -> calls /widget/retryOtp with decrypted widget-req-1
+    vi.advanceTimersByTime(31_000);
+    await requestOtp(env, { phone, purpose: "login", ip: "192.0.2.10", installationId });
+    expect(String(vi.mocked(fetch).mock.calls[1]![0])).toContain("/widget/retryOtp");
+    const retryBody = JSON.parse(String((vi.mocked(fetch).mock.calls[1]![1] as RequestInit).body));
+    expect(retryBody).toMatchObject({ widgetId: "widget-123", tokenAuth: "token-456", reqId: "widget-req-1", retryChannel: 11 });
+
+    // 3. Verify OTP -> calls /widget/verifyOtp with decrypted widget-req-1 and user OTP
+    await verifyOtp(env, { phone, requestId: first.requestId, otp: "2593", purpose: "login", ip: "192.0.2.10", installationId });
+    expect(String(vi.mocked(fetch).mock.calls[2]![0])).toContain("/widget/verifyOtp");
+    const verifyBody = JSON.parse(String((vi.mocked(fetch).mock.calls[2]![1] as RequestInit).body));
+    expect(verifyBody).toMatchObject({ widgetId: "widget-123", tokenAuth: "token-456", reqId: "widget-req-1", otp: "2593" });
+    expect(repo.consumeOtpChallenge).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries transient widget 429/5xx errors, fails fast on credits/timeout/redirect, and never logs secrets", async () => {
+    vi.useRealTimers();
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    // 1. Transient 429 -> retries and succeeds
+    const transportRetry = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ type: "error", message: "Too many requests" }, { status: 429 }))
+      .mockResolvedValueOnce(Response.json({ type: "success", message: "widget-req-ok" }, { status: 200 }));
+    const providerRetry = new Msg91OtpProvider("key-1", "tpl-1", transportRetry, "req-1", undefined, "widget-123", "secret-token-456");
+    await expect(providerRetry.send(phone)).resolves.toBe("widget-req-ok");
+    expect(transportRetry).toHaveBeenCalledTimes(2);
+    expect(transportRetry.mock.calls[0]![1]?.redirect).toBe("manual");
+
+    // 2. Permanent credits error -> classified and fails without retry or secret leak
+    const transportCredits = vi
+      .fn()
+      .mockResolvedValue(Response.json({ type: "error", message: "Insufficient balance for secret-token-456" }, { status: 200 }));
+    const providerCredits = new Msg91OtpProvider("key-1", "tpl-1", transportCredits, "req-2", undefined, "widget-123", "secret-token-456");
+    await expect(providerCredits.send(phone)).rejects.toMatchObject({ status: 503, code: "PROVIDER_UNAVAILABLE" });
+    expect(transportCredits).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(errSpy.mock.calls)).toContain("PROVIDER_CREDITS_ERROR");
+    expect(JSON.stringify(errSpy.mock.calls)).not.toContain("secret-token-456");
+
+    // 3. Timeout -> fails without retry
+    const transportTimeout = vi.fn().mockRejectedValue(Object.assign(new Error("timed out"), { name: "TimeoutError" }));
+    const providerTimeout = new Msg91OtpProvider("key-1", "tpl-1", transportTimeout, "req-3", undefined, "widget-123", "secret-token-456");
+    await expect(providerTimeout.send(phone)).rejects.toMatchObject({ status: 503, code: "PROVIDER_UNAVAILABLE" });
+    expect(transportTimeout).toHaveBeenCalledTimes(1);
+
+    // 4. Redirect -> rejected without retry
+    const transportRedirect = vi.fn().mockResolvedValue(new Response(null, { status: 302, headers: { location: "https://evil.test" } }));
+    const providerRedirect = new Msg91OtpProvider("key-1", "tpl-1", transportRedirect, "req-4", undefined, "widget-123", "secret-token-456");
+    await expect(providerRedirect.send(phone)).rejects.toMatchObject({ status: 503, code: "PROVIDER_UNAVAILABLE" });
+    expect(transportRedirect).toHaveBeenCalledTimes(1);
+  });
+
+  it("records failed widget delivery and falls back to sendCustomOtp when widget rejects, but never falls back on timeout", async () => {
+    vi.useRealTimers();
+    const env = makeEnv({ MSG91_WIDGET_ID: "widget-123", MSG91_TOKEN_AUTH: "token-456" });
+    let storedChallenge: any = null;
+    repo.createOtpChallenge.mockImplementation(async (_db, record) => {
+      storedChallenge = { ...record, resendCount: 0, lastSentAt: record.nowSec, attempts: 0, used: 0, status: "PENDING" };
+    });
+    repo.findOtpChallengeById.mockImplementation(async () => storedChallenge);
+    repo.consumeOtpChallenge.mockResolvedValue({ id: "chg-fb" });
+
+    // 1. Widget returns 401 -> records FAILED with PROVIDER_AUTH_REJECTED and falls back to /api/v5/otp custom OTP
+    vi.mocked(fetch).mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/widget/sendOtp")) {
+        return Response.json({ type: "error", message: "Authentication failure" }, { status: 401 });
+      }
+      if (url.includes("control.msg91.com/api/v5/otp")) {
+        return Response.json({ type: "success", request_id: "custom-fallback-1" }, { status: 200 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const res = await requestOtp(env, { phone, purpose: "login", ip: "192.0.2.20", installationId });
+    expect(res.requestId).toBe(storedChallenge.id);
+    expect(storedChallenge.otpHmac).not.toBe("WIDGET_MANAGED");
+    expect(repo.recordOtpDelivery).toHaveBeenNthCalledWith(
+      1,
+      env.DB,
+      expect.objectContaining({ status: "FAILED", errorCode: "PROVIDER_AUTH_REJECTED", attemptNumber: 1 }),
+    );
+    expect(repo.recordOtpDelivery).toHaveBeenNthCalledWith(
+      2,
+      env.DB,
+      expect.objectContaining({ status: "ACCEPTED", providerMessageId: "custom-fallback-1", attemptNumber: 1 }),
+    );
+    const customUrl = new URL(String(vi.mocked(fetch).mock.calls[1]![0]));
+    const sentOtp = customUrl.searchParams.get("otp")!;
+    await expect(verifyOtp(env, { phone, requestId: res.requestId, otp: sentOtp, purpose: "login", ip: "192.0.2.20" })).resolves.toBeDefined();
+
+    // 2. Widget times out -> records UNKNOWN (PROVIDER_TIMEOUT) and does NOT fall back to sendCustomOtp
+    vi.mocked(fetch).mockReset();
+    repo.recordOtpDelivery.mockClear();
+    vi.mocked(fetch).mockRejectedValue(Object.assign(new Error("timed out"), { name: "TimeoutError" }));
+    await expect(requestOtp(env, { phone, purpose: "login", ip: "192.0.2.21", installationId })).rejects.toMatchObject({
+      status: 503,
+      code: "PROVIDER_UNAVAILABLE",
+    });
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+    expect(repo.recordOtpDelivery).toHaveBeenCalledWith(
+      env.DB,
+      expect.objectContaining({ status: "UNKNOWN", errorCode: "PROVIDER_TIMEOUT" }),
+    );
+    expect(repo.markOtpChallengeFailed).toHaveBeenCalled();
+
+    // 3. Widget returns credits error -> records PROVIDER_CREDITS_ERROR and skips redundant fallback
+    vi.mocked(fetch).mockReset();
+    repo.recordOtpDelivery.mockClear();
+    vi.mocked(fetch).mockResolvedValue(Response.json({ type: "error", message: "Insufficient balance" }, { status: 200 }));
+    await expect(requestOtp(env, { phone, purpose: "login", ip: "192.0.2.22", installationId })).rejects.toMatchObject({
+      status: 503,
+      code: "PROVIDER_UNAVAILABLE",
+    });
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+    expect(repo.recordOtpDelivery).toHaveBeenCalledWith(
+      env.DB,
+      expect.objectContaining({ status: "FAILED", errorCode: "PROVIDER_CREDITS_ERROR" }),
+    );
   });
 });

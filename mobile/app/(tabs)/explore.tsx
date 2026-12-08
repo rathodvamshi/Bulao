@@ -14,8 +14,15 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { router, useLocalSearchParams } from "expo-router";
 import Ionicons from "@expo/vector-icons/Ionicons";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { Skeleton } from "../../src/components/SkeletonLoader";
 import { api } from "../../src/api/client";
+import {
+  CACHE_TIERS,
+  normalizeLocationKey,
+  queryKeys,
+  shouldShowSkeleton,
+} from "../../src/api/queryConfig";
 import type { Catalog, Job, Professional } from "../../src/api/types";
 import { useLocation } from "../../src/store/location";
 import { formatJobTitle } from "../../src/utils/jobTitle";
@@ -51,18 +58,22 @@ export default function Explore() {
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
 
   const catalog = useQuery({
-    queryKey: ["categories"],
+    queryKey: queryKeys.categories(),
     queryFn: () => api<Catalog>("/categories"),
-    staleTime: 86400000,
+    staleTime: CACHE_TIERS.static.staleTime,
+    gcTime: CACHE_TIERS.static.gcTime,
   });
 
   const userLat = location?.latitude ?? 17.3850;
   const userLng = location?.longitude ?? 78.4867;
+  const locKey = normalizeLocationKey({ latitude: userLat, longitude: userLng });
 
   const list = useInfiniteQuery({
-    queryKey: ["nearby", kind, userLat, userLng, radius, category],
+    queryKey: queryKeys.exploreNearby(kind, locKey, radius, category),
     enabled: true,
-    refetchInterval: 12000,
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
+    placeholderData: keepPreviousData,
     initialPageParam: 0,
     queryFn: ({ pageParam }) =>
       api<{ items: (Job & Professional)[]; nextCursor: number | null }>(
@@ -319,14 +330,28 @@ export default function Explore() {
               <Text style={styles.emptyActionText}>Select Area</Text>
             </Pressable>
           </View>
-        ) : list.isPending ? (
-          <View style={styles.centerContainer}>
-            <ActivityIndicator size="large" color={THEME.green} />
-            <Text style={styles.loadingText}>
-              Discovering {kind === "service" ? "local professionals" : "nearby jobs"}...
-            </Text>
+        ) : shouldShowSkeleton(list.isPending, list.data) ? (
+          <View style={{ gap: 12, paddingBottom: 20 }} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+            {[0, 1, 2].map((item) => (
+              <View key={item} style={{ padding: 15, gap: 12, borderRadius: 20, backgroundColor: THEME.white, borderWidth: 1, borderColor: THEME.line }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 11 }}>
+                  <Skeleton width={56} height={56} borderRadius={16} />
+                  <View style={{ flex: 1, gap: 8 }}>
+                    <Skeleton width="72%" height={16} borderRadius={5} />
+                    <Skeleton width="48%" height={12} borderRadius={4} />
+                  </View>
+                  <Skeleton width={66} height={22} borderRadius={11} />
+                </View>
+                <Skeleton width="92%" height={12} borderRadius={4} />
+                <Skeleton width="64%" height={12} borderRadius={4} />
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingTop: 4 }}>
+                  <Skeleton width={82} height={15} borderRadius={5} />
+                  <Skeleton width={112} height={34} borderRadius={12} />
+                </View>
+              </View>
+            ))}
           </View>
-        ) : list.isError ? (
+        ) : list.isError && !list.data ? (
           <View style={styles.emptyCard}>
             <Ionicons name="alert-circle-outline" size={44} color="#E53E3E" />
             <Text style={styles.emptyTitle}>Failed to Load</Text>

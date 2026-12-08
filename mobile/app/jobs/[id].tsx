@@ -25,7 +25,14 @@ import { StatusBar } from "expo-status-bar";
 import { LinearGradient } from "expo-linear-gradient";
 import { UniversalMap, UniversalMapHandle } from "../../src/components/map/UniversalMap";
 import { api } from "../../src/api/client";
+import { apiBaseUrl } from "../../src/api/config";
 import { locationApi } from "../../src/api/locationApi";
+import {
+  CACHE_TIERS,
+  queryKeys,
+  queryScopeId,
+  shouldShowSkeleton,
+} from "../../src/api/queryConfig";
 import type { Job } from "../../src/api/types";
 import { formatDirectPhone } from "../../src/utils/phone";
 import { formatJobTitle } from "../../src/utils/jobTitle";
@@ -60,6 +67,7 @@ const theme = {
   blueAccent: "#2563EB",
   blueSoft: "#EFF6FF",
 };
+const APPROXIMATE_RADIUS_KM = 2.8;
 
 // ── Helpers ──
 function formatRelativeTime(timestamp?: string | number): string {
@@ -276,11 +284,29 @@ function formatApproximateDistance(distanceKm?: number) {
   return `About ${lower}–${lower + 1} km away`;
 }
 
+function getGridItemWidth(
+  containerWidth: number,
+  minItemWidth: number,
+  gap: number,
+  maxColumns: number,
+  itemCount: number,
+) {
+  if (containerWidth <= 0 || itemCount <= 0) return undefined;
+  const columns = Math.max(
+    1,
+    Math.min(maxColumns, itemCount, Math.floor((containerWidth + gap) / (minItemWidth + gap))),
+  );
+  return (containerWidth - gap * (columns - 1)) / columns;
+}
+
 export default function JobDetailScreen() {
   const rawParams = useLocalSearchParams<{ id?: string | string[] }>();
   const id = Array.isArray(rawParams.id) ? rawParams.id[0] : rawParams.id;
   const insets = useSafeAreaInsets();
-  const { height: windowHeight } = useWindowDimensions();
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  const mapPreviewHeight = Math.max(154, Math.min(210, windowWidth * 0.48));
+  const mapPreviewCircleSize = Math.min(mapPreviewHeight * 0.72, Math.max(96, windowWidth - 72));
+  const fullMapCircleSize = Math.min(windowWidth * 0.72, windowHeight * 0.5);
   const { user: authUser, session: authSession, status: authStatus } = useAuth();
   const token = authSession?.token || null;
   const currentUserId = authUser?.id || authSession?.userId || null;
@@ -295,6 +321,8 @@ export default function JobDetailScreen() {
   const [mapFullScreenOpen, setMapFullScreenOpen] = useState(false);
   const [mapIsReady, setMapIsReady] = useState(false);
   const [mapLoadTimedOut, setMapLoadTimedOut] = useState(false);
+  const [factsGridWidth, setFactsGridWidth] = useState(0);
+  const [aboutGridWidth, setAboutGridWidth] = useState(0);
   const mapViewRef = useRef<UniversalMapHandle>(null);
   const scrollViewRef = useRef<ScrollView>(null);
   const mapFrameRef = useRef<View>(null);
@@ -337,11 +365,15 @@ export default function JobDetailScreen() {
     }, 2800);
   };
 
-  const jobQueryKey = ["job", id, currentUserId || "anon"];
+  const scopeId = queryScopeId(currentUserId, token);
+  const jobQueryKey = queryKeys.jobDetail(id || "", scopeId);
+  const skipMountAnimation = useRef(client.getQueryData(jobQueryKey) !== undefined).current;
 
   const me = useQuery({
-    queryKey: ["me", currentUserId || token],
+    queryKey: queryKeys.me(scopeId),
     enabled: !!token,
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
     queryFn: () => api<{ id: string }>("/users/me"),
   });
 
@@ -350,7 +382,8 @@ export default function JobDetailScreen() {
     queryFn: () => api<Job>(`/jobs/${id}`),
     enabled: !!id,
     retry: 2,
-    staleTime: 2000,
+    staleTime: CACHE_TIERS.detail.staleTime,
+    gcTime: CACHE_TIERS.detail.gcTime,
   });
 
   const job = jobQuery.data;
@@ -380,7 +413,13 @@ export default function JobDetailScreen() {
   const hasMapCenter = typeof mapLatitude === "number" && Number.isFinite(mapLatitude) &&
     typeof mapLongitude === "number" && Number.isFinite(mapLongitude);
   const webMapUrl = hasMapCenter
-    ? `https://www.openstreetmap.org/export/embed.html?bbox=${mapLongitude! - 0.12}%2C${mapLatitude! - 0.08}%2C${mapLongitude! + 0.12}%2C${mapLatitude! + 0.08}&layer=mapnik`
+    ? (() => {
+        const paddingScale = 1.4;
+        const latitudePadding = (APPROXIMATE_RADIUS_KM * paddingScale) / 111;
+        const longitudePadding = (APPROXIMATE_RADIUS_KM * paddingScale) /
+          (111 * Math.max(0.15, Math.cos((mapLatitude! * Math.PI) / 180)));
+        return `https://www.openstreetmap.org/export/embed.html?bbox=${mapLongitude! - longitudePadding}%2C${mapLatitude! - latitudePadding}%2C${mapLongitude! + longitudePadding}%2C${mapLatitude! + latitudePadding}&layer=mapnik`;
+      })()
     : null;
   const mapResourceKey = `${job?.id ?? ""}:${mapLatitude ?? ""}:${mapLongitude ?? ""}`;
   useEffect(() => {
@@ -477,6 +516,12 @@ export default function JobDetailScreen() {
     router.push("/post-work");
   };
 
+  const handleRepostJob = () => {
+    if (!job || !isOwner) return;
+    postWorkStore.initForRepost(job);
+    router.push("/post-work?stage=1");
+  };
+
   const handleDeleteJob = () => {
     if (!job) return;
     Alert.alert(
@@ -511,7 +556,9 @@ export default function JobDetailScreen() {
     if (!job) return;
     const title = sanitizeTitleWithoutSubject(job.customTitle || job.title);
     const pay = `₹${Math.round(job.payPaise / 100).toLocaleString("en-IN")} / ${job.payUnit}`;
-    const text = `📢 BULAO WORK OPPORTUNITY\n💼 Role: ${job.roleName || title}\n💰 Wage: ${pay} (Direct Payout)\n👥 Workers: ${job.workers || 1}\n📍 Location: ${job.area}\n📅 Date: ${new Date(job.startsAt * 1000).toLocaleDateString("en-IN")}\n\nView details: bulao://jobs/${job.id}`;
+    const shareOrigin = new URL(apiBaseUrl()).origin;
+    const shareUrl = `${shareOrigin}/share/jobs/${encodeURIComponent(job.id)}`;
+    const text = `📢 BULAO WORK OPPORTUNITY\n💼 Role: ${job.roleName || title}\n💰 Wage: ${pay} (Direct Payout)\n👥 Workers: ${job.workers || 1}\n📍 Location: ${job.area}\n📅 Date: ${new Date(job.startsAt * 1000).toLocaleDateString("en-IN")}\n\nView details: ${shareUrl}`;
     try {
       await Share.share({
         title: `Work Opportunity: ${title}`,
@@ -567,7 +614,7 @@ export default function JobDetailScreen() {
   }, [job?.roleId, job?.roleName, job?.title, job?.categoryId]);
 
   const waitingForIdentity = !!token && !authUser?.id && !authSession?.userId && me.isPending;
-  if (authStatus === "bootstrapping" || waitingForIdentity || (jobQuery.isPending && !job)) {
+  if (authStatus === "bootstrapping" || waitingForIdentity || shouldShowSkeleton(jobQuery.isPending, job)) {
     return (
       <SafeAreaView style={{ flex: 1, backgroundColor: theme.emeraldDark }} edges={["top"]}>
         <StatusBar style="light" />
@@ -667,14 +714,20 @@ export default function JobDetailScreen() {
   const payScheduleText = payWhenMap[job.paidWhen || "after"] || "Paid upon completion";
 
   const totalWorkers = Math.max(1, job.workers || 1);
-  const acceptedWorkers = Math.max(0, job.acceptedCount ?? (totalWorkers - (job.remainingWorkers ?? totalWorkers)));
-  const remainingWorkers = Math.max(0, job.remainingWorkers ?? (totalWorkers - acceptedWorkers));
+  const acceptedWorkers = Math.min(
+    totalWorkers,
+    Math.max(0, job.acceptedCount ?? (totalWorkers - (job.remainingWorkers ?? totalWorkers))),
+  );
+  const remainingWorkers = Math.max(0, totalWorkers - acceptedWorkers);
+  const memberProgressPercent = Math.min(100, Math.max(0, (acceptedWorkers / totalWorkers) * 100));
   const extrasList = Array.isArray(job.extras) ? job.extras : [];
   const applicantsList = Array.isArray(job.applicants) ? job.applicants : [];
   const applicantsCount = job.applicantCount || applicantsList.length || 0;
   const hasActiveApplication = ["PENDING", "ACCEPTED", "IN_PROGRESS", "COMPLETED"].includes(job.myApplication?.status || "");
   const isStopped = job.status === "PAUSED";
   const isFilled = job.status === "FILLED" || remainingWorkers === 0;
+  const isCompletedJob = job.status?.toUpperCase() === "COMPLETED" ||
+    (totalWorkers > 0 && Number(job.completedCount || 0) >= totalWorkers);
   const isClosed = ["CANCELLED", "COMPLETED", "DELETED", "EXPIRED"].includes(job.status);
   const isUnavailable = isStopped || isFilled || isClosed;
   const isOnline = Boolean(
@@ -697,13 +750,21 @@ export default function JobDetailScreen() {
     ["ACCEPTED", "IN_PROGRESS"].includes(job.myApplication?.status || "") && hasDestination;
 
   const overviewDetails = getJobOverviewDetails(job.details);
+  const glanceTileWidth = getGridItemWidth(factsGridWidth, 156, 8, 4, 4);
+  const aboutTileWidth = getGridItemWidth(
+    aboutGridWidth,
+    160,
+    9,
+    3,
+    overviewDetails.attributes.length,
+  );
   const approximateDistance = formatApproximateDistance(job.distanceKm);
   const hasProviderRating = typeof job.ownerRating === "number" && job.ownerRating > 0;
   const handleOverviewScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     if (mapZoomAnimated.current || mapTopInScroll.current === null || scrollViewportHeight.current === 0) return;
     const scrollY = event.nativeEvent.contentOffset.y;
     const mapTop = mapTopInScroll.current;
-    const mapBottom = mapTop + 148;
+    const mapBottom = mapTop + mapPreviewHeight;
     const viewportBottom = scrollY + scrollViewportHeight.current;
     if (viewportBottom <= mapTop || scrollY >= mapBottom) return;
 
@@ -729,7 +790,7 @@ export default function JobDetailScreen() {
       />
       <View style={{ height: insets.top, backgroundColor: "transparent" }} />
       <StatusBar style="light" />
-      <PageTransition style={{ flex: 1 }}>
+      <PageTransition skipAnimation={skipMountAnimation} style={{ flex: 1 }}>
         {/* ── 1. CLEAN APP HEADER ── */}
         <View style={styles.topNav}>
           <Pressable
@@ -801,10 +862,10 @@ export default function JobDetailScreen() {
           <View style={styles.introCard}>
             <View style={styles.introTopRow}>
               <Text style={styles.categoryEyebrow} numberOfLines={1}>{categoryLabel}</Text>
-              <View style={[styles.statusPill, isStopped ? styles.statusPillPaused : isFilled || isClosed ? styles.statusPillClosed : styles.statusPillOpen]}>
-                <View style={[styles.statusDot, isStopped ? styles.statusDotPaused : isFilled || isClosed ? styles.statusDotClosed : styles.statusDotOpen]} />
-                <Text style={[styles.statusText, isStopped ? styles.statusTextPaused : isFilled || isClosed ? styles.statusTextClosed : styles.statusTextOpen]}>
-                  {isStopped ? "Paused" : isFilled ? "Filled" : isClosed ? "Closed" : "Open"}
+              <View style={[styles.statusPill, isCompletedJob ? styles.statusPillCompleted : isStopped ? styles.statusPillPaused : isFilled || isClosed ? styles.statusPillClosed : styles.statusPillOpen]}>
+                <View style={[styles.statusDot, isCompletedJob ? styles.statusDotCompleted : isStopped ? styles.statusDotPaused : isFilled || isClosed ? styles.statusDotClosed : styles.statusDotOpen]} />
+                <Text style={[styles.statusText, isCompletedJob ? styles.statusTextCompleted : isStopped ? styles.statusTextPaused : isFilled || isClosed ? styles.statusTextClosed : styles.statusTextOpen]}>
+                  {isCompletedJob ? "Completed" : isStopped ? "Paused" : isFilled ? "Filled" : isClosed ? "Closed" : "Open"}
                 </Text>
               </View>
             </View>
@@ -819,18 +880,25 @@ export default function JobDetailScreen() {
                 accessibilityLabel={`View ${job.ownerName || "provider"}'s profile`}
                 hitSlop={4}
               >
-                <View style={styles.providerAvatar}>
-                  {job.ownerPhotoUrl ? (
-                    <AppImage source={{ uri: job.ownerPhotoUrl }} style={StyleSheet.absoluteFill} contentFit="cover" />
-                  ) : (
-                    <Text style={styles.providerInitial}>{(job.ownerName || "P").trim().charAt(0).toUpperCase()}</Text>
-                  )}
+                <View style={styles.providerAvatarWrap}>
+                  <View style={styles.providerAvatar}>
+                    {job.ownerPhotoUrl ? (
+                      <AppImage source={{ uri: job.ownerPhotoUrl }} style={StyleSheet.absoluteFill} contentFit="cover" />
+                    ) : (
+                      <Text style={styles.providerInitial}>{(job.ownerName || "P").trim().charAt(0).toUpperCase()}</Text>
+                    )}
+                  </View>
+                  {job.ownerVerified ? (
+                    <View style={styles.phoneVerifiedBadge} accessible accessibilityLabel="Phone verified">
+                      <Ionicons name="call" size={9} color="#FFFFFF" />
+                      <View style={styles.phoneVerifiedTick}>
+                        <Ionicons name="checkmark" size={7} color="#FFFFFF" />
+                      </View>
+                    </View>
+                  ) : null}
                 </View>
                 <View style={styles.providerIdentity}>
-                  <View style={styles.providerNameLine}>
-                    <Text style={styles.providerName} numberOfLines={1}>{job.ownerName || "Provider"}</Text>
-                    {job.ownerVerified ? <View style={styles.phoneVerifiedTag}><Ionicons name="checkmark-circle" size={12} color={theme.emeraldPrimary} /><Text style={styles.phoneVerifiedText}>Phone verified</Text></View> : null}
-                  </View>
+                  <Text style={styles.providerName} numberOfLines={1}>{job.ownerName || "Provider"}</Text>
                   <View style={styles.providerRatingLine}>
                     <Ionicons name={hasProviderRating ? "star" : "star-outline"} size={12} color={hasProviderRating ? theme.gold : theme.faint} />
                     <Text style={styles.providerRatingText}>{hasProviderRating ? job.ownerRating!.toFixed(1) : "New provider"}</Text>
@@ -880,44 +948,72 @@ export default function JobDetailScreen() {
           </View>
 
           <View style={styles.overviewSection}>
-            <Text style={styles.sectionTitle}>At a glance</Text>
-            <View style={styles.factsGrid}>
-              <View style={styles.factCell}>
-                <View style={styles.factLabelRow}><Ionicons name="calendar-outline" size={14} color={theme.emeraldPrimary} /><Text style={styles.factLabel}>WHEN</Text></View>
+            <View style={styles.factsSectionHeader}>
+              <View style={styles.factsSectionIcon}>
+                <Ionicons name="grid-outline" size={17} color={theme.emeraldDark} />
+              </View>
+              <View style={styles.factsSectionHeading}>
+                <Text style={styles.sectionTitle}>At a glance</Text>
+                <Text style={styles.factsSectionHint}>The key details for this job</Text>
+              </View>
+              <View style={styles.factsCountPill}>
+                <Text style={styles.factsCountText}>4 DETAILS</Text>
+              </View>
+            </View>
+            <View
+              style={styles.factsGrid}
+              onLayout={(event) => {
+                const width = event.nativeEvent.layout.width;
+                setFactsGridWidth((current) => Math.abs(current - width) > 1 ? width : current);
+              }}
+            >
+              <View style={[styles.factCell, glanceTileWidth ? { width: glanceTileWidth } : null]}>
+                <View style={styles.factLabelRow}><View style={styles.factIconTile}><Ionicons name="calendar-outline" size={15} color={theme.emeraldDark} /></View><Text style={styles.factLabel}>WHEN</Text></View>
                 <Text style={styles.factValue}>{startDateDetails.fullDate}</Text>
-                <Text style={styles.factSubValue}>{startClock}{endClock ? ` – ${endClock}` : ""}</Text>
+                  <View style={styles.whenTimePill}>
+                    <Ionicons name="time-outline" size={13} color={theme.emeraldDark} />
+                    <Text style={styles.whenTimeText}>{startClock}{endClock ? ` – ${endClock}` : ""}</Text>
+                  </View>
                 {isMultiDay && endDateDetails ? <Text style={styles.factSubValue}>Until {endDateDetails.fullDate}</Text> : null}
               </View>
-              <View style={styles.factCell}>
-                <View style={styles.factLabelRow}><Ionicons name="people-outline" size={14} color={theme.emeraldPrimary} /><Text style={styles.factLabel}>MEMBERS NEEDED</Text></View>
-                <Text style={styles.factValue}>{acceptedWorkers} of {totalWorkers} accepted</Text>
+              <View style={[styles.factCell, glanceTileWidth ? { width: glanceTileWidth } : null]}>
+                <View style={styles.factLabelRow}><View style={styles.factIconTile}><Ionicons name="people-outline" size={15} color={theme.emeraldDark} /></View><Text style={styles.factLabel}>MEMBERS NEEDED</Text></View>
+                <View style={styles.memberCountRow}>
+                  <Text style={styles.factValue}>{acceptedWorkers} of {totalWorkers}</Text>
+                  <Text style={styles.memberAcceptedLabel}>accepted</Text>
+                </View>
+                <View style={styles.memberProgressTrack}>
+                  <View style={[styles.memberProgressFill, { width: `${memberProgressPercent}%` }]} />
+                </View>
                 <Text style={styles.factSubValue}>{remainingWorkers > 0 ? `${remainingWorkers} ${remainingWorkers === 1 ? "spot" : "spots"} remaining` : "All spots filled"}</Text>
               </View>
-              <View style={styles.factCell}>
-                <View style={styles.factLabelRow}><Ionicons name="sparkles-outline" size={14} color={theme.emeraldPrimary} /><Text style={styles.factLabel}>EXPERIENCE</Text></View>
+              <View style={[styles.factCell, glanceTileWidth ? { width: glanceTileWidth } : null]}>
+                <View style={styles.factLabelRow}><View style={styles.factIconTile}><Ionicons name="sparkles-outline" size={15} color={theme.emeraldDark} /></View><Text style={styles.factLabel}>EXPERIENCE</Text></View>
                 <Text style={styles.factValue}>{matchedExp.label}</Text>
-                <Text style={styles.factSubValue}>{matchedExp.badge}</Text>
               </View>
-              <View style={styles.factCell}>
-                <View style={styles.factLabelRow}><Ionicons name={isOnline ? "laptop-outline" : "business-outline"} size={14} color={theme.emeraldPrimary} /><Text style={styles.factLabel}>WORK TYPE</Text></View>
+              <View style={[styles.factCell, glanceTileWidth ? { width: glanceTileWidth } : null]}>
+                <View style={styles.factLabelRow}><View style={styles.factIconTile}><Ionicons name={isOnline ? "laptop-outline" : "business-outline"} size={15} color={theme.emeraldDark} /></View><Text style={styles.factLabel}>WORK TYPE</Text></View>
                 <Text style={styles.factValue}>{workModeLabel}</Text>
-                <Text style={styles.factSubValue}>{isOnline ? "No commute" : "In person"}</Text>
               </View>
             </View>
           </View>
 
           <View style={styles.overviewSection}>
             <View style={styles.sectionHeadingRow}>
-              <Text style={styles.sectionTitle}>Location</Text>
+              <View style={styles.locationHeadingCopy}>
+                <Text style={styles.sectionTitle}>Location</Text>
+                <Text style={styles.locationHeadingHint}>{isOnline ? "Work from anywhere" : "Work area and meeting point"}</Text>
+              </View>
               <View style={styles.locationPrivacyBadge}>
                 <Ionicons name={isOnline ? "globe-outline" : canViewExactLocation ? "lock-open-outline" : "lock-closed-outline"} size={12} color={theme.emeraldDark} />
                 <Text style={styles.locationPrivacyBadgeText}>{isOnline ? "Online" : canViewExactLocation ? "Shared with you" : "Private until accepted"}</Text>
               </View>
             </View>
+            <View style={styles.locationExperienceCard}>
             {!isOnline ? (
               <View
                 ref={mapFrameRef}
-                style={styles.areaMapFrame}
+                style={[styles.areaMapFrame, { height: mapPreviewHeight }]}
                 onLayout={() => {
                   mapFrameRef.current?.measureLayout(
                     scrollViewRef.current as any,
@@ -943,11 +1039,7 @@ export default function JobDetailScreen() {
                       },
                     })}
                     <View pointerEvents="none" style={styles.webMapAreaHighlight}>
-                      <View style={styles.webMapAreaRing} />
-                      <View style={styles.webMapAreaName}>
-                        <Ionicons name="map-outline" size={13} color={theme.emeraldDark} />
-                        <Text style={styles.webMapAreaNameText} numberOfLines={1}>{job.area || "Work area"}</Text>
-                      </View>
+                      <View style={[styles.webMapAreaRing, { width: mapPreviewCircleSize, height: mapPreviewCircleSize, borderRadius: mapPreviewCircleSize / 2 }]} />
                     </View>
                   </>
                 ) : Platform.OS !== "web" && hasMapCenter ? (
@@ -957,7 +1049,8 @@ export default function JobDetailScreen() {
                     latitude={mapLatitude!}
                     longitude={mapLongitude!}
                     locality={job.area || "Work area"}
-                    radiusKm={2.8}
+                    radiusKm={APPROXIMATE_RADIUS_KM}
+                    fitRadiusToView
                     interactive={false}
                     style={StyleSheet.absoluteFill}
                   />
@@ -972,13 +1065,9 @@ export default function JobDetailScreen() {
                 )}
                 {showMapLoadingSkeleton ? (
                   <View pointerEvents="none" style={styles.mapLoadingOverlay}>
-                    <Skeleton width="100%" height={148} borderRadius={16} />
+                    <Skeleton width="100%" height={mapPreviewHeight} borderRadius={16} />
                   </View>
                 ) : null}
-                <View style={styles.mapPrivacyPill}>
-                  <Ionicons name="shield-checkmark" size={12} color={theme.emeraldDark} />
-                  <Text style={styles.mapPrivacyPillText}>Approximate area · no pin</Text>
-                </View>
                 {hasMapCenter ? (
                   <Pressable
                     style={styles.mapExpandButton}
@@ -1007,8 +1096,11 @@ export default function JobDetailScreen() {
                   </>
                 ) : (
                   <>
-                    <Text style={styles.locationSupportingText}>{approximateDistance || "Approximate area shared before acceptance"}</Text>
-                    <Text style={styles.locationPrivacyText}>The exact meeting point is shared if your application is accepted.</Text>
+                    <View style={styles.approximateAreaBadge}>
+                      <Ionicons name="shield-checkmark-outline" size={12} color={theme.emeraldDark} />
+                      <Text style={styles.approximateAreaBadgeText}>Approximate area shared before acceptance</Text>
+                    </View>
+                    <Text style={styles.locationPrivacyText}>Exact meeting point shared after acceptance.</Text>
                   </>
                 )}
               </View>
@@ -1020,6 +1112,7 @@ export default function JobDetailScreen() {
                 <Ionicons name="arrow-up-right-box" size={14} color="#FFFFFF" />
               </Pressable>
             ) : null}
+            </View>
           </View>
 
           {overviewDetails.description || overviewDetails.attributes.length ? (
@@ -1053,12 +1146,19 @@ export default function JobDetailScreen() {
                       <Ionicons name="sparkles" size={13} color={theme.emeraldDark} />
                       <Text style={styles.aboutBlockHeaderText}>ROLE REQUIREMENTS</Text>
                     </View>
-                    <View style={styles.aboutDetailsGrid}>
+                    <View
+                      style={styles.aboutDetailsGrid}
+                      onLayout={(event) => {
+                        const width = event.nativeEvent.layout.width;
+                        setAboutGridWidth((current) => Math.abs(current - width) > 1 ? width : current);
+                      }}
+                    >
                       {overviewDetails.attributes.map((item) => (
                         <View
                           key={`${item.label}-${item.value}`}
                           style={[
                             styles.aboutDetailTile,
+                            aboutTileWidth ? { width: aboutTileWidth } : null,
                             overviewDetails.attributes.length === 1 && styles.aboutDetailTileWide,
                           ]}
                         >
@@ -1066,8 +1166,8 @@ export default function JobDetailScreen() {
                             <Ionicons name={getRequirementIcon(item.label)} size={15} color={theme.emeraldDark} />
                           </View>
                           <View style={styles.aboutTileContent}>
-                            <Text style={styles.requirementLabel} numberOfLines={1}>{item.label}</Text>
-                            <Text style={styles.requirementValue} numberOfLines={2}>{item.value}</Text>
+                            <Text style={styles.requirementLabel}>{item.label}</Text>
+                            <Text style={styles.requirementValue}>{item.value}</Text>
                           </View>
                         </View>
                       ))}
@@ -1130,13 +1230,13 @@ export default function JobDetailScreen() {
               </Pressable>
 
               <Pressable
-                style={styles.editJobButton}
-                onPress={handleEditJob}
+                style={isCompletedJob ? styles.repostJobButton : styles.editJobButton}
+                onPress={isCompletedJob ? handleRepostJob : handleEditJob}
                 accessibilityRole="button"
-                accessibilityLabel="Edit Job"
+                accessibilityLabel={isCompletedJob ? "Repost Job" : "Edit Job"}
               >
-                <Ionicons name="create-outline" size={16} color={theme.emeraldDark} />
-                <Text style={styles.editJobButtonText}>Edit</Text>
+                <Ionicons name={isCompletedJob ? "duplicate-outline" : "create-outline"} size={16} color={isCompletedJob ? "#FFFFFF" : theme.emeraldDark} />
+                <Text style={isCompletedJob ? styles.repostJobButtonText : styles.editJobButtonText}>{isCompletedJob ? "Repost Job" : "Edit"}</Text>
               </Pressable>
 
               <Pressable
@@ -1251,11 +1351,7 @@ export default function JobDetailScreen() {
                     style: { position: "absolute", inset: 0, width: "100%", height: "100%", border: 0 },
                   })}
                   <View pointerEvents="none" style={styles.webMapAreaHighlight}>
-                    <View style={styles.webMapAreaRing} />
-                    <View style={styles.webMapAreaName}>
-                      <Ionicons name="map-outline" size={13} color={theme.emeraldDark} />
-                      <Text style={styles.webMapAreaNameText} numberOfLines={1}>{job.area || "Work area"}</Text>
-                    </View>
+                    <View style={[styles.webMapAreaRing, { width: fullMapCircleSize, height: fullMapCircleSize, borderRadius: fullMapCircleSize / 2 }]} />
                   </View>
                 </>
               ) : (
@@ -1264,15 +1360,12 @@ export default function JobDetailScreen() {
                   latitude={mapLatitude!}
                   longitude={mapLongitude!}
                   locality={job.area || "Work area"}
-                  radiusKm={2.8}
+                  radiusKm={APPROXIMATE_RADIUS_KM}
+                  fitRadiusToView
                   interactive={true}
                   style={StyleSheet.absoluteFill}
                 />
               )}
-              <View style={styles.fullMapPrivacyPill}>
-                <Ionicons name="shield-checkmark" size={13} color={theme.emeraldDark} />
-                <Text style={styles.mapPrivacyPillText}>Approximate area · no pin</Text>
-              </View>
             </View>
           </SafeAreaView>
         </Modal>
@@ -1480,24 +1573,27 @@ const styles = StyleSheet.create({
   statusPill: { flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 9, paddingVertical: 5, borderRadius: 20 },
   statusPillOpen: { backgroundColor: "#EAF5EE" },
   statusPillPaused: { backgroundColor: theme.goldSoft },
+  statusPillCompleted: { backgroundColor: theme.emeraldSoft },
   statusPillClosed: { backgroundColor: theme.borderSubtle },
   statusDotOpen: { backgroundColor: theme.emeraldPrimary },
   statusDotPaused: { backgroundColor: theme.gold },
+  statusDotCompleted: { backgroundColor: theme.emeraldPrimary },
   statusDotClosed: { backgroundColor: theme.faint },
   statusText: { fontSize: 10.5, fontWeight: "800" },
   statusTextOpen: { color: theme.emeraldDark },
   statusTextPaused: { color: "#9A5E00" },
+  statusTextCompleted: { color: theme.emeraldDark },
   statusTextClosed: { color: theme.slate },
   overviewTitle: { color: theme.ink, fontSize: 22, lineHeight: 27, fontWeight: "800", letterSpacing: -0.55, marginTop: 9 },
   providerRow: { flexDirection: "row", alignItems: "center", gap: 9, marginTop: 11, paddingTop: 10, borderTopWidth: 1, borderTopColor: theme.borderSubtle },
   providerProfileButton: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 9 },
+  providerAvatarWrap: { width: 42, height: 42, position: "relative", flexShrink: 0 },
   providerAvatar: { width: 42, height: 42, borderRadius: 21, overflow: "hidden", alignItems: "center", justifyContent: "center", backgroundColor: "#E6F0E9" },
+  phoneVerifiedBadge: { position: "absolute", right: -3, bottom: -2, width: 19, height: 19, alignItems: "center", justifyContent: "center", borderRadius: 10, backgroundColor: theme.emeraldPrimary, borderWidth: 2, borderColor: "#FFFFFF", elevation: 3 },
+  phoneVerifiedTick: { position: "absolute", right: -4, bottom: -4, width: 10, height: 10, alignItems: "center", justifyContent: "center", borderRadius: 5, backgroundColor: "#075B43", borderWidth: 1, borderColor: "#FFFFFF" },
   providerInitial: { color: theme.emeraldDark, fontSize: 17, fontWeight: "800" },
   providerIdentity: { flex: 1, minWidth: 0, gap: 3 },
-  providerNameLine: { flexDirection: "row", alignItems: "center", gap: 5 },
   providerName: { flexShrink: 1, color: theme.ink, fontSize: 13, fontWeight: "750" as any },
-  phoneVerifiedTag: { flexDirection: "row", alignItems: "center", gap: 3, flexShrink: 0 },
-  phoneVerifiedText: { color: theme.emeraldDark, fontSize: 9.5, fontWeight: "700" },
   providerRatingLine: { flexDirection: "row", alignItems: "center", gap: 4 },
   providerRatingText: { color: theme.slate, fontSize: 11, fontWeight: "700" },
   providerReviewText: { color: theme.muted, fontSize: 10.5, fontWeight: "500" },
@@ -1517,21 +1613,35 @@ const styles = StyleSheet.create({
   overviewSection: { gap: 7 },
   sectionHeadingRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
   sectionTitle: { color: theme.ink, fontSize: 15, fontWeight: "800", letterSpacing: -0.2 },
+  factsSectionHeader: { flexDirection: "row", alignItems: "center", gap: 10, marginBottom: 2 },
+  factsSectionIcon: { width: 36, height: 36, alignItems: "center", justifyContent: "center", borderRadius: 12, backgroundColor: "#E7F3EB", borderWidth: 1, borderColor: "#D8E9DD" },
+  factsSectionHeading: { flex: 1, minWidth: 0, gap: 2 },
+  factsSectionHint: { color: "#708378", fontSize: 10.5, lineHeight: 14, fontWeight: "500" },
+  factsCountPill: { paddingHorizontal: 9, paddingVertical: 6, borderRadius: 11, backgroundColor: "#F0F5F1", borderWidth: 1, borderColor: "#E1EAE4" },
+  factsCountText: { color: "#62776A", fontSize: 8.5, fontWeight: "800", letterSpacing: 0.55 },
   factsGrid: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  factCell: { width: "48%", minHeight: 86, justifyContent: "center", backgroundColor: theme.surface, borderRadius: 14, borderWidth: 1, borderColor: theme.borderLight, paddingHorizontal: 11, paddingVertical: 10 },
-  factLabelRow: { flexDirection: "row", alignItems: "center", gap: 6, marginBottom: 8 },
-  factLabel: { color: theme.muted, fontSize: 9, fontWeight: "800", letterSpacing: 0.6, flexShrink: 1 },
-  factValue: { color: theme.ink, fontSize: 13, lineHeight: 18, fontWeight: "750" as any },
-  factSubValue: { color: theme.slate, fontSize: 11, lineHeight: 16, marginTop: 2 },
-  locationPrivacyBadge: { flexDirection: "row", alignItems: "center", gap: 4, backgroundColor: theme.emeraldSoft, paddingHorizontal: 8, paddingVertical: 5, borderRadius: 20 },
+  factCell: { width: "48%", minWidth: 0, flexShrink: 0, minHeight: 92, justifyContent: "flex-start", backgroundColor: "#FFFFFF", borderRadius: 16, borderWidth: 1, borderColor: "#DFE9E2", paddingHorizontal: 12, paddingVertical: 12, shadowColor: "#103F2D", shadowOffset: { width: 0, height: 3 }, shadowOpacity: 0.045, shadowRadius: 8, elevation: 1 },
+  factLabelRow: { minHeight: 25, flexDirection: "row", alignItems: "center", gap: 7, marginBottom: 8 },
+  factIconTile: { width: 27, height: 27, flexShrink: 0, alignItems: "center", justifyContent: "center", borderRadius: 9, backgroundColor: "#EFF7F1" },
+  factLabel: { color: "#6B8074", fontSize: 9, lineHeight: 12, fontWeight: "800", letterSpacing: 0.65, flexShrink: 1 },
+  factValue: { color: "#10271D", fontSize: 13.5, lineHeight: 18, fontWeight: "800" as any, flexShrink: 1 },
+  factSubValue: { color: "#5D7165", fontSize: 10.5, lineHeight: 15, marginTop: 3, flexShrink: 1 },
+  whenTimePill: { alignSelf: "flex-start", maxWidth: "100%", minHeight: 25, flexDirection: "row", alignItems: "center", gap: 5, marginTop: 6, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 9, backgroundColor: "#EFF7F1", borderWidth: 1, borderColor: "#E1EEE4" },
+  whenTimeText: { flexShrink: 1, color: "#315C45", fontSize: 10.5, lineHeight: 14, fontWeight: "750" as any },
+  memberCountRow: { flexDirection: "row", alignItems: "baseline", gap: 5 },
+  memberAcceptedLabel: { color: "#6B8074", fontSize: 10.5, fontWeight: "600" },
+  memberProgressTrack: { height: 5, overflow: "hidden", marginTop: 8, borderRadius: 3, backgroundColor: "#E7EFE9" },
+  memberProgressFill: { height: "100%", borderRadius: 3, backgroundColor: "#16815E" },
+  locationHeadingCopy: { flex: 1, minWidth: 0, gap: 2 },
+  locationHeadingHint: { color: "#72857A", fontSize: 10.5, lineHeight: 14 },
+  locationPrivacyBadge: { flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0, backgroundColor: theme.emeraldSoft, paddingHorizontal: 8, paddingVertical: 6, borderRadius: 20, borderWidth: 1, borderColor: "#DCEDE1" },
   locationPrivacyBadgeText: { color: theme.emeraldDark, fontSize: 9.5, fontWeight: "700" },
-  areaMapFrame: { height: 148, overflow: "hidden", position: "relative", borderRadius: 15, borderWidth: 1, borderColor: theme.borderLight, backgroundColor: "#E8EFE9" },
+  locationExperienceCard: { gap: 9, padding: 9, borderRadius: 20, backgroundColor: "#FFFFFF", borderWidth: 1, borderColor: "#E1EAE4", shadowColor: "#103F2D", shadowOffset: { width: 0, height: 3 }, shadowOpacity: 0.05, shadowRadius: 9, elevation: 2 },
+  areaMapFrame: { overflow: "hidden", position: "relative", borderRadius: 15, borderWidth: 1, borderColor: "#DCE7DF", backgroundColor: "#E8EFE9" },
   mapLoadingOverlay: { ...StyleSheet.absoluteFillObject, borderRadius: 16, overflow: "hidden" },
   areaMapFallback: { ...StyleSheet.absoluteFillObject, alignItems: "center", justifyContent: "center", gap: 7, backgroundColor: "#EAF1EB" },
   areaMapFallbackText: { color: theme.emeraldDark, fontSize: 12, fontWeight: "700" },
   areaMapFallbackHint: { color: theme.slate, fontSize: 10, fontWeight: "500" },
-  mapPrivacyPill: { position: "absolute", top: 10, left: 10, flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 9, paddingVertical: 6, borderRadius: 18, backgroundColor: "rgba(255,255,255,0.96)", borderWidth: 1, borderColor: "rgba(226,232,240,0.9)" },
-  mapPrivacyPillText: { color: theme.emeraldDark, fontSize: 10, fontWeight: "800" },
   mapExpandButton: { position: "absolute", top: 9, right: 9, width: 34, height: 34, alignItems: "center", justifyContent: "center", borderRadius: 10, backgroundColor: "rgba(255,255,255,0.97)", borderWidth: 1, borderColor: "rgba(226,232,240,0.95)", elevation: 3 },
   fullMapScreen: { flex: 1, backgroundColor: "#F8FAFC" },
   fullMapHeader: { minHeight: 66, flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 16, paddingVertical: 10, backgroundColor: theme.emeraldDark },
@@ -1540,21 +1650,18 @@ const styles = StyleSheet.create({
   fullMapTitle: { color: "#FFFFFF", fontSize: 15, fontWeight: "800" },
   fullMapSubtitle: { color: "rgba(255,255,255,0.72)", fontSize: 10.5, fontWeight: "600" },
   fullMapCanvas: { flex: 1, position: "relative", overflow: "hidden", backgroundColor: "#E8EFE9" },
-  fullMapPrivacyPill: { position: "absolute", top: 14, left: 14, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10, paddingVertical: 7, borderRadius: 18, backgroundColor: "rgba(255,255,255,0.97)", borderWidth: 1, borderColor: "rgba(226,232,240,0.9)", elevation: 3 },
   webMapAreaHighlight: { ...StyleSheet.absoluteFillObject, alignItems: "center", justifyContent: "center" },
   webMapAreaRing: { position: "absolute", width: 108, height: 108, borderRadius: 54, borderWidth: 2, borderColor: "rgba(4,120,87,0.8)", backgroundColor: "rgba(16,185,129,0.12)" },
-  webMapAreaName: { maxWidth: "78%", flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5, paddingHorizontal: 10, paddingVertical: 7, borderRadius: 10, backgroundColor: "rgba(255,255,255,0.97)", borderWidth: 1, borderColor: "rgba(4,120,87,0.28)", elevation: 3, shadowColor: "#0F172A", shadowOpacity: 0.14, shadowRadius: 6, shadowOffset: { width: 0, height: 2 } },
-  webMapAreaNameText: { flexShrink: 1, color: theme.emeraldDark, fontSize: 11, fontWeight: "800" },
-  nativeMapAreaName: { maxWidth: 190, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5, paddingHorizontal: 10, paddingVertical: 7, borderRadius: 10, backgroundColor: "rgba(255,255,255,0.97)", borderWidth: 1, borderColor: "rgba(4,120,87,0.32)", elevation: 4 },
-  nativeMapAreaNameText: { flexShrink: 1, color: theme.emeraldDark, fontSize: 11, fontWeight: "800" },
-  locationCard: { flexDirection: "row", alignItems: "flex-start", gap: 10, backgroundColor: theme.surface, borderWidth: 1, borderColor: theme.borderLight, borderRadius: 14, padding: 12 },
-  locationPin: { width: 32, height: 32, alignItems: "center", justifyContent: "center", borderRadius: 11, backgroundColor: theme.emeraldSoft },
+  locationCard: { flexDirection: "row", alignItems: "flex-start", gap: 10, backgroundColor: "#F7FAF8", borderWidth: 1, borderColor: "#E6EEE8", borderRadius: 15, padding: 12 },
+  locationPin: { width: 34, height: 34, alignItems: "center", justifyContent: "center", borderRadius: 12, backgroundColor: "#E7F3EB", borderWidth: 1, borderColor: "#D8E9DD" },
   locationCopy: { flex: 1, minWidth: 0, gap: 3 },
-  locationArea: { color: theme.ink, fontSize: 13, fontWeight: "800" },
-  locationAddress: { color: theme.slate, fontSize: 12, lineHeight: 17 },
+  locationArea: { color: theme.ink, fontSize: 13.5, lineHeight: 18, fontWeight: "800", flexShrink: 1 },
+  locationAddress: { color: theme.slate, fontSize: 11.5, lineHeight: 16, flexShrink: 1 },
   locationSupportingText: { color: theme.muted, fontSize: 11, lineHeight: 16 },
-  locationPrivacyText: { color: theme.emeraldDark, fontSize: 11, lineHeight: 16, fontWeight: "600", marginTop: 3 },
-  directionsButton: { minHeight: 44, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, paddingHorizontal: 14, borderRadius: 13, backgroundColor: theme.emeraldDark },
+  approximateAreaBadge: { alignSelf: "flex-start", maxWidth: "100%", flexDirection: "row", alignItems: "center", gap: 5, marginTop: 2, paddingHorizontal: 8, paddingVertical: 5, borderRadius: 10, backgroundColor: "#EAF5EE", borderWidth: 1, borderColor: "#D9EBDD" },
+  approximateAreaBadgeText: { flexShrink: 1, color: theme.emeraldDark, fontSize: 9.5, lineHeight: 13, fontWeight: "700" },
+  locationPrivacyText: { color: "#60786A", fontSize: 10.5, lineHeight: 15, fontWeight: "600", marginTop: 1 },
+  directionsButton: { minHeight: 44, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, paddingHorizontal: 14, borderRadius: 14, backgroundColor: theme.emeraldDark },
   directionsButtonText: { color: "#FFFFFF", fontSize: 13, fontWeight: "800" },
   aboutHeadingRow: {
     flexDirection: "row",
@@ -1621,23 +1728,26 @@ const styles = StyleSheet.create({
   aboutDetailsGrid: {
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: 10,
+    gap: 9,
   },
   aboutDetailTile: {
     width: "48%",
-    minHeight: 64,
+    minWidth: 0,
+    flexShrink: 0,
+    minHeight: 68,
     flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderRadius: 14,
-    backgroundColor: "#F7FAF8",
+    alignItems: "flex-start",
+    gap: 9,
+    paddingHorizontal: 11,
+    paddingVertical: 11,
+    borderRadius: 15,
+    backgroundColor: "#F8FBF9",
     borderWidth: 1,
-    borderColor: "#E5EEE8",
+    borderColor: "#E2ECE5",
   },
   aboutDetailTileWide: {
     width: "100%",
+    flexBasis: "100%",
   },
   aboutTileIconRing: {
     width: 32,
@@ -1653,21 +1763,24 @@ const styles = StyleSheet.create({
   aboutTileContent: {
     flex: 1,
     minWidth: 0,
-    justifyContent: "center",
+    justifyContent: "flex-start",
   },
   requirementLabel: {
     color: "#6B7D73",
     fontSize: 9.5,
+    lineHeight: 13,
     fontWeight: "700",
     letterSpacing: 0.4,
     textTransform: "uppercase",
     marginBottom: 2,
+    flexShrink: 1,
   },
   requirementValue: {
     color: "#0F291E",
-    fontSize: 13,
-    lineHeight: 18,
+    fontSize: 12.5,
+    lineHeight: 17,
     fontWeight: "800",
+    flexShrink: 1,
   },
   aboutDivider: {
     height: 1,
@@ -2440,6 +2553,23 @@ const styles = StyleSheet.create({
     fontSize: 13.5,
     fontWeight: "800",
     color: theme.emeraldDark,
+  },
+  repostJobButton: {
+    flex: 1.15,
+    height: 46,
+    borderRadius: 11,
+    backgroundColor: theme.emeraldPrimary,
+    borderWidth: 1,
+    borderColor: theme.emeraldPrimary,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+  },
+  repostJobButtonText: {
+    fontSize: 13.5,
+    fontWeight: "800",
+    color: "#FFFFFF",
   },
   deleteJobOwnerBtn: {
     width: 46,

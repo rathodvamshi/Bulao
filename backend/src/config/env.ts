@@ -1,4 +1,5 @@
 export interface Env {
+  BUILD_REVISION?: string;
   DB: D1Database;
   AUTH_COORDINATOR: DurableObjectNamespace;
   AUTH_EVENTS: Queue<import("../modules/auth/audit").AuthEvent>;
