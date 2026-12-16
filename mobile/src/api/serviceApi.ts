@@ -2,7 +2,7 @@ import { tenDigitPhone, type Location } from "@bulao/domain";
 import type { QueryClient } from "@tanstack/react-query";
 import type { ServiceItem } from "../features/profile/types";
 import { api, type ApiRequestOptions } from "./client";
-import { invalidateMarketplaceQueries } from "./queryConfig";
+import { invalidateServiceDomainQueries } from "./queryConfig";
 
 export { tenDigitPhone };
 
@@ -93,5 +93,5 @@ export const serviceApi = {
 };
 
 export async function invalidateServiceQueries(client: QueryClient) {
-  await invalidateMarketplaceQueries(client);
+  await invalidateServiceDomainQueries(client);
 }

@@ -1248,6 +1248,7 @@ export default function FindWork() {
     if (job.myApplication || applyingJobIds.current.has(job.id)) return;
     applyingJobIds.current.add(job.id);
     const originalApplication = job.myApplication;
+    void queryClient.cancelQueries({ queryKey: ["jobs-nearby", scopeId] });
     patchNearbyJobCache(job.id, (j) => ({
       ...j,
       myApplication: { id: `optimistic-${job.id}`, status: "PENDING" },

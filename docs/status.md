@@ -74,3 +74,11 @@ The authorized database-free validation is complete: 77 tests passed, 0 failed, 
   - **Session Change During Backoff**: Cancelled pending GET retry backoff if `getAuthToken()` changes during `sleepWithSignal`, and reset `lastHandledExpiredToken` when auth token clears.
   - **Diagnostics Privacy & Retry Ownership**: Redacted phone numbers (`:phone`) and resource/prefixed IDs (`:id`) in `normalizeDiagnosticPath`, excluded deduped hits from `statusCategories`, and removed remaining screen-level `retry:` overrides in `jobs/[id].tsx` and `requests/[id].tsx`.
   - **Verified**: `pnpm typecheck`, `pnpm safeguards:check`, and `pnpm --filter @bulao/backend test` (28 files / 264 tests, including 16 tests in `backend/tests/api-client-networking.unit.test.ts`).
+
+## Step 2C — React Query Caching & Invalidation Optimization — 2026-12-16
+- **Fixed / Optimized**:
+  - `mobile/src/api/queryConfig.ts`, `mobile/src/api/jobLifecycleCache.ts`, `mobile/src/api/serviceApi.ts`: Split the broad 42-key `invalidateMarketplaceQueries` into domain-scoped invalidators (`invalidateJobQueries`, `invalidateServiceDomainQueries`, `invalidateReviewQueries`) so job mutations no longer invalidate service/me caches and service mutations no longer invalidate job/me caches.
+  - `mobile/src/api/queryConfig.ts`: Fixed `prefetchServiceSearch` key mismatch (`["service-search-raw", ...]` -> `queryKeys.serviceSearch(locKey, "")`) so `mobile/app/service-search.tsx` hits the prefetched cache.
+  - `mobile/app/(tabs)/profile.tsx`: Added `stale: true` to `queryKeys.profiles(resolvedScopeId, role)` in `useFocusEffect` to eliminate unconditional refetching on every Profile tab focus.
+  - `mobile/app/find-work.tsx`: Added `queryClient.cancelQueries({ queryKey: ["jobs-nearby", scopeId] })` before the optimistic `myApplication` patch in `handleApplyJob` so concurrent reads cannot clobber optimistic state.
+- **Verified**: `pnpm typecheck`, `pnpm safeguards:check`, and `pnpm --filter @bulao/backend test` (28 files / 267 tests, including 8 tests in `backend/tests/query-caching.unit.test.ts`).

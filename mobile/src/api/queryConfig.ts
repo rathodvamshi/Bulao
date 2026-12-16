@@ -353,10 +353,10 @@ export function prefetchServiceSearch(
   if (!location) return;
   const locKey = normalizeLocationKey(location);
   void client.prefetchQuery({
-    queryKey: ["service-search-raw", locKey, ""],
+    queryKey: queryKeys.serviceSearch(locKey, ""),
     queryFn: () =>
-      api<{ items: ServiceSearchItem[] }>(
-        `/services?latitude=${location.latitude}&longitude=${location.longitude}&radiusKm=50`,
+      api<{ items: ServiceSearchItem[]; nextCursor: number | null }>(
+        `/services?latitude=${location.latitude}&longitude=${location.longitude}&radiusKm=50&cursor=0`,
       ),
     staleTime: CACHE_TIERS.feed.staleTime,
   });
@@ -410,7 +410,7 @@ export function prefetchProfile(
   }
 }
 
-const MARKETPLACE_INVALIDATION_KEYS = new Set([
+const JOB_INVALIDATION_KEYS = new Set([
   "provider-recent-jobs",
   "provider-job-history",
   "provider-stats",
@@ -435,8 +435,21 @@ const MARKETPLACE_INVALIDATION_KEYS = new Set([
   "applications",
   "profiles",
   "profile",
+  "reviews",
+]);
+
+const SERVICE_INVALIDATION_KEYS = new Set([
+  "notifications",
+  "activity",
+  "activity-interactions",
+  "interaction",
+  "interactions",
+  "connection",
+  "received-rating",
+  "nearby",
+  "profiles",
+  "profile",
   "profile-services",
-  "me",
   "reviews",
   "my-services",
   "myServices",
@@ -454,7 +467,46 @@ const MARKETPLACE_INVALIDATION_KEYS = new Set([
   "service-reviews",
 ]);
 
-/** Single source of truth for React Query invalidation after job/service/review mutations. */
+const REVIEW_INVALIDATION_KEYS = new Set([
+  "activity",
+  "received-rating",
+  "reviews",
+  "service-reviews",
+  "profiles",
+  "profile",
+  "service-detail",
+  "provider-stats",
+  "service-provider-stats",
+]);
+
+const MARKETPLACE_INVALIDATION_KEYS = new Set([
+  ...JOB_INVALIDATION_KEYS,
+  ...SERVICE_INVALIDATION_KEYS,
+  "me",
+]);
+
+/** Targeted invalidation for job & job-application lifecycle mutations. */
+export async function invalidateJobQueries(client: QueryClient) {
+  await client.invalidateQueries({
+    predicate: ({ queryKey }) => JOB_INVALIDATION_KEYS.has(String(queryKey[0])),
+  });
+}
+
+/** Targeted invalidation for service listing & service-request lifecycle mutations. */
+export async function invalidateServiceDomainQueries(client: QueryClient) {
+  await client.invalidateQueries({
+    predicate: ({ queryKey }) => SERVICE_INVALIDATION_KEYS.has(String(queryKey[0])),
+  });
+}
+
+/** Targeted invalidation for ratings and review mutations. */
+export async function invalidateReviewQueries(client: QueryClient) {
+  await client.invalidateQueries({
+    predicate: ({ queryKey }) => REVIEW_INVALIDATION_KEYS.has(String(queryKey[0])),
+  });
+}
+
+/** Combined marketplace invalidation for cross-domain mutations. */
 export async function invalidateMarketplaceQueries(client: QueryClient) {
   await client.invalidateQueries({
     predicate: ({ queryKey }) => MARKETPLACE_INVALIDATION_KEYS.has(String(queryKey[0])),

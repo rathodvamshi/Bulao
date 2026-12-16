@@ -144,7 +144,7 @@ export default function Profile() {
       setTabBarHidden(false);
       const tasks: Promise<unknown>[] = [
         client.refetchQueries({ queryKey: queryKeys.me(resolvedScopeId), stale: true }),
-        client.refetchQueries({ queryKey: queryKeys.profiles(resolvedScopeId, role) }),
+        client.refetchQueries({ queryKey: queryKeys.profiles(resolvedScopeId, role), stale: true }),
         client.refetchQueries({ queryKey: queryKeys.myServices(resolvedScopeId), stale: true }),
       ];
       if (role === "provider") {

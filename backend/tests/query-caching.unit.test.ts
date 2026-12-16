@@ -19,13 +19,17 @@ vi.mock("../../mobile/src/api/notifications", () => ({
   getNotificationInbox: vi.fn(),
 }));
 
+import { QueryClient } from "../../mobile/node_modules/@tanstack/react-query";
 import {
   CACHE_TIERS,
+  invalidateReviewQueries,
   normalizeLocationKey,
+  prefetchServiceSearch,
   queryKeys,
   queryScopeId,
   shouldShowSkeleton,
 } from "../../mobile/src/api/queryConfig";
+import { api } from "../../mobile/src/api/client";
 import { invalidateJobLifecycleQueries } from "../../mobile/src/api/jobLifecycleCache";
 import { invalidateServiceQueries } from "../../mobile/src/api/serviceApi";
 
@@ -176,5 +180,85 @@ describe("mobile query caching & SWR architecture", () => {
     );
     expect(serviceDashboardText).not.toContain("service-recent-data");
     expect(serviceDashboardText).toContain("queryKeys.serviceDashboardRecent");
+  });
+
+  it("isolates job, service, and review invalidations so unrelated domains stay fresh", async () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { staleTime: CACHE_TIERS.user.staleTime, retry: false } },
+    });
+
+    const jobKey = queryKeys.nearbyJobs("u1", "17.3850,78.4867", 5, null, "");
+    const serviceKey = queryKeys.myServices("u1");
+    const meKey = queryKeys.me("u1");
+    const ratingKey = queryKeys.receivedRating("int-1");
+
+    qc.setQueryData(jobKey, { pages: [], pageParams: [] });
+    qc.setQueryData(serviceKey, []);
+    qc.setQueryData(meKey, { id: "u1" });
+    qc.setQueryData(ratingKey, { stars: 5 });
+
+    await invalidateJobLifecycleQueries(qc);
+    expect(qc.getQueryState(jobKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(serviceKey)?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(meKey)?.isInvalidated).toBe(false);
+
+    // Reset jobKey freshness, then run service invalidation
+    qc.setQueryData(jobKey, { pages: [], pageParams: [] });
+    await invalidateServiceQueries(qc);
+    expect(qc.getQueryState(serviceKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(jobKey)?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(meKey)?.isInvalidated).toBe(false);
+
+    // Review invalidation targets ratings/profiles without invalidating nearby jobs or me
+    qc.setQueryData(jobKey, { pages: [], pageParams: [] });
+    await invalidateReviewQueries(qc);
+    expect(qc.getQueryState(ratingKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(jobKey)?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(meKey)?.isInvalidated).toBe(false);
+    qc.clear();
+  });
+
+  it("serves fresh cached queries with 0 extra fetches and hits prefetched service search cache", async () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { staleTime: CACHE_TIERS.feed.staleTime, retry: false } },
+    });
+
+    const fetchSpy = vi.fn(async () => ({ id: "u1", name: "Asha" }));
+    const key = queryKeys.profiles("u1", "provider");
+
+    // 1 initial fetch + 4 stale-guarded focus refetches -> 1 total network call
+    await qc.fetchQuery({ queryKey: key, queryFn: fetchSpy, staleTime: CACHE_TIERS.user.staleTime });
+    for (let i = 0; i < 4; i++) {
+      await qc.refetchQueries({ queryKey: key, stale: true });
+    }
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // prefetchServiceSearch warms the exact queryKeys.serviceSearch key used by service-search.tsx
+    const apiMock = vi.mocked(api);
+    apiMock.mockResolvedValueOnce({ items: [{ id: "svc-1" }], nextCursor: null } as any);
+    prefetchServiceSearch(qc, { latitude: 17.385, longitude: 78.4867 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const searchKey = queryKeys.serviceSearch(normalizeLocationKey({ latitude: 17.385, longitude: 78.4867 }), "");
+    const searchFetcher = vi.fn(async () => ({ items: [], nextCursor: null }));
+    const cached = await qc.fetchQuery({
+      queryKey: searchKey,
+      queryFn: searchFetcher,
+      staleTime: CACHE_TIERS.feed.staleTime,
+    });
+    expect((cached as any).items).toHaveLength(1);
+    expect(searchFetcher).not.toHaveBeenCalled();
+    qc.clear();
+  });
+
+  it("isolates caches across account switches when QueryClient is cancelled and cleared", async () => {
+    const qc = new QueryClient();
+    qc.setQueryData(queryKeys.me("user-A"), { id: "user-A", name: "Alice" });
+    expect(qc.getQueryData(queryKeys.me("user-B"))).toBeUndefined();
+
+    await qc.cancelQueries();
+    qc.clear();
+    expect(qc.getQueryData(queryKeys.me("user-A"))).toBeUndefined();
   });
 });
