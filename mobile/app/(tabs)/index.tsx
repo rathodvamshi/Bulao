@@ -62,7 +62,7 @@ export default function Home() {
       } else if (title === 'hire') {
         prefetchProviderHome(queryClient, { userId, token });
       } else if (title === 'findService') {
-        prefetchServiceSearch(queryClient, location);
+        prefetchServiceSearch(queryClient, location, { userId, token });
       }
     },
     [location, queryClient, token, userId],

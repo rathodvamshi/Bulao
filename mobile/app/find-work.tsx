@@ -1247,23 +1247,35 @@ export default function FindWork() {
   const handleApplyJob = async (job: Job) => {
     if (job.myApplication || applyingJobIds.current.has(job.id)) return;
     applyingJobIds.current.add(job.id);
+    const expectedScope = scopeId;
+    const expectedUserId = userId ?? null;
     const originalApplication = job.myApplication;
-    void queryClient.cancelQueries({ queryKey: ["jobs-nearby", scopeId] });
+    await queryClient.cancelQueries({ queryKey: ["jobs-nearby", expectedScope] });
     patchNearbyJobCache(job.id, (j) => ({
       ...j,
       myApplication: { id: `optimistic-${job.id}`, status: "PENDING" },
     }));
     try {
-      await api(`/jobs/${job.id}/apply`, {});
+      const created = await api<{ id?: string; status?: string; application?: { id: string; status: string } }>(
+        `/jobs/${job.id}/apply`,
+        {},
+      );
+      if (useLocation.getState().activeUserId !== expectedUserId) return;
+      const serverApp = created?.application ?? (created?.id ? { id: created.id, status: created.status || "PENDING" } : null);
+      if (serverApp) {
+        patchNearbyJobCache(job.id, (j) => ({ ...j, myApplication: serverApp }));
+      }
       void invalidateJobLifecycleQueries(queryClient);
       showToast("Application sent successfully");
     } catch (err: any) {
-      // Revert if API failed
-      patchNearbyJobCache(job.id, (j) =>
-        j.myApplication?.id === `optimistic-${job.id}`
-          ? { ...j, myApplication: originalApplication }
-          : j,
-      );
+      // Revert only if still on the same account and optimistic marker is intact
+      if (useLocation.getState().activeUserId === expectedUserId) {
+        patchNearbyJobCache(job.id, (j) =>
+          j.myApplication?.id === `optimistic-${job.id}`
+            ? { ...j, myApplication: originalApplication }
+            : j,
+        );
+      }
       throw new Error(err?.message || "Failed to submit application.");
     } finally {
       applyingJobIds.current.delete(job.id);

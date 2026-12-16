@@ -3,6 +3,7 @@ import { View } from "react-native";
 import { router, useLocalSearchParams } from "expo-router";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../src/api/client";
+import { invalidateReviewQueries } from "../src/api/queryConfig";
 import {
   Screen,
   Copy,
@@ -21,8 +22,7 @@ export default function Review() {
   const review = useMutation({
     mutationFn: () => api("/reviews", { interactionId: id, stars, body }),
     onSuccess: () => {
-      void client.invalidateQueries({ queryKey: ["activity"] });
-      void client.invalidateQueries({ queryKey: ["received-rating", id] });
+      void invalidateReviewQueries(client);
     },
   });
   return (

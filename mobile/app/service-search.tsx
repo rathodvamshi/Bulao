@@ -30,6 +30,7 @@ import {
   CACHE_TIERS,
   normalizeLocationKey,
   queryKeys,
+  queryScopeId,
   shouldShowSkeleton,
 } from "../src/api/queryConfig";
 import { useLocation } from "../src/store/location";
@@ -175,7 +176,8 @@ export default function ServiceSearchScreen() {
   const searchInputRef = useRef<TextInput>(null);
 
   const insets = useSafeAreaInsets();
-  const { session } = useAuth();
+  const { session, user } = useAuth();
+  const scopeId = queryScopeId(user?.id || session?.userId, session?.token);
   const location = useLocation((state) => state.location);
   const { hint, opacity } = useRotatingSearchHint(location?.area);
 
@@ -214,17 +216,25 @@ export default function ServiceSearchScreen() {
 
   // Live Database Fetch for Services (Zero Seed Defaults or Fake Data)
   const servicesDbQuery = useQuery({
-    queryKey: queryKeys.serviceSearch(locKey, debouncedQuery),
-    queryFn: async () => {
+    queryKey: queryKeys.serviceSearch(locKey, debouncedQuery, scopeId),
+    queryFn: async ({ signal }) => {
       const queryParams = new URLSearchParams();
-      if (!location) return [];
+      if (!location) return { items: [] as Array<any> };
       queryParams.set("latitude", String(location.latitude));
       queryParams.set("longitude", String(location.longitude));
       queryParams.set("radiusKm", "50");
       if (debouncedQuery) {
         queryParams.set("q", debouncedQuery);
       }
-      const res = await api<{ items?: Array<any> }>(`/services?${queryParams.toString()}`);
+      return api<{ items?: Array<any> }>(
+        `/services?${queryParams.toString()}`,
+        undefined,
+        "GET",
+        undefined,
+        { signal },
+      );
+    },
+    select: (res) => {
       const dbItems = res?.items || [];
       return dbItems.map((s: any) => {
           const categoryText = String(s.category || s.categoryName || "");

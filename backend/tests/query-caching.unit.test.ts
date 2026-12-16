@@ -64,7 +64,10 @@ describe("mobile query caching & SWR architecture", () => {
 
   it("normalizes user scopes and coordinates to prevent redundant cache misses", () => {
     expect(queryScopeId("user-42", "tok-abc")).toBe("user-42");
-    expect(queryScopeId(null, "tok-abc")).toBe("tok-abc");
+    const hashedScope = queryScopeId(null, "secret-session-token-123");
+    expect(hashedScope).toMatch(/^session:[0-9a-f]{8}$/);
+    expect(hashedScope).not.toContain("secret-session-token-123");
+    expect(queryScopeId(null, "secret-session-token-456")).not.toBe(hashedScope);
     expect(queryScopeId(null, null)).toBe("anon");
 
     expect(normalizeLocationKey(null)).toBe("none");
@@ -234,22 +237,95 @@ describe("mobile query caching & SWR architecture", () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
 
     // prefetchServiceSearch warms the exact queryKeys.serviceSearch key used by service-search.tsx
+    // and isolates authenticated vs public scopes
     const apiMock = vi.mocked(api);
-    apiMock.mockResolvedValueOnce({ items: [{ id: "svc-1" }], nextCursor: null } as any);
-    prefetchServiceSearch(qc, { latitude: 17.385, longitude: 78.4867 });
+    apiMock.mockResolvedValueOnce({ items: [{ id: "svc-1", phoneVisible: true }] } as any);
+    const loc = { latitude: 17.385, longitude: 78.4867 };
+    prefetchServiceSearch(qc, loc, { userId: "u1", token: "tok-u1" });
     await Promise.resolve();
     await Promise.resolve();
 
-    const searchKey = queryKeys.serviceSearch(normalizeLocationKey({ latitude: 17.385, longitude: 78.4867 }), "");
-    const searchFetcher = vi.fn(async () => ({ items: [], nextCursor: null }));
+    const authedKey = queryKeys.serviceSearch(normalizeLocationKey(loc), "", "u1");
+    const publicKey = queryKeys.serviceSearch(normalizeLocationKey(loc), "", "anon");
+    const searchFetcher = vi.fn(async () => ({ items: [] }));
     const cached = await qc.fetchQuery({
-      queryKey: searchKey,
+      queryKey: authedKey,
       queryFn: searchFetcher,
       staleTime: CACHE_TIERS.feed.staleTime,
     });
     expect((cached as any).items).toHaveLength(1);
     expect(searchFetcher).not.toHaveBeenCalled();
+
+    // Public scope must NOT share the authenticated projection
+    expect(qc.getQueryData(publicKey)).toBeUndefined();
     qc.clear();
+  });
+
+  it("awaits read cancellation before optimistic patch, protects newer state on rollback, and collects inactive high-cardinality caches", async () => {
+    vi.useFakeTimers();
+    try {
+      const qc = new QueryClient({
+        defaultOptions: { queries: { staleTime: 60_000, gcTime: 1_000, retry: false } },
+      });
+
+      const jobKey = queryKeys.nearbyJobs("u1", "17.3850,78.4867", 5, null, "");
+      qc.setQueryData(jobKey, {
+        pages: [{ items: [{ id: "job-1", myApplication: undefined }], nextCursor: null }],
+        pageParams: [undefined],
+      });
+
+      // Simulate in-flight read being cancelled before optimistic patch
+      let aborted = false;
+      const slowFetch = qc.fetchQuery({
+        queryKey: jobKey,
+        staleTime: 0,
+        queryFn: ({ signal }) =>
+          new Promise((resolve, reject) => {
+            signal.addEventListener("abort", () => {
+              aborted = true;
+              reject(new Error("Cancelled"));
+            });
+            setTimeout(() => resolve({ pages: [], pageParams: [] }), 500);
+          }),
+      });
+      await qc.cancelQueries({ queryKey: ["jobs-nearby", "u1"] });
+      await slowFetch.catch(() => {});
+      expect(aborted).toBe(true);
+
+      // Apply optimistic patch, then simulate a newer authoritative state arriving before an old failure rolls back
+      qc.setQueryData(jobKey, {
+        pages: [{ items: [{ id: "job-1", myApplication: { id: "real-app-99", status: "ACCEPTED" } }], nextCursor: null }],
+        pageParams: [undefined],
+      });
+      // Guarded rollback (same predicate as find-work.tsx) must NOT overwrite real-app-99
+      qc.setQueriesData({ queryKey: ["jobs-nearby", "u1"] }, (old: any) => {
+        if (!old) return old;
+        return {
+          ...old,
+          pages: old.pages.map((p: any) => ({
+            ...p,
+            items: p.items.map((j: any) =>
+              j.id === "job-1" && j.myApplication?.id === "optimistic-job-1"
+                ? { ...j, myApplication: undefined }
+                : j,
+            ),
+          })),
+        };
+      });
+      const after = qc.getQueryData<any>(jobKey);
+      expect(after.pages[0].items[0].myApplication).toEqual({ id: "real-app-99", status: "ACCEPTED" });
+
+      // High-cardinality inactive queries are garbage-collected after gcTime
+      for (let i = 0; i < 15; i += 1) {
+        qc.setQueryData(queryKeys.nearbyJobs("u1", `17.3850,78.48${i}`, 5, null, `q${i}`), { pages: [], pageParams: [] });
+      }
+      expect(qc.getQueryCache().getAll().length).toBeGreaterThanOrEqual(15);
+      await vi.advanceTimersByTimeAsync(1_200);
+      expect(qc.getQueryCache().getAll().length).toBe(0);
+      qc.clear();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("isolates caches across account switches when QueryClient is cancelled and cleared", async () => {

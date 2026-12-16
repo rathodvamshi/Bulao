@@ -36,16 +36,27 @@ export const CACHE_TIERS = {
   },
 } as const;
 
+function hashScopeToken(token: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < token.length; i += 1) {
+    hash ^= token.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `session:${(hash >>> 0).toString(16).padStart(8, "0")}`;
+}
+
 /**
  * Derive a stable cache partition identifier for user-scoped queries.
- * Prefers the canonical `userId` so cache entries are shared seamlessly across
- * tabs/stacks even if a session token refreshes.
+ * Prefers the canonical `userId`, and hashes any fallback session token so
+ * raw credentials never appear in React Query keys or metadata.
  */
 export function queryScopeId(
   userId?: string | null,
   token?: string | null,
 ): string {
-  return userId || token || "anon";
+  if (userId) return userId;
+  if (token) return hashScopeToken(token);
+  return "anon";
 }
 
 /**
@@ -98,7 +109,8 @@ export const queryKeys = {
   serviceActivitySummary: (scopeId: string) => ["service-activity-summary", scopeId] as const,
   serviceRequestsInteractions: (scopeId: string) => ["service-requests-interactions", scopeId] as const,
   serviceDetail: (id: string, scopeId: string) => ["service-detail", id, scopeId] as const,
-  serviceSearch: (locKey: string, q: string) => ["db-services-search", locKey, q.trim().toLowerCase()] as const,
+  serviceSearch: (locKey: string, q: string, scopeId = "anon") =>
+    ["db-services-search", scopeId, locKey, q.trim().toLowerCase()] as const,
   exploreNearby: (kind: "job" | "service", locKey: string, radius: number, categoryId: string) =>
     ["nearby", kind, locKey, radius, categoryId] as const,
   jobDetail: (id: string, scopeId: string) => ["job", id, scopeId] as const,
@@ -349,14 +361,20 @@ export function prefetchServiceRequests(
 export function prefetchServiceSearch(
   client: QueryClient,
   location?: { latitude: number; longitude: number } | null,
+  opts?: { userId?: string | null; token?: string | null },
 ) {
   if (!location) return;
+  const scopeId = queryScopeId(opts?.userId, opts?.token);
   const locKey = normalizeLocationKey(location);
   void client.prefetchQuery({
-    queryKey: queryKeys.serviceSearch(locKey, ""),
-    queryFn: () =>
-      api<{ items: ServiceSearchItem[]; nextCursor: number | null }>(
-        `/services?latitude=${location.latitude}&longitude=${location.longitude}&radiusKm=50&cursor=0`,
+    queryKey: queryKeys.serviceSearch(locKey, "", scopeId),
+    queryFn: ({ signal }) =>
+      api<{ items?: Array<any> }>(
+        `/services?latitude=${location.latitude}&longitude=${location.longitude}&radiusKm=50`,
+        undefined,
+        "GET",
+        undefined,
+        { signal },
       ),
     staleTime: CACHE_TIERS.feed.staleTime,
   });
