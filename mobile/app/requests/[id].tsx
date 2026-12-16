@@ -157,8 +157,8 @@ export default function ConnectionDetail() {
     enabled: Boolean(id && session?.token),
     staleTime: CACHE_TIERS.detail.staleTime,
     gcTime: CACHE_TIERS.detail.gcTime,
-    queryFn: () => api<ConnectionDetailData>(`/applications/${id}`),
-    retry: 1,
+    queryFn: ({ signal }) =>
+      api<ConnectionDetailData>(`/applications/${id}`, undefined, "GET", undefined, { signal }),
   });
 
   const serviceFallbackQuery = useQuery({

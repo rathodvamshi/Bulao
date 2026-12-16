@@ -1,7 +1,7 @@
 import { tenDigitPhone, type Location } from "@bulao/domain";
 import type { QueryClient } from "@tanstack/react-query";
 import type { ServiceItem } from "../features/profile/types";
-import { api } from "./client";
+import { api, type ApiRequestOptions } from "./client";
 import { invalidateMarketplaceQueries } from "./queryConfig";
 
 export { tenDigitPhone };
@@ -20,14 +20,29 @@ export type ServiceSearchItem = {
 };
 
 export const serviceApi = {
-  mine: () => api<ServiceItem[]>("/services/mine"),
-  detail: (id: string) => api<ServiceItem>(`/services/${encodeURIComponent(id)}`),
-  providerListings: (id: string) => api<ServiceItem[]>(`/services/provider/${encodeURIComponent(id)}/listings`),
-  search: (location: Location, categoryId: string, q: string, cursor: number) => {
+  mine: (options?: Pick<ApiRequestOptions, "signal">) =>
+    api<ServiceItem[]>("/services/mine", undefined, "GET", undefined, options),
+  detail: (id: string, options?: Pick<ApiRequestOptions, "signal">) =>
+    api<ServiceItem>(`/services/${encodeURIComponent(id)}`, undefined, "GET", undefined, options),
+  providerListings: (id: string, options?: Pick<ApiRequestOptions, "signal">) =>
+    api<ServiceItem[]>(`/services/provider/${encodeURIComponent(id)}/listings`, undefined, "GET", undefined, options),
+  search: (
+    location: Location,
+    categoryId: string,
+    q: string,
+    cursor: number,
+    options?: Pick<ApiRequestOptions, "signal">,
+  ) => {
     const params = new URLSearchParams({ latitude: String(location.latitude), longitude: String(location.longitude), radiusKm: "50", cursor: String(cursor) });
     if (categoryId) params.set("categoryId", categoryId);
     if (q.trim()) params.set("q", q.trim());
-    return api<{ items: ServiceSearchItem[]; nextCursor: number | null }>(`/services?${params}`);
+    return api<{ items: ServiceSearchItem[]; nextCursor: number | null }>(
+      `/services?${params}`,
+      undefined,
+      "GET",
+      undefined,
+      options,
+    );
   },
   request: (serviceId: string, location: Location, details: string, scheduledAt?: number) => {
     const area = String(location.area ?? "").trim();

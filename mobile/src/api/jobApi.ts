@@ -1,4 +1,4 @@
-import { api } from "./client";
+import { api, type ApiRequestOptions } from "./client";
 import type { Job } from "./types";
 
 export interface SearchJobsParams {
@@ -19,7 +19,8 @@ export interface SearchJobsResult {
 export const jobApi = {
   searchJobs: async (
     params: SearchJobsParams,
-    token?: string | null
+    token?: string | null,
+    options?: Pick<ApiRequestOptions, "signal">,
   ): Promise<SearchJobsResult> => {
     const searchParams = new URLSearchParams();
     searchParams.append("latitude", params.latitude.toString());
@@ -34,6 +35,6 @@ export const jobApi = {
     if (params.q?.trim()) searchParams.append("q", params.q.trim());
     if (params.cursor) searchParams.append("cursor", params.cursor);
 
-    return api<SearchJobsResult>(`/jobs?${searchParams.toString()}`, undefined, "GET", token);
+    return api<SearchJobsResult>(`/jobs?${searchParams.toString()}`, undefined, "GET", token, options);
   },
 };

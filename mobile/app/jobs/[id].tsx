@@ -408,9 +408,8 @@ export default function JobDetailScreen() {
 
   const jobQuery = useQuery({
     queryKey: jobQueryKey,
-    queryFn: () => api<Job>(`/jobs/${id}`),
+    queryFn: ({ signal }) => api<Job>(`/jobs/${id}`, undefined, "GET", undefined, { signal }),
     enabled: !!id,
-    retry: 2,
     staleTime: CACHE_TIERS.detail.staleTime,
     gcTime: CACHE_TIERS.detail.gcTime,
   });
@@ -432,7 +431,6 @@ export default function JobDetailScreen() {
     },
     staleTime: 24 * 60 * 60 * 1000,
     gcTime: 7 * 24 * 60 * 60 * 1000,
-    retry: 1,
   });
   const hasApproximateMapCenter =
     typeof job?.mapLatitude === "number" && Number.isFinite(job.mapLatitude) &&

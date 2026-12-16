@@ -1,4 +1,4 @@
-import { api, ApiError } from "./client";
+import { api, ApiError, type ApiRequestOptions } from "./client";
 import type { AppNotification } from "./types";
 
 export type NotificationRole = "seeker" | "provider";
@@ -86,10 +86,15 @@ export async function getNotificationInbox(
   role: NotificationRole,
   scope: NotificationScope = "work",
   cursor?: string,
+  options?: Pick<ApiRequestOptions, "signal">,
 ) {
   return validateNotificationInbox(
     await api(
       `/notifications?role=${role}&scope=${scope}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
+      undefined,
+      "GET",
+      undefined,
+      options,
     ),
     role,
     scope,

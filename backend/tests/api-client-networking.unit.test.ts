@@ -8,6 +8,9 @@ import {
   setAuthExpiredHandler,
   setAuthTokenGetter,
 } from "../../mobile/src/api/client";
+import { jobApi } from "../../mobile/src/api/jobApi";
+import { serviceApi } from "../../mobile/src/api/serviceApi";
+import { getNotificationInbox } from "../../mobile/src/api/notifications";
 
 describe("Mobile API client networking, deduplication, cancellation & retry", () => {
   beforeEach(() => {
@@ -278,5 +281,204 @@ describe("Mobile API client networking, deduplication, cancellation & retry", ()
 
     const summary = getNetworkDiagnosticsSummary();
     expect(summary!.timeoutRequests).toBe(1);
+  });
+
+  it("propagates AbortSignal through feature APIs (jobApi, serviceApi, getNotificationInbox) to fetch", async () => {
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const c1 = new AbortController();
+    const p1 = jobApi.searchJobs({ latitude: 17.4, longitude: 78.4 }, "token-a", { signal: c1.signal });
+    c1.abort();
+    await expect(p1).rejects.toMatchObject({ code: "REQUEST_CANCELLED" });
+
+    const c2 = new AbortController();
+    const p2 = serviceApi.search({ latitude: 17.4, longitude: 78.4, area: "Hyd" }, "", "", 0, {
+      signal: c2.signal,
+    });
+    c2.abort();
+    await expect(p2).rejects.toMatchObject({ code: "REQUEST_CANCELLED" });
+
+    const c3 = new AbortController();
+    const p3 = getNotificationInbox("seeker", "work", undefined, { signal: c3.signal });
+    c3.abort();
+    await expect(p3).rejects.toMatchObject({ code: "REQUEST_CANCELLED" });
+  });
+
+  it("separates in-flight GETs with incompatible timeoutMs/retries and normalizes header names", async () => {
+    const resolvers: ((res: Response) => void)[] = [];
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const p1 = api("/jobs/compat", undefined, "GET", undefined, {
+      timeoutMs: 2_000,
+      retries: 0,
+      headers: { "X-View": "compact" },
+    });
+    const p2 = api("/jobs/compat", undefined, "GET", undefined, {
+      timeoutMs: 15_000,
+      retries: 1,
+      headers: { "x-view": "compact" },
+    });
+    const p3 = api("/jobs/compat", undefined, "GET", undefined, {
+      timeoutMs: 15_000,
+      retries: 1,
+      headers: { "X-View": "compact" },
+    });
+
+    // p1 differs on timeoutMs/retries -> separate fetch; p2 and p3 share normalized header & policy
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(getInFlightRequestCount()).toBe(2);
+
+    resolvers.forEach((r) => r(Response.json({ success: true, data: { ok: true } })));
+    await Promise.all([p1, p2, p3]);
+    expect(getInFlightRequestCount()).toBe(0);
+  });
+
+  it("handles aborted in-flight entry race without letting old cleanup delete newer Consumer B entry", async () => {
+    let fetchCount = 0;
+    let resolveFirstLate!: (res: Response) => void;
+    let resolveSecond!: (res: Response) => void;
+    const signals: (AbortSignal | undefined)[] = [];
+
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      fetchCount += 1;
+      signals.push(init?.signal as AbortSignal | undefined);
+      if (fetchCount === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveFirstLate = resolve;
+        });
+      }
+      return new Promise<Response>((resolve) => {
+        resolveSecond = resolve;
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const cA = new AbortController();
+    const pA = api<{ seq: number }>("/jobs/aborted-race", undefined, "GET", undefined, {
+      signal: cA.signal,
+      retries: 0,
+    });
+    cA.abort();
+    await expect(pA).rejects.toMatchObject({ code: "REQUEST_CANCELLED" });
+    expect(signals[0]?.aborted).toBe(true);
+
+    // Before the old fetch promise settles, Consumer B requests the same endpoint
+    const pB = api<{ seq: number }>("/jobs/aborted-race", undefined, "GET", undefined, {
+      retries: 0,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(getInFlightRequestCount()).toBe(1);
+
+    // Old fetch settles late — must NOT remove Consumer B's entry
+    resolveFirstLate(Response.json({ success: true, data: { seq: 1 } }));
+    await Promise.resolve();
+    expect(getInFlightRequestCount()).toBe(1);
+
+    resolveSecond(Response.json({ success: true, data: { seq: 2 } }));
+    await expect(pB).resolves.toEqual({ seq: 2 });
+    expect(getInFlightRequestCount()).toBe(0);
+  });
+
+  it("does not retry prematurely when Retry-After exceeds interactive budget, and cancels backoff on abort", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ success: false, error: { code: "RATE_LIMITED", message: "Wait 60s" } }),
+        { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "60" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(api("/jobs/rate-limited")).rejects.toMatchObject({
+      status: 429,
+      retryAfter: 60,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // HTTP-date Retry-After > budget also does not retry prematurely
+    const futureDate = new Date(Date.now() + 30_000).toUTCString();
+    const fetchDateMock = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ success: false, error: { code: "RATE_LIMITED", message: "Wait" } }),
+        { status: 429, headers: { "Content-Type": "application/json", "Retry-After": futureDate } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchDateMock);
+    await expect(api("/jobs/rate-limited-date")).rejects.toMatchObject({ status: 429 });
+    expect(fetchDateMock).toHaveBeenCalledTimes(1);
+
+    // Cancellation during backoff aborts immediately without firing retry
+    vi.useFakeTimers();
+    const fetchBackoffMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({ success: false, error: { code: "SERVICE_UNAVAILABLE", message: "Busy" } }),
+        { status: 503, headers: { "Content-Type": "application/json", "Retry-After": "2" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchBackoffMock);
+
+    const controller = new AbortController();
+    const pending = api("/jobs/backoff-cancel", undefined, "GET", undefined, {
+      signal: controller.signal,
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ code: "REQUEST_CANCELLED" });
+    expect(fetchBackoffMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels pending retry backoff if the active account changes before retry executes", async () => {
+    vi.useFakeTimers();
+    let currentToken: string | null = "account-A-token";
+    setAuthTokenGetter(() => currentToken);
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      Response.json(
+        { success: false, error: { code: "SERVICE_UNAVAILABLE", message: "Temporary" } },
+        { status: 503 },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const pending = api("/users/me");
+    await vi.advanceTimersByTimeAsync(50);
+
+    // Account A logs out and Account B logs in during retry backoff
+    currentToken = "account-B-token";
+
+    const assertion = expect(pending).rejects.toMatchObject({ code: "REQUEST_CANCELLED" });
+    await vi.advanceTimersByTimeAsync(500);
+    await assertion;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("redacts phones and user IDs in diagnostics and excludes deduped hits from statusCategories", async () => {
+    const fetchMock = vi.fn(async () => Response.json({ success: true, data: { ok: true } }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await api("/users/+919876543210");
+    await api("/profiles/usr_abc12345");
+
+    const summary = getNetworkDiagnosticsSummary();
+    expect(summary).not.toBeNull();
+    expect(summary!.byEndpoint["GET /users/:phone"]).toBeDefined();
+    expect(summary!.byEndpoint["GET /profiles/:id"]).toBeDefined();
+    expect(JSON.stringify(summary)).not.toContain("9876543210");
+    expect(JSON.stringify(summary)).not.toContain("usr_abc12345");
+    expect(summary!.statusCategories["2xx"]).toBe(2);
   });
 });

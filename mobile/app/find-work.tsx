@@ -800,7 +800,7 @@ export default function FindWork() {
     staleTime: CACHE_TIERS.feed.staleTime,
     gcTime: CACHE_TIERS.feed.gcTime,
     placeholderData: keepPreviousData,
-    queryFn: ({ pageParam }) =>
+    queryFn: ({ pageParam, signal }) =>
       jobApi.searchJobs(
         {
           latitude: location!.latitude,
@@ -811,6 +811,7 @@ export default function FindWork() {
           cursor: pageParam ? String(pageParam) : undefined,
         },
         token,
+        { signal },
       ),
     getNextPageParam: (lastPage) =>
       lastPage?.nextCursor != null ? String(lastPage.nextCursor) : undefined,

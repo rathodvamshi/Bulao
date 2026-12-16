@@ -75,9 +75,13 @@ export default function Explore() {
     gcTime: CACHE_TIERS.feed.gcTime,
     placeholderData: keepPreviousData,
     initialPageParam: 0,
-    queryFn: ({ pageParam }) =>
+    queryFn: ({ pageParam, signal }) =>
       api<{ items: (Job & Professional)[]; nextCursor: number | null }>(
         `/${kind === "job" ? "jobs" : "services"}?latitude=${userLat}&longitude=${userLng}&radiusKm=${radius}&cursor=${pageParam}${category ? `&categoryId=${encodeURIComponent(category)}` : ""}`,
+        undefined,
+        "GET",
+        undefined,
+        { signal },
       ),
     getNextPageParam: (last) => last.nextCursor ?? undefined,
   });

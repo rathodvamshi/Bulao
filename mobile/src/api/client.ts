@@ -32,6 +32,7 @@ export class ApiError extends Error {
 
 export type ApiRequestOptions = {
   signal?: AbortSignal;
+  /** Timeout in milliseconds applied per network attempt (default 20,000 ms). */
   timeoutMs?: number;
   retries?: number;
   headers?: Record<string, string>;
@@ -81,11 +82,58 @@ const devNetworkLog: NetworkDiagnosticEntry[] = [];
 let currentInFlightAttempts = 0;
 let peakInFlightAttempts = 0;
 
+const STATIC_ROUTE_SEGMENTS = new Set([
+  "nearby",
+  "mine",
+  "recent",
+  "history",
+  "stats",
+  "catalogue",
+  "me",
+  "work-area",
+  "location",
+  "verify",
+  "logout",
+  "provider",
+  "active",
+  "listings",
+  "reviews",
+  "ratings",
+  "apply",
+  "accept",
+  "reject",
+  "cancel",
+  "complete",
+  "search",
+  "reverse-geocode",
+]);
+
 function normalizeDiagnosticPath(path: string): string {
   const [pathname = "", query] = path.split("?");
-  const normalizedPath = pathname
-    .replace(/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?=\/|$)/gi, "/:id")
-    .replace(/\/\d+(?=\/|$)/g, "/:id");
+  const segments = pathname.split("/");
+  const normalizedSegments = segments.map((seg, idx) => {
+    if (!seg) return seg;
+    // Redact phone-like segments (+91..., 10+ digits) anywhere
+    if (/^\+?\d{7,}$/.test(seg)) return ":phone";
+    // Redact UUIDs, pure numeric IDs, or prefixed IDs (usr_..., job_..., etc.)
+    if (
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seg) ||
+      /^\d+$/.test(seg) ||
+      /^[a-z]{2,6}_[a-z0-9_-]{4,}$/i.test(seg)
+    ) {
+      return ":id";
+    }
+    // Redact dynamic resource IDs following known collection segments
+    const prev = idx > 0 ? (segments[idx - 1] ?? "") : "";
+    if (
+      ["jobs", "services", "profiles", "applications", "requests", "notifications", "users", "provider"].includes(prev) &&
+      !STATIC_ROUTE_SEGMENTS.has(seg)
+    ) {
+      return ":id";
+    }
+    return seg;
+  });
+  const normalizedPath = normalizedSegments.join("/");
   if (!query) return normalizedPath;
   const paramKeys = Array.from(
     new Set(
@@ -157,7 +205,9 @@ export function getNetworkDiagnosticsSummary() {
     }
     if (item.category === "cancelled") cancelledRequests += 1;
     if (item.category === "timeout") timeoutRequests += 1;
-    statusCategories[item.category] += 1;
+    if (!item.deduped) {
+      statusCategories[item.category] += 1;
+    }
 
     if (item.category !== "2xx" && !item.deduped) {
       bucket.failures += 1;
@@ -214,9 +264,15 @@ function isRetryableGetFailure(error: unknown): boolean {
   return false;
 }
 
-function computeRetryDelayMs(error: ApiError, attempt: number): number {
+function computeRetryDelayMs(error: ApiError, attempt: number): number | null {
   if (typeof error.retryAfter === "number" && Number.isFinite(error.retryAfter) && error.retryAfter > 0) {
-    return Math.min(error.retryAfter * 1000, MAX_RETRY_DELAY_MS);
+    const requestedMs = error.retryAfter * 1000;
+    // Never retry prematurely before a valid server Retry-After deadline; if it exceeds
+    // our interactive retry budget, surface the rate-limit/unavailable error immediately.
+    if (requestedMs > MAX_RETRY_DELAY_MS) {
+      return null;
+    }
+    return requestedMs;
   }
   const baseDelay = Math.min(1_000, 200 * 2 ** attempt);
   const jitter = Math.floor(Math.random() * 100);
@@ -390,10 +446,14 @@ async function executeSingleAttempt<T>(
 
     // Handle 401 - session expired (single-flight per expired token)
     // IMPORTANT: Only trigger logout if this is NOT an auth verification endpoint
+    const currentAuthToken = getAuthToken?.() || null;
+    if (!currentAuthToken) {
+      lastHandledExpiredToken = null;
+    }
     if (
       response.status === 401 &&
       token &&
-      token === getAuthToken?.() &&
+      token === currentAuthToken &&
       token !== lastHandledExpiredToken &&
       handleAuthExpired &&
       !path.includes("/auth/verify") &&
@@ -423,6 +483,7 @@ async function executeApi<T>(
   reqMethod: string,
   token: string | null,
   options?: ApiRequestOptions,
+  usedGlobalAuth?: boolean,
 ): Promise<T> {
   const maxRetries =
     reqMethod === "GET"
@@ -438,8 +499,14 @@ async function executeApi<T>(
         throw error;
       }
       const delayMs = computeRetryDelayMs(error as ApiError, attempt);
+      if (delayMs === null) {
+        throw error;
+      }
       attempt += 1;
       await sleepWithSignal(delayMs, options?.signal);
+      if (usedGlobalAuth && token !== (getAuthToken?.() || null)) {
+        throw new ApiError("Session changed. Please try again.", "REQUEST_CANCELLED");
+      }
     }
   }
 }
@@ -448,15 +515,20 @@ function buildGetDedupeKey(
   base: string,
   path: string,
   token: string | null,
-  headers?: Record<string, string>,
+  options?: ApiRequestOptions,
 ): string {
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const retries = Math.max(0, Math.min(options?.retries ?? DEFAULT_GET_RETRIES, MAX_GET_RETRIES));
+  const headers = options?.headers;
   const headerPart = headers
-    ? Object.keys(headers)
-        .sort()
-        .map((k) => `${k.toLowerCase()}=${headers[k]}`)
+    ? Object.entries(headers)
+        .filter(([, v]) => v !== undefined && v !== "")
+        .map(([k, v]) => [k.toLowerCase(), v] as const)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => `${k}=${v}`)
         .join("&")
     : "";
-  return `${base}:${token || "anon"}:${path}${headerPart ? `:${headerPart}` : ""}`;
+  return `${base}:${token || "anon"}:${path}:t=${timeoutMs}:r=${retries}${headerPart ? `:${headerPart}` : ""}`;
 }
 
 function attachConsumerToInFlight<T>(
@@ -464,7 +536,7 @@ function attachConsumerToInFlight<T>(
   entry: InFlightEntry,
   signal?: AbortSignal,
 ): Promise<T> {
-  if (signal?.aborted) {
+  if (signal?.aborted || entry.controller.signal.aborted) {
     return Promise.reject(new ApiError("Request was cancelled.", "REQUEST_CANCELLED"));
   }
 
@@ -526,13 +598,14 @@ export async function api<T>(
   }
 
   const base = apiBaseUrl();
-  const token = tokenOverride !== undefined ? tokenOverride : (getAuthToken?.() || null);
+  const usedGlobalAuth = tokenOverride === undefined;
+  const token = usedGlobalAuth ? (getAuthToken?.() || null) : tokenOverride;
   const reqMethod = method ?? (body ? "POST" : "GET");
 
   if (reqMethod === "GET") {
-    const dedupeKey = buildGetDedupeKey(base, path, token, options?.headers);
+    const dedupeKey = buildGetDedupeKey(base, path, token, options);
     const pending = inFlightGets.get(dedupeKey);
-    if (pending) {
+    if (pending && !pending.controller.signal.aborted) {
       recordDevNetworkMetric({
         method: reqMethod,
         path,
@@ -559,7 +632,7 @@ export async function api<T>(
       signal: sharedController.signal,
     };
 
-    entry.promise = executeApi<T>(base, path, body, reqMethod, token, sharedOptions).finally(() => {
+    entry.promise = executeApi<T>(base, path, body, reqMethod, token, sharedOptions, usedGlobalAuth).finally(() => {
       if (inFlightGets.get(dedupeKey) === entry) {
         inFlightGets.delete(dedupeKey);
       }
@@ -569,5 +642,5 @@ export async function api<T>(
     return attachConsumerToInFlight<T>(dedupeKey, entry, options?.signal);
   }
 
-  return executeApi<T>(base, path, body, reqMethod, token, options);
+  return executeApi<T>(base, path, body, reqMethod, token, options, usedGlobalAuth);
 }
