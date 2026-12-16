@@ -2,8 +2,8 @@ import React, { useEffect, useRef, useState } from "react";
 import { AccessibilityInfo, Animated, BackHandler, Easing, Modal, StyleSheet, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { SUBCATEGORY_BY_ID, type SubcategoryId, type SupportedLanguage } from "@bulao/domain";
-import { useLanguageStore, usePostJobStrings } from "../../src/i18n";
+import { SUBCATEGORY_BY_ID, type SubcategoryId } from "@bulao/domain";
+import { usePostJobStrings } from "../../src/i18n";
 import { AnimatedPressable } from "../../src/features/post-job/components/AnimatedPressable";
 import { PostingHeader } from "../../src/features/post-job/components/PostingHeader";
 import { useJobDraftStore, type PostJobStage } from "../../src/features/post-job/store/useJobDraftStore";
@@ -36,10 +36,7 @@ export default function PostJobWizardScreen() {
   const setSubcategory = useJobDraftStore((s) => s.setSubcategory);
   const setCustomText = useJobDraftStore((s) => s.setCustomText);
   const saveDraftNow = useJobDraftStore((s) => s.saveDraftNow);
-  const setDraftLanguage = useJobDraftStore((s) => s.setLanguage);
   const validateStage = useJobDraftStore((s) => s.validateStage);
-  const hydrateLanguage = useLanguageStore((s) => s.hydrateLanguage);
-  const setUiLanguage = useLanguageStore((s) => s.setLanguage);
   const { strings } = usePostJobStrings();
 
   const [isSuccessView, setIsSuccessView] = useState(false);
@@ -51,10 +48,6 @@ export default function PostJobWizardScreen() {
   const stageOpacity = useRef(new Animated.Value(1)).current;
   const stageTranslateX = useRef(new Animated.Value(0)).current;
   const stageScale = useRef(new Animated.Value(1)).current;
-
-  useEffect(() => {
-    void hydrateLanguage();
-  }, [hydrateLanguage]);
 
   useEffect(() => {
     let mounted = true;
@@ -206,11 +199,6 @@ export default function PostJobWizardScreen() {
     }
   };
 
-  const handleLanguageChange = (lang: SupportedLanguage) => {
-    setUiLanguage(lang);
-    setDraftLanguage(lang);
-  };
-
   const isSchoolTuition = selectedSubcategoryId === "school-tuition";
 
   return (
@@ -223,7 +211,6 @@ export default function PostJobWizardScreen() {
           onBack={handleBack}
           onJumpToStage={handleJumpToStage}
           onSaveAndExit={() => setExitConfirmOpen(true)}
-          onLanguageChange={handleLanguageChange}
         />
       ) : null}
 

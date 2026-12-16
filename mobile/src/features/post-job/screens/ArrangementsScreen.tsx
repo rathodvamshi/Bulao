@@ -161,8 +161,8 @@ export function ArrangementsScreen({
   const compSummary = formatCompensationLabel(draft.compensation, language);
   const schedSummary = formatScheduleSummary({ schedule: draft.schedule }, language);
 
-  const reqLabel = language === "te" ? "తప్పనిసరి" : language === "hi" ? "आवश्यक" : "Required";
-  const optLabel = language === "te" ? "ఐచ్ఛికం" : language === "hi" ? "वैकल्पिक" : "Optional";
+  const reqLabel = "Required";
+  const optLabel = "Optional";
 
   return (
     <View style={styles.screen}>
@@ -182,7 +182,7 @@ export function ArrangementsScreen({
           </View>
           <Pressable onPress={onBack} accessibilityRole="button" style={styles.editPrevBtn}>
             <Text style={styles.editPrevText}>
-              {language === "te" ? "మార్చండి" : language === "hi" ? "बदलें" : "Edit"}
+              Edit
             </Text>
           </Pressable>
         </View>

@@ -9,7 +9,6 @@ import { JobApplicationsModal } from "./JobApplicationsModal";
 import { AppImage } from "./AppImage";
 import { formatJobTitle } from "../utils/jobTitle";
 import { formatCompensationLabel, formatDemoSummary } from "@bulao/domain";
-import { useLanguageStore } from "../i18n";
 
 function formatClockTime(value: string | null | undefined, fallback: Date) {
   const match = value?.trim().match(/^(\d{1,2})(?::(\d{2}))?(?:\s*([ap]m))?$/i);
@@ -82,7 +81,7 @@ export function JobCard({
   const hasApplied = Boolean(hasActiveApplication || (appliedLocally && !job.myApplication));
   const remainingWorkers = Math.max(0, job.remainingWorkers ?? (job.workers - (job.acceptedCount || 0)));
 
-  const language = useLanguageStore((s) => s.language);
+  const language = "en" as const;
   const payInRupees = job.payPaise / 100;
   const payDisplay = job.v2?.compensation
     ? formatCompensationLabel(job.v2.compensation, language)

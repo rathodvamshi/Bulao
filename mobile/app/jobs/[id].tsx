@@ -49,7 +49,6 @@ import {
   reportJobV2,
   useJobDraftStore,
 } from "../../src/features/post-job";
-import { useLanguageStore } from "../../src/i18n";
 import {
   getExperienceOptionsForRole,
 } from "../../src/utils/nameVerification";
@@ -341,7 +340,7 @@ export default function JobDetailScreen() {
   const token = authSession?.token || null;
   const currentUserId = authUser?.id || authSession?.userId || null;
   const client = useQueryClient();
-  const appLanguage = useLanguageStore((s) => s.language);
+  const appLanguage = "en" as const;
   const [selectedAssignmentKey, setSelectedAssignmentKey] = useState<string | null>(null);
 
   const [applicationsModalVisible, setApplicationsModalVisible] = useState(false);

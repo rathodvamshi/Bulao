@@ -144,7 +144,7 @@ export function RequirementsScreen({ onBack, onNext }: Props) {
             style={({ pressed }) => [styles.changeCatBtn, pressed && { opacity: 0.7 }]}
           >
             <Text style={styles.changeCatText}>
-              {language === "te" ? "మార్చండి" : language === "hi" ? "बदलें" : "Change"}
+              Change
             </Text>
           </Pressable>
         </View>
@@ -280,7 +280,7 @@ export function RequirementsScreen({ onBack, onNext }: Props) {
         >
           <View style={{ gap: 12 }}>
             <Text style={styles.fieldLabel}>
-              {language === "te" ? "టీచర్ ఏ భాషల్లో చెప్పాలి?" : language === "hi" ? "शिक्षक की भाषा" : "Tutor communication languages"}
+              Tutor communication languages
             </Text>
             <View style={styles.chipRow}>
               {OPTION_LISTS.preferredLanguages.map((opt) => {
@@ -302,7 +302,7 @@ export function RequirementsScreen({ onBack, onNext }: Props) {
             </View>
 
             <Text style={styles.fieldLabel}>
-              {language === "te" ? "టీచర్ ప్రాధాన్యం" : language === "hi" ? "शिक्षक प्राथमिकता" : "Tutor preference"}
+              Tutor preference
             </Text>
             <View style={styles.chipRow}>
               {OPTION_LISTS.tutorGenders.map((opt) => (
@@ -320,7 +320,7 @@ export function RequirementsScreen({ onBack, onNext }: Props) {
             </View>
 
             <Text style={styles.fieldLabel}>
-              {language === "te" ? "కనీస అనుభవం" : language === "hi" ? "अनुभव प्राथमिकता" : "Minimum experience"}
+              Minimum experience
             </Text>
             <View style={styles.chipRow}>
               {OPTION_LISTS.tutorExperienceLevels.map((opt) => (

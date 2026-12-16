@@ -22,7 +22,7 @@ export function JobPostSuccessView({
   onPostAnother,
 }: Props) {
   const insets = useSafeAreaInsets();
-  const { language, strings } = usePostJobStrings();
+  const { strings } = usePostJobStrings();
 
   const isReview = kind === "pending_review";
   const title = isReview
@@ -37,22 +37,10 @@ export function JobPostSuccessView({
       : strings.success.publishedBody;
 
   const statusBadge = isReview
-    ? language === "te"
-      ? "సమీక్షలో ఉంది"
-      : language === "hi"
-        ? "समीक्षा में"
-        : "Under Review"
+    ? "Under Review"
     : kind === "updated"
-      ? language === "te"
-        ? "నవీకరించబడింది"
-        : language === "hi"
-          ? "अपडेट हो गया"
-          : "Updated"
-      : language === "te"
-        ? "ఇప్పుడు లైవ్‌లో ఉంది"
-        : language === "hi"
-          ? "अभी लाइव है"
-          : "Live Now";
+      ? "Updated"
+      : "Live Now";
 
   const iconScale = useRef(new Animated.Value(0.75)).current;
   const iconOpacity = useRef(new Animated.Value(0)).current;

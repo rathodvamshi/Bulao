@@ -53,4 +53,5 @@ The authorized database-free validation is complete: 77 tests passed, 0 failed, 
 
 ## Step 2A — Shared Mobile State & Account Isolation — 2026-12-16
 - **Fixed**: Scoped `useJobsNotification` (`byUser` + `setActiveUser`) with no-op write guards; added `authEpochRef` + cold-start `useJobDraftStore.setActiveUser` in `AuthContext.tsx`; added stale-async guard in `useJobDraftStore.restoreSavedDraft`; unified store sync in `mobile/app/_layout.tsx`; replaced broad Zustand subscriptions in `mobile/app/jobs/[id].tsx` and `mobile/app/activity.tsx`.
+- **English-Only Simplification**: Removed `useLanguageStore`, `SecureStore` language persistence, Telugu/Hindi string tables (`mobile/src/i18n/jobStrings.ts`), and the Settings language switcher (`mobile/app/settings.tsx`); mobile app now uses English (`"en"`) exclusively.
 - **Verified**: `pnpm typecheck`, `pnpm safeguards:check`, and `pnpm --filter @bulao/backend test` (27 files / 246 tests, including 4 new tests in `tests/mobile-state-isolation.unit.test.ts`).

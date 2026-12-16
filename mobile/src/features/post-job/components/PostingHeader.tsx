@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from "react";
 import { AccessibilityInfo, Animated, Easing, StyleSheet, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import type { SupportedLanguage } from "@bulao/domain";
 import { usePostJobStrings } from "../../../i18n";
 import { AnimatedPressable } from "./AnimatedPressable";
 import { POST_JOB_COLORS, POST_JOB_LAYOUT } from "../tokens";
@@ -51,7 +50,6 @@ type Props = {
   onBack?: () => void;
   onJumpToStage?: (target: 1 | 2 | 3) => void;
   onSaveAndExit: () => void;
-  onLanguageChange?: (lang: SupportedLanguage) => void;
   showSaveExit?: boolean;
 };
 
@@ -63,7 +61,7 @@ export function PostingHeader({
   showSaveExit = true,
 }: Props) {
   const insets = useSafeAreaInsets();
-  const { language, strings } = usePostJobStrings();
+  const { strings } = usePostJobStrings();
   const [reduceMotion, setReduceMotion] = useState(false);
 
   useEffect(() => {
@@ -91,8 +89,7 @@ export function PostingHeader({
         ? strings.header.repostTitle
         : strings.header.postTitle;
 
-  const exitLabel =
-    language === "te" ? "నిష్క్రమించు" : language === "hi" ? "बाहर निकलें" : "Exit";
+  const exitLabel = "Exit";
 
   return (
     <View style={[styles.container, { paddingTop: Math.max(insets.top, 10) }]}>

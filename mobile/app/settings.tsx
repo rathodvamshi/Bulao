@@ -10,7 +10,6 @@ import { colors } from "../src/components/ui";
 import { api } from "../src/api/client";
 import { useLocation } from "../src/store/location";
 import { disableAndroidPush, enableAndroidPush, getAndroidPushEnabled } from "../src/notifications/registration";
-import { usePostJobStrings } from "../src/i18n";
 
 const MAX_REPORT_LENGTH = 500;
 const REPORT_CATEGORIES = ["App problem", "Account", "Safety", "Suggestion", "Other"] as const;
@@ -21,7 +20,6 @@ export default function SettingsScreen() {
   const auth = useAuth();
   const insets = useSafeAreaInsets();
   const client = useQueryClient();
-  const { language, setLanguage } = usePostJobStrings();
   const [showSignOut, setShowSignOut] = useState(false);
   const [infoSheet, setInfoSheet] = useState<InfoSheet>(null);
   const [expandedRole, setExpandedRole] = useState<"seeker" | "provider" | "service" | null>(null);
@@ -123,10 +121,6 @@ export default function SettingsScreen() {
             {notificationLoading ? <ActivityIndicator color="#087453" /> : <Switch accessibilityLabel="Push notifications" value={notificationsEnabled} onValueChange={(value) => void toggleNotifications(value)} disabled={Platform.OS !== "android"} trackColor={{ false: "#D8E0DA", true: "#9AD6B8" }} thumbColor={notificationsEnabled ? "#087453" : "#FFFFFF"} />}
           </View>
           {row("navigate-outline", "Work area & alerts", "Choose your work base and travel distance", () => router.push("/work-area"))}
-          {row("language-outline", "App language / భాష / भाषा", language === "te" ? "తెలుగు (Telugu)" : language === "hi" ? "हिंदी (Hindi)" : "English", () => {
-            const next = language === "en" ? "te" : language === "te" ? "hi" : "en";
-            setLanguage(next);
-          })}
           {row("location-outline", "Browsing location", currentLocation?.area || "Choose or save the area you use most", () => useLocation.getState().setLocationSheetVisible(true), true)}
         </View>
 
