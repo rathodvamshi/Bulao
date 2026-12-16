@@ -29,3 +29,9 @@ These rules are mandatory for all changes across `backend/`, `mobile/`, and `pac
 - **Bound ephemeral tables:** `scheduled()` must clean expired `sessions`, `rate_limits`, `otp_challenges`, `geo_cache`, `image_intents`, `job_idempotency`, and `job_notification_outbox` in bounded batches.
 - **React Query & account isolation:** Centralize query keys and invalidation in `mobile/src/api/queryConfig.ts`; cancel and clear `QueryClient` on both user switch and logout (`mobile/app/_layout.tsx`).
 - **Dormant DO & recovery:** `AuthCoordinator` is retained solely for Cloudflare Durable Object migration compatibility (unused at runtime). Worker rollback (`wrangler rollback`) does not reverse D1 migrations; use D1 Time Travel for database recovery.
+
+## 6. Product Development Workflow & Release Guardrails
+- **One authoritative implementation:** Reuse existing UI components, APIs, hooks, services, and `@bulao/domain` schemas; never introduce duplicate pipelines.
+- **Complete feature bar & verification:** Every feature must cover backend authorization, DB integrity, validation, error/loading/empty/offline states, and automated tests. Run `node scripts/check-migrations.mjs`, `pnpm typecheck`, and `pnpm --filter @bulao/backend test` after every feature.
+- **Authoritative docs:** Track feature status in `docs/status.md`, external providers/quotas in `docs/costs.md` / `docs/providers.md`, and DB provisioning in `backend/migrations/README.md`.
+- **Approval gates:** Do not run unapproved APK/EAS builds, production deployments, or paid service activations.
