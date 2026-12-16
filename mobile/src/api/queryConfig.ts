@@ -441,6 +441,7 @@ const MARKETPLACE_INVALIDATION_KEYS = new Set([
   "my-services",
   "myServices",
   "db-services-search",
+  "service-search-raw",
   "service-detail",
   "service-stats",
   "service-provider-stats",

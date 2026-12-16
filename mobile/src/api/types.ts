@@ -122,6 +122,21 @@ export type Job = {
     id: string;
     status: ApplicationState | string;
   } | null;
+  schemaVersion?: number;
+  moderationStatus?: string;
+  teachingMode?: string;
+  isOnlineOnly?: boolean;
+  assignments?: Array<{
+    assignmentKey: string;
+    title: string;
+    subjectIds: string[];
+    groupIds: string[];
+    requiredTutors: number;
+    hiredTutors: number;
+    remainingTutors: number;
+    status: string;
+  }>;
+  v2?: import("@bulao/domain").PublicJobProjectionV2;
 };
 export type Professional = {
   userId: string;

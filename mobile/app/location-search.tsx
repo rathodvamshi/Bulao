@@ -56,28 +56,32 @@ export default function LocationSearch() {
     setQuery(editedPlace.area);
   }, [editedPlace?.id]);
 
-  useEffect(() => {
-    let active = true;
-    const term = query.trim();
-    setResults([]);
-    setSearchError(null);
-    if (term.length < 3 || !showResults) {
+  const runSearch = async (rawTerm: string) => {
+    const term = rawTerm.trim();
+    if (term.length < 3) {
+      setResults([]);
+      setSearchError(null);
       setSearching(false);
-      return () => { active = false; };
+      return;
     }
+    setShowResults(true);
+    setSearchError(null);
     setSearching(true);
-    const timer = setTimeout(async () => {
-      try {
-        const matches = await locationApi.searchLocation(term);
-        if (active) setResults(matches);
-      } catch {
-        if (active) setSearchError("Couldn’t load places. Check your connection and retry.");
-      } finally {
-        if (active) setSearching(false);
-      }
-    }, 350);
-    return () => { active = false; clearTimeout(timer); };
-  }, [query, retry, showResults]);
+    try {
+      const matches = await locationApi.searchLocation(term);
+      setResults(matches);
+    } catch {
+      setSearchError("Couldn’t load places. Check your connection and retry.");
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  useEffect(() => {
+    if (retry > 0 && query.trim().length >= 3) {
+      void runSearch(query);
+    }
+  }, [retry]);
 
   useEffect(() => {
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => savingRef.current);
@@ -219,9 +223,10 @@ export default function LocationSearch() {
                 value={query}
                 editable={!saving}
                 onChangeText={(value) => {
-                  pinRequestId.current += 1; setResolvingPin(false); setQuery(value); setShowResults(true); setSelection(null); setSaveError(null);
+                  pinRequestId.current += 1; setResolvingPin(false); setQuery(value); setShowResults(false); setResults([]); setSelection(null); setSaveError(null);
                 }}
-                onFocus={() => { if (!saving && query.trim().length >= 3) setShowResults(true); }}
+                onSubmitEditing={() => { void runSearch(query); }}
+                onFocus={() => { if (!saving && results.length > 0) setShowResults(true); }}
                 placeholder="Search for your address"
                 placeholderTextColor="#71877A"
                 autoCorrect={false}
@@ -229,9 +234,14 @@ export default function LocationSearch() {
                 accessibilityLabel="Search for an address"
                 style={styles.searchInput}
               />
-              {searching ? <ActivityIndicator color="#176B58" size="small" /> : query ? (
+              {searching ? <ActivityIndicator color="#176B58" size="small" /> : query.trim().length >= 3 ? (
+                <Pressable accessibilityRole="button" accessibilityLabel="Search places" disabled={saving} onPress={() => { void runSearch(query); }} style={styles.clearButton}>
+                  <Ionicons name="arrow-forward-circle" size={22} color="#176B58" />
+                </Pressable>
+              ) : null}
+              {!searching && query ? (
                 <Pressable accessibilityRole="button" accessibilityLabel="Clear search" disabled={saving} onPress={() => {
-                  pinRequestId.current += 1; setResolvingPin(false); setQuery(""); setSelection(null); setShowResults(false); setSaveError(null); inputRef.current?.focus();
+                  pinRequestId.current += 1; setResolvingPin(false); setQuery(""); setResults([]); setSelection(null); setShowResults(false); setSaveError(null); inputRef.current?.focus();
                 }} style={styles.clearButton}>
                   <Ionicons name="close-circle" size={20} color="#71877A" />
                 </Pressable>

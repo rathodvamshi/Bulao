@@ -10,6 +10,7 @@ const repo = vi.hoisted(() => ({
   revokeSession: vi.fn(),
   writeAuthEvent: vi.fn(),
   consumeRollingRateLimits: vi.fn(),
+  rollbackRollingRateLimits: vi.fn(),
   upsertOtpDevice: vi.fn(),
   findActiveOtpChallenge: vi.fn(),
   findLockedOtpChallenge: vi.fn(),

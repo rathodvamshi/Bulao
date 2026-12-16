@@ -1144,11 +1144,13 @@ export default function ActivityScreen() {
                       <Text style={styles.dataLabel}>Pay rate</Text>
                       <View style={styles.payRow}>
                         <Text style={styles.payAmount} numberOfLines={1}>
-                          ₹{((job.payPaise || 0) / 100).toLocaleString("en-IN")}
+                          {(job.payPaise || 0) <= 100 ? "Negotiable" : `₹${((job.payPaise || 0) / 100).toLocaleString("en-IN")}`}
                         </Text>
-                        <Text style={styles.payUnit}>
-                          /{formatPayUnit(job.payUnit)}
-                        </Text>
+                        {(job.payPaise || 0) > 100 ? (
+                          <Text style={styles.payUnit}>
+                            /{formatPayUnit(job.payUnit)}
+                          </Text>
+                        ) : null}
                       </View>
                     </View>
                     <View style={styles.dataDivider} />

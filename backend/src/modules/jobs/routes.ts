@@ -1,18 +1,34 @@
 import { dispatchPendingPushes } from "../notifications/push";
-import { matchAndNotifyNearbyWorkers } from "./matcher";
 import { Hono } from "hono";
 import { drizzle } from "drizzle-orm/d1";
 import { eq, and } from "drizzle-orm";
 import { z } from "zod";
-import type { D1Database, D1PreparedStatement } from "@cloudflare/workers-types";
-import { jobSchema, formatDirectPhone } from "@bulao/domain";
+import type { D1Database } from "@cloudflare/workers-types";
+import {
+  formatDirectPhone,
+  hydrateJobDraftV2FromStorage,
+  projectJobV2ForViewer,
+  supportedLanguageSchema,
+} from "@bulao/domain";
 import type { AppEnv } from "../../config/env";
-import { jobs, roles, categories } from "../../db/schema";
+import { jobs } from "../../db/schema";
 
 import { ApiError, ok } from "../../middleware/errors";
 import { now, requireAuth, rateLimit, identify } from "../auth/session";
 import { nearby } from "../locations/search";
 import { assertUnblocked } from "../trust/permissions";
+import { getCataloguePayloadWithEtag } from "./catalogue";
+import { fetchJobAssignments } from "./repository";
+import {
+  applyToJobV2Workflow,
+  closeJobWorkflow,
+  createJobWorkflow,
+  getJobForEditWorkflow,
+  manageJobDemoWorkflow,
+  reportJobWorkflow,
+  repostJobWorkflow,
+  updateJobWorkflow,
+} from "./service";
 
 export const jobRoutes = new Hono<AppEnv>();
 
@@ -27,46 +43,19 @@ function trendPct(current: number, previous: number): number | null {
   return Math.round(((current - previous) / previous) * 100);
 }
 
-async function resolveJobCategoryAndRole(
-  db: ReturnType<typeof drizzle>,
-  categoryId: string,
-  roleId: string,
-): Promise<{ categoryId: string; roleId: string }> {
-  const cleanCatId = ((categoryId || "general").trim().toLowerCase().replace(/[^a-z0-9-_]/g, "-") || "general").slice(0, 64);
-  const cleanRoleId = ((roleId || "general-work").trim().toLowerCase().replace(/[^a-z0-9-_]/g, "-") || "general-work").slice(0, 64);
-
-  // Check if category exists; if not, dynamically create it in database
-  const cat = await db.select().from(categories).where(eq(categories.id, cleanCatId)).get();
-  if (!cat) {
-    const catName = cleanCatId
-      .split("-")
-      .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-      .join(" ");
-    await db.insert(categories).values({
-      id: cleanCatId,
-      kind: "job",
-      name: catName,
-      icon: "📋",
-    }).onConflictDoNothing();
+// ── GET /jobs/catalogue (Authoritative V2 Catalogue Snapshot with ETag) ──
+jobRoutes.get("/catalogue", (c) => {
+  const { etag, version, catalogue } = getCataloguePayloadWithEtag();
+  if (c.req.header("If-None-Match") === etag) {
+    return c.body(null, 304, {
+      ETag: etag,
+      "Cache-Control": "public, max-age=3600, stale-while-revalidate=86400",
+    });
   }
-
-  // Check if role exists; if not, dynamically create it linked to the category
-  const role = await db.select().from(roles).where(eq(roles.id, cleanRoleId)).get();
-  if (!role) {
-    const roleName = cleanRoleId
-      .split("-")
-      .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-      .join(" ");
-    await db.insert(roles).values({
-      id: cleanRoleId,
-      categoryId: cleanCatId,
-      name: roleName,
-      icon: "💼",
-    }).onConflictDoNothing();
-  }
-
-  return { categoryId: cleanCatId, roleId: cleanRoleId };
-}
+  c.header("ETag", etag);
+  c.header("Cache-Control", "public, max-age=3600, stale-while-revalidate=86400");
+  return ok(c, { version, catalogue });
+});
 
 // ── GET /jobs (Discovery) ──
 jobRoutes.get("/", async (c) => ok(c, await nearby(c, "job")));
@@ -141,6 +130,15 @@ export async function archiveJobAndCloseRelations(
     .prepare("DELETE FROM notifications WHERE json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END, '$.jobId') = ? AND type IN ('APPLICATION_CREATED', 'JOB_APPLICATION_ALERT')")
     .bind(jobId)
     .run();
+
+  try {
+    await db
+      .prepare("UPDATE job_notification_outbox SET status = 'CANCELLED' WHERE job_id = ? AND status = 'PENDING'")
+      .bind(jobId)
+      .run();
+  } catch {
+    // Outbox table may be absent on legacy test schemas
+  }
 
   return { id: jobId, deleted: true, status: "DELETED" };
 }
@@ -249,89 +247,23 @@ jobRoutes.post("/:id/complete-work", requireAuth, async (c) => {
   });
 });
 
-// ── POST /jobs (Create New Job) ──
+// ── POST /jobs (Create New Job — V2 Canonical + V1 Adapter) ──
 jobRoutes.post("/", requireAuth, async (c) => {
-  const input = jobSchema
-    .extend({ submissionKey: z.string().min(8).max(100) })
-    .parse(await c.req.json());
-  if (input.startsAt < now() - 3600 || input.startsAt > now() + 366 * 86400)
-    throw new ApiError("INVALID_DATE");
-  const db = drizzle(c.env.DB);
-  if (input.repostedFromJobId) {
-    if (input.startsAt <= now()) throw new ApiError("INVALID_DATE", 400, "Choose a future start date before reposting.");
-    if (input.title.trim().length < 3) throw new ApiError("INVALID_JOB", 400, "Add a valid job title before reposting.");
-    const source = await c.env.DB.prepare(`
-      SELECT j.owner_id AS ownerId, j.status,
-        (SELECT COUNT(*) FROM interactions i WHERE i.job_id=j.id AND i.kind='job' AND i.status='COMPLETED') AS completedCount,
-        j.workers AS workers
-      FROM jobs j WHERE j.id=?
-    `).bind(input.repostedFromJobId).first<{ ownerId: string; status: string; completedCount: number; workers: number }>();
-    if (!source) throw new ApiError("JOB_NOT_FOUND", 404);
-    if (source.ownerId !== c.get("userId")) throw new ApiError("UNAUTHORIZED", 403);
-    const isCompleted = source.status === "COMPLETED" || (source.workers > 0 && source.completedCount >= source.workers);
-    if (!isCompleted) throw new ApiError("INVALID_STATE", 409, "Only completed jobs can be reposted.");
+  const userId = c.get("userId");
+  await rateLimit(c.env.DB, `publish:${userId}`, 30, 86400);
+  const rawBody = (await c.req.json()) as Record<string, unknown>;
+  const headerKey = c.req.header("Idempotency-Key");
+  const result = await createJobWorkflow(c.env, userId, rawBody, headerKey);
+
+  if (result.triggerMatch) {
+    const matchTask = result.triggerMatch();
+    if (c.executionCtx && typeof c.executionCtx.waitUntil === "function") {
+      c.executionCtx.waitUntil(matchTask);
+    } else {
+      void matchTask;
+    }
   }
-  const existing = await db
-    .select({ id: jobs.id })
-    .from(jobs)
-    .where(
-      and(
-        eq(jobs.ownerId, c.get("userId")),
-        eq(jobs.submissionKey, input.submissionKey),
-      ),
-    )
-    .get();
-  if (existing) return ok(c, existing);
-  if (
-    (input.duration === "few" && (!input.endsAt || input.endsAt <= input.startsAt)) ||
-    (input.duration !== "few" && input.endsAt !== null) ||
-    (input.hours === "custom" && input.endTime <= input.startTime)
-  )
-    throw new ApiError("INVALID_SCHEDULE", 400, "Please check the end date and working hours.");
-
-  const resolved = await resolveJobCategoryAndRole(db, input.categoryId, input.roleId);
-  input.categoryId = resolved.categoryId;
-  input.roleId = resolved.roleId;
-
-  await rateLimit(c.env.DB, `publish:${c.get("userId")}`, 30, 86400);
-  const id = crypto.randomUUID();
-  await db
-    .insert(jobs)
-    .values({ ...input, id, ownerId: c.get("userId"), createdAt: now() })
-    .onConflictDoNothing();
-
-  const matchTask = matchAndNotifyNearbyWorkers(
-    {
-      id,
-      ownerId: c.get("userId"),
-      categoryId: input.categoryId,
-      roleId: input.roleId,
-      title: input.title,
-      area: input.area,
-      latitude: input.latitude,
-      longitude: input.longitude,
-      payPaise: input.payPaise,
-      payUnit: input.payUnit,
-    },
-    c.env
-  );
-  if (c.executionCtx && typeof c.executionCtx.waitUntil === "function") {
-    c.executionCtx.waitUntil(matchTask);
-  } else {
-    void matchTask;
-  }
-
-  const saved = await db
-    .select({ id: jobs.id })
-    .from(jobs)
-    .where(
-      and(
-        eq(jobs.ownerId, c.get("userId")),
-        eq(jobs.submissionKey, input.submissionKey),
-      ),
-    )
-    .get();
-  return ok(c, { id: saved?.id || id });
+  return ok(c, result.data);
 });
 
 
@@ -553,104 +485,73 @@ jobRoutes.get("/provider/stats", requireAuth, async (c) => {
   const currentStart = period === "all" ? 0 : nowSec - windowSec;
   const previousStart = period === "all" ? 0 : nowSec - windowSec * 2;
 
-  const snapshot = await c.env.DB.prepare(`
-    SELECT 
-      COUNT(*) as total,
-      SUM(CASE WHEN UPPER(status) = 'PUBLISHED' AND (duration='ongoing' OR (ends_at IS NOT NULL AND ends_at>=unixepoch()-86400*7) OR starts_at>=unixepoch()-86400*30) THEN 1 ELSE 0 END) as active
-    FROM jobs
-    WHERE owner_id = ?
-  `).bind(userId).first();
-
-  const pending = await c.env.DB.prepare(`
-    SELECT COUNT(*) as count
-    FROM interactions
-    WHERE owner_id = ? AND kind = 'job' AND status = 'PENDING'
-  `).bind(userId).first();
-
-  const allResponses = await c.env.DB.prepare(`
-    SELECT COUNT(*) as count
-    FROM interactions
-    WHERE owner_id = ? AND kind = 'job'
-  `).bind(userId).first();
-
-  const allAccepted = await c.env.DB.prepare(`
-    SELECT COUNT(*) as count
-    FROM interactions
-    WHERE owner_id = ? AND kind = 'job'
-      AND (accepted_at IS NOT NULL OR status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED'))
-  `).bind(userId).first();
-
-  const allCompleted = await c.env.DB.prepare(`
-    SELECT COUNT(*) as count
-    FROM interactions
-    WHERE owner_id = ? AND kind = 'job' AND status = 'COMPLETED'
-  `).bind(userId).first();
-
-  const periodJobs = await c.env.DB.prepare(`
-    SELECT
-      SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) as currentCount,
-      SUM(CASE WHEN created_at >= ? AND created_at < ? THEN 1 ELSE 0 END) as previousCount
-    FROM jobs
-    WHERE owner_id = ?
-  `).bind(currentStart, previousStart, currentStart, userId).first();
-
-  const periodResponses = await c.env.DB.prepare(`
-    SELECT
-      SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) as currentCount,
-      SUM(CASE WHEN created_at >= ? AND created_at < ? THEN 1 ELSE 0 END) as previousCount
-    FROM interactions
-    WHERE owner_id = ? AND kind = 'job'
-  `).bind(currentStart, previousStart, currentStart, userId).first();
-
-  const periodAccepted = await c.env.DB.prepare(`
-    SELECT
-      SUM(CASE WHEN COALESCE(accepted_at, created_at) >= ? AND (accepted_at IS NOT NULL OR status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED')) THEN 1 ELSE 0 END) as currentCount,
-      SUM(CASE WHEN COALESCE(accepted_at, created_at) >= ? AND COALESCE(accepted_at, created_at) < ? AND (accepted_at IS NOT NULL OR status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED')) THEN 1 ELSE 0 END) as previousCount
-    FROM interactions
-    WHERE owner_id = ? AND kind = 'job'
-  `).bind(currentStart, previousStart, currentStart, userId).first();
-
-  const periodCompleted = await c.env.DB.prepare(`
-    SELECT
-      SUM(CASE WHEN MAX(COALESCE(worker_confirmed_at, created_at), COALESCE(owner_confirmed_at, created_at)) >= ? AND status = 'COMPLETED' THEN 1 ELSE 0 END) as currentCount,
-      SUM(CASE WHEN MAX(COALESCE(worker_confirmed_at, created_at), COALESCE(owner_confirmed_at, created_at)) >= ? AND MAX(COALESCE(worker_confirmed_at, created_at), COALESCE(owner_confirmed_at, created_at)) < ? AND status = 'COMPLETED' THEN 1 ELSE 0 END) as previousCount
-    FROM interactions
-    WHERE owner_id = ? AND kind = 'job'
-  `).bind(currentStart, previousStart, currentStart, userId).first();
+  // Consolidate 10 separate stats queries into 2 single-pass conditional aggregations
+  // (1 on jobs, 1 on interactions) to minimize D1 roundtrips and rows scanned.
+  const [jobAgg, interactionAgg] = await Promise.all([
+    c.env.DB.prepare(`
+      SELECT
+        COUNT(*) AS total,
+        SUM(CASE WHEN UPPER(status) = 'PUBLISHED' AND (duration='ongoing' OR (ends_at IS NOT NULL AND ends_at>=unixepoch()-86400*7) OR starts_at>=unixepoch()-86400*30) THEN 1 ELSE 0 END) AS active,
+        SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS currentJobsCount,
+        SUM(CASE WHEN created_at >= ? AND created_at < ? THEN 1 ELSE 0 END) AS previousJobsCount
+      FROM jobs
+      WHERE owner_id = ?
+    `).bind(currentStart, previousStart, currentStart, userId).first<Record<string, unknown>>(),
+    c.env.DB.prepare(`
+      SELECT
+        COUNT(*) AS allResponses,
+        SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) AS pendingResponses,
+        SUM(CASE WHEN accepted_at IS NOT NULL OR status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED') THEN 1 ELSE 0 END) AS allAccepted,
+        SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END) AS allCompleted,
+        SUM(CASE WHEN status IN ('ACCEPTED', 'IN_PROGRESS') THEN 1 ELSE 0 END) AS currentHires,
+        SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS currentResponses,
+        SUM(CASE WHEN created_at >= ? AND created_at < ? THEN 1 ELSE 0 END) AS previousResponses,
+        SUM(CASE WHEN COALESCE(accepted_at, created_at) >= ? AND (accepted_at IS NOT NULL OR status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED')) THEN 1 ELSE 0 END) AS currentAccepted,
+        SUM(CASE WHEN COALESCE(accepted_at, created_at) >= ? AND COALESCE(accepted_at, created_at) < ? AND (accepted_at IS NOT NULL OR status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED')) THEN 1 ELSE 0 END) AS previousAccepted,
+        SUM(CASE WHEN MAX(COALESCE(worker_confirmed_at, created_at), COALESCE(owner_confirmed_at, created_at)) >= ? AND status = 'COMPLETED' THEN 1 ELSE 0 END) AS currentCompleted
+      FROM interactions
+      WHERE owner_id = ? AND kind = 'job'
+    `).bind(
+      currentStart,
+      previousStart,
+      currentStart,
+      currentStart,
+      previousStart,
+      currentStart,
+      currentStart,
+      userId,
+    ).first<Record<string, unknown>>(),
+  ]);
 
   // Headline counts are lifetime totals. Period-specific counts remain available
   // separately for trends; deleting a listing must never rewrite this history.
-  const jobsPosted = asCount(snapshot?.total);
-  const hired = asCount(allAccepted?.count);
-  const completed = asCount(allCompleted?.count);
-  const jobsPostedInPeriod = asCount(periodJobs?.currentCount);
-  const hiredInPeriod = asCount(periodAccepted?.currentCount);
-  const completedInPeriod = asCount(periodCompleted?.currentCount);
-  const interested = period === "all" ? asCount(allResponses?.count) : asCount(periodResponses?.currentCount);
-  const active = asCount(snapshot?.active);
-  const currentHiresRow = await c.env.DB.prepare(`
-    SELECT COUNT(*) AS count FROM interactions
-    WHERE owner_id = ? AND kind = 'job' AND status IN ('ACCEPTED', 'IN_PROGRESS')
-  `).bind(userId).first();
+  const jobsPosted = asCount(jobAgg?.total);
+  const hired = asCount(interactionAgg?.allAccepted);
+  const completed = asCount(interactionAgg?.allCompleted);
+  const jobsPostedInPeriod = asCount(jobAgg?.currentJobsCount);
+  const hiredInPeriod = asCount(interactionAgg?.currentAccepted);
+  const completedInPeriod = asCount(interactionAgg?.currentCompleted);
+  const interested = period === "all" ? asCount(interactionAgg?.allResponses) : asCount(interactionAgg?.currentResponses);
+  const active = asCount(jobAgg?.active);
 
   return ok(c, {
     jobsPosted,
     active,
     interested,
     hired,
-    currentHires: asCount(currentHiresRow?.count),
+    currentHires: asCount(interactionAgg?.currentHires),
     completed,
     jobsPostedInPeriod,
     hiredInPeriod,
     completedInPeriod,
     acceptedJobs: hired,
     activeJobsPosted: active,
-    pendingResponses: asCount(pending?.count),
+    pendingResponses: asCount(interactionAgg?.pendingResponses),
     period,
     trends: {
-      jobsPosted: period === "all" ? null : trendPct(jobsPostedInPeriod, asCount(periodJobs?.previousCount)),
-      interested: period === "all" ? null : trendPct(interested, asCount(periodResponses?.previousCount)),
-      hired: period === "all" ? null : trendPct(hiredInPeriod, asCount(periodAccepted?.previousCount)),
+      jobsPosted: period === "all" ? null : trendPct(jobsPostedInPeriod, asCount(jobAgg?.previousJobsCount)),
+      interested: period === "all" ? null : trendPct(interested, asCount(interactionAgg?.previousResponses)),
+      hired: period === "all" ? null : trendPct(hiredInPeriod, asCount(interactionAgg?.previousAccepted)),
       active: null,
     },
   });
@@ -696,7 +597,7 @@ jobRoutes.get("/provider/recent", requireAuth, async (c) => {
     LEFT JOIN roles r ON r.id = j.role_id
     LEFT JOIN categories cat ON cat.id = j.category_id
     WHERE j.owner_id = ? AND NOT EXISTS (SELECT 1 FROM user_hidden_job_history h WHERE h.user_id=? AND h.job_id=j.id) AND (
-      UPPER(j.status) IN ('PUBLISHED', 'PAUSED', 'FILLED', 'COMPLETED', 'EXPIRED')
+      UPPER(j.status) IN ('PUBLISHED', 'PENDING_REVIEW', 'PAUSED', 'FILLED', 'COMPLETED', 'EXPIRED')
       OR (j.status = 'DELETED' AND EXISTS (
         SELECT 1 FROM interactions i WHERE i.job_id = j.id AND i.kind = 'job' AND i.status = 'COMPLETED'
       ))
@@ -766,6 +667,60 @@ jobRoutes.get("/provider/recent", requireAuth, async (c) => {
   }));
 
   return ok(c, jobsWithApplicants);
+});
+
+// ── GET /jobs/:id/edit (Owner-only canonical V2 draft hydration) ──
+jobRoutes.get("/:id/edit", requireAuth, async (c) => {
+  const langParam = supportedLanguageSchema.catch("en").parse(c.req.query("lang") || "en");
+  const data = await getJobForEditWorkflow(c.env.DB, c.req.param("id"), c.get("userId"), langParam);
+  return ok(c, data);
+});
+
+// ── POST /jobs/:id/repost (Create new listing from historical job) ──
+jobRoutes.post("/:id/repost", requireAuth, async (c) => {
+  const userId = c.get("userId");
+  await rateLimit(c.env.DB, `publish:${userId}`, 30, 86400);
+  const rawBody = await c.req.json().catch(() => ({}));
+  const parsed = z
+    .object({
+      startsAt: z.number().int().positive().optional(),
+      submissionKey: z.string().min(8).max(100).optional(),
+    })
+    .parse(rawBody);
+  const result = await repostJobWorkflow(c.env, c.req.param("id"), userId, parsed);
+  if (result.triggerMatch) {
+    const matchTask = result.triggerMatch();
+    if (c.executionCtx && typeof c.executionCtx.waitUntil === "function") {
+      c.executionCtx.waitUntil(matchTask);
+    } else {
+      void matchTask;
+    }
+  }
+  return ok(c, result.data);
+});
+
+// ── POST /jobs/:id/close (Explicit owner closure) ──
+jobRoutes.post("/:id/close", requireAuth, async (c) => {
+  const userId = c.get("userId");
+  await rateLimit(c.env.DB, `job-write:${userId}`, 60, 3600);
+  const body = await c.req.json().catch(() => ({}));
+  return ok(c, await closeJobWorkflow(c.env.DB, c.req.param("id"), userId, body));
+});
+
+// ── POST /jobs/:id/demo (Independent demo lifecycle tracking) ──
+jobRoutes.post("/:id/demo", requireAuth, async (c) => {
+  const userId = c.get("userId");
+  await rateLimit(c.env.DB, `job-demo:${userId}`, 60, 3600);
+  const body = await c.req.json().catch(() => ({}));
+  return ok(c, await manageJobDemoWorkflow(c.env.DB, c.req.param("id"), userId, body));
+});
+
+// ── POST /jobs/:id/report (Listing / demo-abuse safety reporting) ──
+jobRoutes.post("/:id/report", requireAuth, async (c) => {
+  const userId = c.get("userId");
+  await rateLimit(c.env.DB, `job-report:${userId}`, 20, 86400);
+  const body = await c.req.json().catch(() => ({}));
+  return ok(c, await reportJobWorkflow(c.env.DB, c.req.param("id"), userId, body));
 });
 
 // ── GET /jobs/:id (Job Details) ──
@@ -897,7 +852,7 @@ jobRoutes.get("/:id", async (c) => {
           i.id as applicationId,
           u.id,
           u.name,
-          CASE WHEN i.status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED') THEN u.phone ELSE NULL END as phone,
+          CASE WHEN i.status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED') AND u.suspended=0 AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.user_id=i.owner_id AND b.target_id=i.worker_id) OR (b.user_id=i.worker_id AND b.target_id=i.owner_id)) THEN u.phone ELSE NULL END as phone,
           u.area,
           u.photo_url as photoUrl,
           i.created_at as appliedAt,
@@ -938,6 +893,69 @@ jobRoutes.get("/:id", async (c) => {
     }
   }
 
+  let canonicalPayloadStr: string | null = null;
+  let schemaVersion = 1;
+  let moderationStatus = "approved";
+  let teachingMode: string | null = null;
+  try {
+    const v2Meta = await c.env.DB
+      .prepare(
+        `SELECT schema_version AS schemaVersion, canonical_payload AS canonicalPayload,
+                moderation_status AS moderationStatus, teaching_mode AS teachingMode
+         FROM jobs WHERE id = ?`,
+      )
+      .bind(job.id)
+      .first<{
+        schemaVersion?: number | null;
+        canonicalPayload?: string | null;
+        moderationStatus?: string | null;
+        teachingMode?: string | null;
+      }>();
+    if (v2Meta) {
+      schemaVersion = v2Meta.schemaVersion ?? 1;
+      canonicalPayloadStr = v2Meta.canonicalPayload ?? null;
+      moderationStatus = v2Meta.moderationStatus ?? "approved";
+      teachingMode = v2Meta.teachingMode ?? null;
+    }
+  } catch {
+    // Graceful pre-0039 fallback
+  }
+
+  const hydratedDraft = hydrateJobDraftV2FromStorage(
+    {
+      id: job.id,
+      schema_version: schemaVersion,
+      canonical_payload: canonicalPayloadStr,
+      category_id: job.categoryId,
+      role_id: job.roleId,
+      title: job.customTitle ?? job.title,
+      details: job.details,
+      workers: job.workers,
+      pay_paise: job.payPaise,
+      pay_unit: job.payUnit,
+      paid_when: job.paidWhen,
+      duration: job.duration,
+      starts_at: job.startsAt,
+      ends_at: job.endsAt,
+      start_time: job.startTime,
+      end_time: job.endTime,
+      experience: job.experience,
+      latitude: job.latitude ?? 0,
+      longitude: job.longitude ?? 0,
+      area: job.area,
+      address: job.address,
+      extras,
+      form_data: job.formData,
+      teaching_mode: teachingMode,
+    },
+    "en",
+  );
+  const projectedV2 = projectJobV2ForViewer(hydratedDraft, {
+    isOwner,
+    isAcceptedWorker: Boolean(isAccepted),
+  });
+  const assignments = await fetchJobAssignments(c.env.DB, job.id);
+
   return ok(c, {
     ...job,
     applicantCount,
@@ -946,159 +964,34 @@ jobRoutes.get("/:id", async (c) => {
     applicants,
     extras,
     myApplication,
+    schemaVersion,
+    moderationStatus,
+    teachingMode: projectedV2.teachingMode,
+    isOnlineOnly: projectedV2.isOnlineOnly,
+    assignments,
+    v2: projectedV2,
   });
 });
 
-// ── PUT /jobs/:id (In-Place Update) ──
+// ── PUT /jobs/:id (In-Place Update — V2 Canonical + V1 Adapter) ──
 jobRoutes.put("/:id", requireAuth, async (c) => {
   const jobId = c.req.param("id");
   const userId = c.get("userId");
   await rateLimit(c.env.DB, `job-write:${userId}`, 60, 3600);
-  const input = jobSchema.parse(await c.req.json());
-
-  if (input.startsAt < now() - 86400 || input.startsAt > now() + 366 * 86400) {
-    throw new ApiError("INVALID_DATE");
-  }
-  if (
-    (input.duration === "few" && (!input.endsAt || input.endsAt <= input.startsAt)) ||
-    (input.duration !== "few" && input.endsAt !== null) ||
-    (input.hours === "custom" && input.endTime <= input.startTime)
-  ) {
-    throw new ApiError("INVALID_SCHEDULE", 400, "Please check the end date and working hours.");
-  }
-
-  const db = drizzle(c.env.DB);
-  const existing = await db
-    .select()
-    .from(jobs)
-    .where(eq(jobs.id, jobId))
-    .get();
-
-  if (!existing) {
-    throw new ApiError("JOB_NOT_FOUND", 404);
-  }
-  if (existing.ownerId !== userId) {
-    throw new ApiError("UNAUTHORIZED", 403, "You do not have permission to edit this job.");
-  }
-  if (["CANCELLED", "DELETED"].includes(existing.status)) {
-    throw new ApiError("INVALID_TRANSITION", 400, "Closed jobs cannot be edited.");
-  }
-  const reservedRes = await c.env.DB.prepare(
-    "SELECT COUNT(*) AS count FROM interactions WHERE job_id=? AND kind='job' AND status IN ('ACCEPTED','IN_PROGRESS','COMPLETED')",
-  ).bind(jobId).first<{ count: number }>();
-  if (input.workers < asCount(reservedRes?.count)) {
-    throw new ApiError("CAPACITY_BELOW_RESERVED", 409, "Required members cannot be fewer than workers already accepted.");
-  }
-  const resolved = await resolveJobCategoryAndRole(db, input.categoryId, input.roleId);
-  input.categoryId = resolved.categoryId;
-  input.roleId = resolved.roleId;
-
-  try {
-    await db
-      .update(jobs)
-      .set({
-      categoryId: input.categoryId,
-      roleId: input.roleId,
-      title: input.title,
-      area: input.area,
-      address: input.address,
-      latitude: input.latitude,
-      longitude: input.longitude,
-      startsAt: input.startsAt,
-      duration: input.duration,
-      endsAt: input.endsAt,
-      hours: input.hours,
-      startTime: input.startTime,
-      endTime: input.endTime,
-      workers: input.workers,
-      experience: input.experience,
-      payPaise: input.payPaise,
-      payUnit: input.payUnit,
-      paidWhen: input.paidWhen,
-      extras: input.extras,
-      details: input.details,
-      formData: input.formData || existing.formData || null,
-      })
-      .where(and(eq(jobs.id, jobId), eq(jobs.ownerId, userId)));
-  } catch (error) {
-    const message = String(error instanceof Error ? error.message : error);
-    if (message.includes("CAPACITY_BELOW_RESERVED")) {
-      throw new ApiError("CAPACITY_BELOW_RESERVED", 409, "Required members cannot be fewer than workers already accepted.");
-    }
-    throw error;
-  }
-
-  return ok(c, { id: jobId, updated: true });
+  const rawBody = (await c.req.json()) as Record<string, unknown>;
+  const result = await updateJobWorkflow(c.env, jobId, userId, rawBody);
+  return ok(c, result);
 });
 
 // ── POST /jobs/:id/apply ──
 jobRoutes.post("/:id/apply", requireAuth, async (c) => {
-  await rateLimit(c.env.DB, `job-apply:${c.get("userId")}`, 40, 3600);
-  const job = await drizzle(c.env.DB)
-    .select()
-    .from(jobs)
-    .where(eq(jobs.id, c.req.param("id")))
-    .get();
-  if (!job) {
-    throw new ApiError(
-      "JOB_NOT_FOUND",
-      404,
-      "This job is no longer available.",
-    );
-  }
-  const isExpired = !(job.duration === "ongoing" || (job.endsAt != null && job.endsAt >= now() - 7 * 86400) || job.startsAt >= now() - 30 * 86400);
-  if (job.status !== "PUBLISHED" || isExpired) {
-    throw new ApiError(
-      "JOB_NOT_AVAILABLE",
-      409,
-      "This job is no longer accepting applications.",
-    );
-  }
-  if (job.ownerId === c.get("userId")) {
-    throw new ApiError(
-      "SELF_APPLICATION",
-      400,
-      "Security Violation: You are the creator of this job posting and cannot apply to it.",
-    );
-  }
-  const id = crypto.randomUUID();
-  let result;
-  try {
-    const roleRow = await c.env.DB.prepare("SELECT name FROM roles WHERE id=?").bind(job.roleId).first<{ name: string }>();
-    const roleName = roleRow?.name || "Worker";
-    const titleSnapshot = job.title || roleName;
-    try {
-      result = await c.env.DB.prepare(
-        "INSERT INTO interactions(id,kind,job_id,owner_id,worker_id,status,details,created_at,job_title_snapshot,role_name_snapshot,pay_paise_snapshot,pay_unit_snapshot) VALUES(?,'job',?,?,?,'PENDING','',?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id",
-      )
-        .bind(id, job.id, job.ownerId, c.get("userId"), now(), titleSnapshot, roleName, job.payPaise, job.payUnit)
-        .first();
-    } catch (insertErr) {
-      const errStr = String(insertErr);
-      if (errStr.includes("no such column")) {
-        result = await c.env.DB.prepare(
-          "INSERT INTO interactions(id,kind,job_id,owner_id,worker_id,status,details,created_at) VALUES(?,'job',?,?,?,'PENDING','',?) ON CONFLICT DO NOTHING RETURNING id",
-        )
-          .bind(id, job.id, job.ownerId, c.get("userId"), now())
-          .first();
-      } else {
-        throw insertErr;
-      }
-    }
-  } catch (error) {
-    const message = String(error instanceof Error ? error.message : error);
-    if (message.includes("JOB_UNAVAILABLE")) throw new ApiError("JOB_UNAVAILABLE", 409, "This job is no longer accepting applications.");
-    throw error;
-  }
-  if (!result)
-    throw new ApiError(
-      "APPLICATION_EXISTS",
-      409,
-      "You've already applied to this job.",
-    );
+  const userId = c.get("userId");
+  await rateLimit(c.env.DB, `job-apply:${userId}`, 40, 3600);
+  const rawBody = await c.req.json().catch(() => ({}));
+  const result = await applyToJobV2Workflow(c.env.DB, c.req.param("id"), userId, rawBody);
 
   if (c.executionCtx && c.env.PUSH_DELIVERIES) {
     c.executionCtx.waitUntil(dispatchPendingPushes(c.env).catch(() => {}));
   }
-  return ok(c, { id });
+  return ok(c, result);
 });

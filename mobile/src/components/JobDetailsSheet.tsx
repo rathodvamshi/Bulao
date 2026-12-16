@@ -13,6 +13,8 @@ import {
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { colors } from "./ui";
 import type { Job } from "../api/types";
+import { formatCompensationLabel } from "@bulao/domain";
+import { useLanguageStore } from "../i18n";
 
 interface JobDetailsSheetProps {
   job: Job | null;
@@ -90,7 +92,12 @@ export function JobDetailsSheet({ job, onClose }: JobDetailsSheetProps) {
   const visibleJob = displayJob;
 
   const payInRupees = visibleJob.payPaise / 100;
-  const payDisplay = `₹${payInRupees.toLocaleString("en-IN", { maximumFractionDigits: 2 })} / ${visibleJob.payUnit.toLowerCase()}`;
+  const language = useLanguageStore((s) => s.language);
+  const payDisplay = visibleJob.v2?.compensation
+    ? formatCompensationLabel(visibleJob.v2.compensation, language)
+    : payInRupees <= 1
+      ? "Negotiable"
+      : `₹${payInRupees.toLocaleString("en-IN", { maximumFractionDigits: 2 })} / ${visibleJob.payUnit.toLowerCase()}`;
   const startDate = new Date(visibleJob.startsAt * 1000);
   const isToday = new Date().toDateString() === startDate.toDateString();
   const timeString = startDate.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });

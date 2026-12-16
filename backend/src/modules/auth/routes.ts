@@ -69,6 +69,8 @@ async function dispatchLoginOtp(
       expiresIn: result.expiresIn,
       resendAfter: result.resendAfter,
       otpLength: result.otpLength,
+      deliveryConfirmed: result.deliveryConfirmed,
+      providerStatus: result.providerStatus,
     });
   } catch (error) {
     audit(c, {

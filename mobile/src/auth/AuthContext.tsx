@@ -13,7 +13,7 @@ import React, { createContext, useContext, useEffect, useState, useCallback, use
 import type { AuthState, AuthStatus, UserData, SessionData } from './authTypes';
 import * as authService from './authService';
 import { setAuthTokenGetter } from '../api/client';
-import { usePostWorkStore } from '../features/post-work/store';
+import { useJobDraftStore } from "../features/post-job/store/useJobDraftStore";
 import { unregisterAndroidPush } from '../notifications/registration';
 
 type AuthContextValue = {
@@ -133,7 +133,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
    */
   const login = useCallback((user: UserData, session: SessionData) => {
     console.log('Auth context: Login');
-    usePostWorkStore.getState().resetFlow();
+    void useJobDraftStore.getState().setActiveUser(user.id);
     // Publish the token before navigating or mounting protected queries.
     sessionTokenRef.current = session.token;
     setAuthTokenGetter(() => session.token);
@@ -158,7 +158,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     if (currentToken && logoutInProgress.current === currentToken) return;
     if (currentToken) logoutInProgress.current = currentToken;
     console.log('Auth context: Logout');
-    usePostWorkStore.getState().resetFlow();
+    void useJobDraftStore.getState().setActiveUser(null);
     // Detach this installation before revoking its bearer session. UI state is
     // cleared immediately, while the server calls remain ordered for privacy.
     const unregisterDevice = unregisterAndroidPush(currentToken);

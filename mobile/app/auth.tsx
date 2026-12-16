@@ -133,6 +133,9 @@ function AuthContent({ fontsReady }: { fontsReady: boolean }) {
       const res = await sendOtp(fullPhone, idempotencyKey);
 
       if (!mounted.current) return;
+      if (!res?.requestId || res.deliveryConfirmed !== true) {
+        throw new Error("We couldn't confirm your OTP was sent. Please try again.");
+      }
       setChallenge({
         requestId: res.requestId,
         expiresIn: res.expiresIn || 300,
@@ -207,6 +210,7 @@ function OtpStep({
   const [otp, setOtp] = useState<string[]>(() => Array(challenge.otpLength).fill(""));
   const [loading, setLoading] = useState<"verify" | "resend" | null>(null);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [clock, setClock] = useState(Date.now());
   const [resendAt, setResendAt] = useState(() => Date.now() + challenge.resendAfter * 1000);
   const [expiresAt, setExpiresAt] = useState(() => Date.now() + challenge.expiresIn * 1000);
@@ -291,6 +295,7 @@ function OtpStep({
     onBusyChange(true);
     setLoading("verify");
     setError("");
+    setNotice("");
 
     try {
       const result = await verifyLoginOtp("+91" + phone, current.requestId, otpCode);
@@ -322,10 +327,14 @@ function OtpStep({
     onBusyChange(true);
     setLoading("resend");
     setError("");
+    setNotice("");
 
     try {
       const res = await resendOtp("+91" + phone, current.requestId, newRequestIdempotencyKey());
       if (!mounted.current) return;
+      if (!res?.requestId || res.deliveryConfirmed !== true) {
+        throw new Error("We couldn't confirm your OTP was resent. Please try again.");
+      }
 
       setCurrent({
         requestId: res.requestId || current.requestId,
@@ -336,6 +345,7 @@ function OtpStep({
       setOtp(Array(res.otpLength || current.otpLength).fill(""));
       setExpiresAt(Date.now() + (res.expiresIn || current.expiresIn) * 1000);
       setResendAt(Date.now() + (res.resendAfter || current.resendAfter) * 1000);
+      setNotice(`New OTP sent to +91 ****** ${phone.slice(-4)}`);
       focusAfterResend.current = true;
     } catch (failure) {
       if (mounted.current) showFailure(failure);
@@ -351,18 +361,18 @@ function OtpStep({
     const digits = value.replace(/\D/g, "");
     const start = digits.length >= current.otpLength ? 0 : idx;
     setError("");
-    let filledCode: string | null = null;
-    setOtp((previous) => {
-      const next = [...previous];
-      if (!digits) next[idx] = "";
-      else for (let offset = 0; offset < Math.min(digits.length, current.otpLength - start); offset++) next[start + offset] = digits[offset]!;
-      if (next.every(Boolean)) {
-        filledCode = next.join("");
+    setNotice("");
+    const next = [...otp];
+    if (!digits) {
+      next[idx] = "";
+    } else {
+      for (let offset = 0; offset < Math.min(digits.length, current.otpLength - start); offset++) {
+        next[start + offset] = digits[offset]!;
       }
-      return next;
-    });
-    if (filledCode) {
-      void onVerify(filledCode);
+    }
+    setOtp(next);
+    if (next.every(Boolean)) {
+      void onVerify(next.join(""));
     } else if (digits) {
       inputs.current[Math.min(current.otpLength - 1, start + digits.length)]?.focus();
     }
@@ -408,6 +418,7 @@ function OtpStep({
             onChangeText={(value) => onChange(index, value)}
             onKeyPress={({ nativeEvent }) => { if (nativeEvent.key === "Backspace" && !digit && index > 0) inputs.current[index - 1]?.focus(); }}
             autoComplete={index === 0 ? "sms-otp" : "off"}
+            importantForAutofill={index === 0 ? "yes" : "no"}
             textContentType={index === 0 ? "oneTimeCode" : "none"}
             accessibilityLabel={`OTP digit ${index + 1}`}
             selectionColor={COLORS.green}
@@ -427,6 +438,7 @@ function OtpStep({
         </TouchableOpacity>
       </View>
       {expired && <Text style={styles.errorText}>Code expired. Request a new OTP.</Text>}
+      {!!notice && !error && <Text accessibilityLiveRegion="polite" style={styles.compactSub}>{notice}</Text>}
       {!!error && <Text accessibilityRole="alert" style={styles.errorText}>{error}</Text>}
       <TouchableOpacity
         style={[styles.btnCompact, !canVerify && styles.btnDisabled]}

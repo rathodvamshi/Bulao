@@ -1740,7 +1740,7 @@ export default function FindWork() {
                     </View>
                   ) : null
                 }
-                contentContainerStyle={{ padding: 16, paddingBottom: 108, gap: 12 }}
+                contentContainerStyle={{ paddingTop: 12, paddingBottom: 108 }}
                 showsVerticalScrollIndicator={false}
                 refreshControl={
                   <RefreshControl
@@ -1797,170 +1797,98 @@ export default function FindWork() {
                     }
                   }
 
-                  const payDisplay = `₹${Math.round(item.payPaise / 100).toLocaleString("en-IN")} / ${(item.payUnit || "month").toLowerCase()}`;
+                  const payDisplay =
+                    item.payPaise <= 100
+                      ? "Negotiable"
+                      : `₹${Math.round(item.payPaise / 100).toLocaleString("en-IN")} / ${(item.payUnit || "month").toLowerCase()}`;
 
                   const openedFromNotification = item.id === notificationApplicationId;
-                  return (
-                    <View style={[styles.appCard, openedFromNotification && styles.notificationTargetCard]}>
-                      {openedFromNotification && (
-                        <View style={styles.notificationTargetBadge}>
-                          <Ionicons name="checkmark-circle" size={14} color="#087653" />
-                          <Text style={styles.notificationTargetText}>Accepted application</Text>
-                        </View>
-                      )}
-                      {/* Top Provider / Employer Row (matches JobCard header) */}
-                      <View style={styles.appProviderRow}>
-                        <Pressable
-                          style={styles.appProviderProfilePressable}
-                          onPress={() => {
-                            if (item.otherId) {
-                              router.push({
-                                pathname: "/profile/[id]",
-                                params: { id: item.otherId, jobId: item.jobId },
-                              });
-                            }
-                          }}
-                          accessibilityRole="button"
-                          accessibilityLabel={`View ${item.otherName || "employer"}'s profile`}
-                          hitSlop={4}
-                        >
-                          <View style={styles.appProviderAvatar}>
-                            {item.otherPhotoUrl ? (
-                              <AppImage
-                                source={{ uri: item.otherPhotoUrl }}
-                                style={StyleSheet.absoluteFill}
-                                contentFit="cover"
-                              />
-                            ) : (
-                              <Ionicons name="person" size={15} color="#176B58" />
-                            )}
-                          </View>
-                          <View style={styles.appProviderIdentity}>
-                            <Text style={styles.appProviderName} numberOfLines={1}>
-                              {item.otherName || "Work provider"}
-                            </Text>
-                            <View style={styles.appRatingRow}>
-                              <Ionicons name="shield-checkmark" size={11} color="#176B58" />
-                              <Text style={styles.appVerifiedTagText}>Verified employer</Text>
-                            </View>
-                          </View>
-                        </Pressable>
-
-                        {/* Pay Badge (matches JobCard pay badge) */}
-                        <View style={styles.appPayBadge}>
-                          <Text style={styles.appPayText}>{payDisplay}</Text>
-                        </View>
-                      </View>
-
-                      {/* Horizontal line half of the card */}
-                      <View style={styles.appHalfDivider} />
-
-                      {/* Title & Status Badge Row */}
-                      <View style={styles.appTitleHeaderRow}>
-                        <Text style={styles.appTitle} numberOfLines={2}>
-                          {formatJobTitle(item.title)}
-                        </Text>
-                        {!isCompleted && <View
-                          style={[
-                            styles.appBadge,
-                            isAccepted && styles.appBadgeAccepted,
-                            isInProgress && styles.appBadgeInProgress,
-                            (isAwaitingMyConfirmation || isAwaitingProviderConfirmation) && styles.appBadgeCompletion,
-                            isPending && styles.appBadgePending,
-                            isRejected && styles.appBadgeRejected,
-                            (isCancelled || isWithdrawn) && styles.appBadgeCancelled,
-                            isCompleted && styles.appBadgeCompleted,
-                          ]}
-                        >
-                          <Text
-                            style={[
-                              styles.appBadgeText,
-                              isAccepted && styles.appBadgeAcceptedText,
-                              isInProgress && styles.appBadgeInProgressText,
-                              (isAwaitingMyConfirmation || isAwaitingProviderConfirmation) && styles.appBadgeCompletionText,
-                              isPending && styles.appBadgePendingText,
-                              isRejected && styles.appBadgeRejectedText,
-                              (isCancelled || isWithdrawn) && styles.appBadgeCancelledText,
-                              isCompleted && styles.appBadgeCompletedText,
-                            ]}
-                          >
-                            {isAwaitingMyConfirmation
-                              ? "Confirm work"
-                              : isAwaitingProviderConfirmation
-                              ? "Waiting"
-                              : isInProgress
-                              ? "In progress"
-                              : isAccepted
-                              ? "Accepted"
-                              : isPending
-                              ? "Pending Review"
-                              : isRejected
+                  const statusTone: "accepted" | "in_progress" | "completion" | "pending" | "rejected" | "cancelled" | "completed" =
+                    (isAwaitingMyConfirmation || isAwaitingProviderConfirmation)
+                      ? "completion"
+                      : isInProgress
+                        ? "in_progress"
+                        : isAccepted
+                          ? "accepted"
+                          : isPending
+                            ? "pending"
+                            : isRejected
+                              ? "rejected"
+                              : isCompleted
+                                ? "completed"
+                                : "cancelled";
+                  const statusLabel = isAwaitingMyConfirmation
+                    ? "Confirm work"
+                    : isAwaitingProviderConfirmation
+                      ? "Waiting"
+                      : isInProgress
+                        ? "In progress"
+                        : isAccepted
+                          ? "Accepted"
+                          : isPending
+                            ? "Pending Review"
+                            : isRejected
                               ? "Rejected"
                               : isCompleted
-                              ? "Completed"
-                              : isWithdrawn
-                              ? "Withdrawn"
-                              : "Cancelled"}
-                          </Text>
-                        </View>}
-                      </View>
+                                ? "Completed"
+                                : isWithdrawn
+                                  ? "Withdrawn"
+                                  : "Cancelled";
 
-                      {/* Location Capsule Row (matches JobCard location row) */}
-                      <View style={[styles.appLocationRow, isCompleted && styles.historyLocationGrid]}>
-                        {isCompleted ? (
-                          <>
-                            <View style={styles.historyLocationCell}>
-                              <View style={styles.appLocationIcon}>
-                                <Ionicons name="location" size={15} color="#176B58" />
-                              </View>
-                              <View style={styles.historyLocationCopy}>
-                                <Text style={styles.historyLocationValue} numberOfLines={1}>
-                                  {item.area || "Worksite location"}
-                                </Text>
-                              </View>
-                            </View>
-                          </>
-                        ) : (
-                          <>
-                            <View style={styles.appLocationIcon}>
-                              <Ionicons name="location" size={15} color="#176B58" />
-                            </View>
-                            <Text style={styles.appLocationText} numberOfLines={1}>
-                              {item.area || "Worksite location"}
-                            </Text>
-                            <View style={styles.appCategoryPill}>
-                              <Text style={styles.appCategoryPillText} numberOfLines={1}>
-                                {item.roleName || item.categoryName || "Work"}
-                              </Text>
-                            </View>
-                          </>
-                        )}
-                      </View>
+                  const matchedJob = item.jobId ? jobs.find((j) => j.id === item.jobId) : undefined;
+                  const jobForCard: Job = {
+                    id: item.jobId || item.id,
+                    ownerId: item.ownerId,
+                    ownerName: item.otherName || matchedJob?.ownerName || "Work provider",
+                    ownerPhotoUrl: item.otherPhotoUrl || matchedJob?.ownerPhotoUrl || undefined,
+                    ownerRating: item.otherRating ?? matchedJob?.ownerRating,
+                    ownerReviewsCount: item.otherTotalReviews ?? matchedJob?.ownerReviewsCount,
+                    ownerVerified: matchedJob?.ownerVerified,
+                    title: item.title,
+                    area: item.area || matchedJob?.area || "Worksite location",
+                    distanceKm: matchedJob?.distanceKm,
+                    startsAt:
+                      item.startsAt && Number.isFinite(item.startsAt)
+                        ? item.startsAt
+                        : item.scheduledAt && Number.isFinite(item.scheduledAt)
+                          ? item.scheduledAt
+                          : item.createdAt || Math.floor(Date.now() / 1000),
+                    startTime: item.startTime || matchedJob?.startTime,
+                    endTime: item.endTime || matchedJob?.endTime,
+                    workers: matchedJob?.workers ?? 1,
+                    acceptedCount: matchedJob?.acceptedCount,
+                    remainingWorkers: matchedJob?.remainingWorkers,
+                    payPaise: item.payPaise,
+                    payUnit: item.payUnit || "month",
+                    details: item.details || "",
+                    status: item.status,
+                    categoryName: item.categoryName,
+                    roleName: item.roleName,
+                    v2: matchedJob?.v2,
+                    myApplication: { id: item.id, status: item.status },
+                  };
 
-                      {/* Completed history keeps date, time and category together in one compact grid. */}
-                      <View style={[styles.appInfoGrid, isCompleted && styles.historyInfoGrid]}>
-                        <View style={styles.appInfoCell}>
-                          <Text style={styles.appInfoLabel}>DATE</Text>
-                          <Text style={styles.appInfoValue} numberOfLines={1}>
-                            {dateDisplay}
-                          </Text>
-                        </View>
-                        <View style={styles.appInfoDivider} />
-                        <View style={styles.appInfoCell}>
-                          <Text style={styles.appInfoLabel}>TIME</Text>
-                          <Text style={[styles.appInfoValue, isCompleted && styles.historyTimeValue]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.82}>
-                            {isCompleted ? historyTimeDisplay : timeDisplay}
-                          </Text>
-                        </View>
-                        <View style={styles.appInfoDivider} />
-                        <View style={styles.appInfoCell}>
-                          <Text style={styles.appInfoLabel}>CATEGORY</Text>
-                          <Text style={styles.appInfoValue} numberOfLines={1}>
-                            {item.categoryName || item.roleName || "General"}
-                          </Text>
-                        </View>
-                      </View>
-
+                  return (
+                    <JobCard
+                      job={jobForCard}
+                      onViewDetails={(target) => router.push(`/jobs/${target.id}`)}
+                      highlighted={openedFromNotification}
+                      banner={
+                        openedFromNotification ? (
+                          <View style={styles.notificationTargetBadge}>
+                            <Ionicons name="checkmark-circle" size={14} color="#087653" />
+                            <Text style={styles.notificationTargetText}>Accepted application</Text>
+                          </View>
+                        ) : undefined
+                      }
+                      statusBadge={!isCompleted ? { label: statusLabel, tone: statusTone } : undefined}
+                      thirdMetric={{
+                        label: "CATEGORY",
+                        value: item.categoryName || item.roleName || "General",
+                      }}
+                      hideDefaultButtons
+                      footerSlot={
+                        <>
                       {/* Contact Unlocked Card (when accepted / in-progress) with direct Call button */}
                       {isAccepted && (
                         <View style={styles.contactUnlockedBox}>
@@ -2173,7 +2101,9 @@ export default function FindWork() {
                           ) : null}
                         </View>
                       ) : null}
-                    </View>
+                        </>
+                      }
+                    />
                   );
                 }}
               />

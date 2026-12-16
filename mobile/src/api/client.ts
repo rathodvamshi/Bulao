@@ -28,6 +28,51 @@ export function setAuthExpiredHandler(handler: () => void) {
 // In-flight deduplication map for concurrent GET requests
 const inFlightGets = new Map<string, Promise<any>>();
 
+export type NetworkDiagnosticEntry = {
+  method: string;
+  path: string;
+  status: number;
+  durationMs: number;
+  responseBytes: number;
+  deduped: boolean;
+  timestamp: number;
+};
+
+const devNetworkLog: NetworkDiagnosticEntry[] = [];
+
+function recordDevNetworkMetric(entry: NetworkDiagnosticEntry) {
+  if (typeof __DEV__ !== "undefined" && __DEV__) {
+    devNetworkLog.push(entry);
+    if (devNetworkLog.length > 250) devNetworkLog.shift();
+  }
+}
+
+export function getNetworkDiagnosticsSummary() {
+  if (typeof __DEV__ === "undefined" || !__DEV__) {
+    return null;
+  }
+  const byEndpoint: Record<string, { count: number; deduped: number; failures: number; totalMs: number; totalBytes: number }> = {};
+  for (const item of devNetworkLog) {
+    const key = `${item.method} ${item.path.split("?")[0]}`;
+    const bucket = (byEndpoint[key] ??= { count: 0, deduped: 0, failures: 0, totalMs: 0, totalBytes: 0 });
+    bucket.count += 1;
+    if (item.deduped) bucket.deduped += 1;
+    if (item.status >= 400 || item.status === 0) bucket.failures += 1;
+    bucket.totalMs += item.durationMs;
+    bucket.totalBytes += item.responseBytes;
+  }
+  return {
+    totalRequests: devNetworkLog.length,
+    dedupedRequests: devNetworkLog.filter((e) => e.deduped).length,
+    failedRequests: devNetworkLog.filter((e) => e.status >= 400 || e.status === 0).length,
+    byEndpoint,
+  };
+}
+
+export function resetNetworkDiagnostics() {
+  devNetworkLog.length = 0;
+}
+
 async function executeApi<T>(
   base: string,
   path: string,
@@ -35,6 +80,7 @@ async function executeApi<T>(
   reqMethod: string,
   token: string | null,
 ): Promise<T> {
+  const startedAt = Date.now();
   let response: Response;
   try {
     response = await fetchWithTimeout(
@@ -52,20 +98,55 @@ async function executeApi<T>(
       20000,
     );
   } catch (error) {
+    recordDevNetworkMetric({
+      method: reqMethod,
+      path,
+      status: 0,
+      durationMs: Date.now() - startedAt,
+      responseBytes: 0,
+      deduped: false,
+      timestamp: startedAt,
+    });
     console.error(`[API Network Error] ${reqMethod} ${path}:`, error);
     throw new ApiError("Check your connection and try again.", "NETWORK_ERROR");
   }
 
+  let rawText = "";
   let result;
   try {
-    result = await response.json();
+    if (typeof response.text === "function") {
+      rawText = await response.text();
+      result = JSON.parse(rawText);
+    } else {
+      result = await response.json();
+      rawText = JSON.stringify(result);
+    }
   } catch {
+    recordDevNetworkMetric({
+      method: reqMethod,
+      path,
+      status: response.status,
+      durationMs: Date.now() - startedAt,
+      responseBytes: rawText.length,
+      deduped: false,
+      timestamp: startedAt,
+    });
     console.error(`[API Invalid JSON] ${reqMethod} ${path} ${response.status}`);
     throw new ApiError(
       "The service is temporarily unavailable. Please try again.",
       "SERVICE_UNAVAILABLE",
     );
   }
+
+  recordDevNetworkMetric({
+    method: reqMethod,
+    path,
+    status: response.status,
+    durationMs: Date.now() - startedAt,
+    responseBytes: rawText.length,
+    deduped: false,
+    timestamp: startedAt,
+  });
 
   if (!response.ok || !result.success) {
     const requestId = result?.requestId ?? response.headers.get("X-Request-Id") ?? undefined;
@@ -114,6 +195,15 @@ export async function api<T>(
     const dedupeKey = `${token || "anon"}:${path}`;
     const pending = inFlightGets.get(dedupeKey);
     if (pending) {
+      recordDevNetworkMetric({
+        method: reqMethod,
+        path,
+        status: 200,
+        durationMs: 0,
+        responseBytes: 0,
+        deduped: true,
+        timestamp: Date.now(),
+      });
       return pending as Promise<T>;
     }
     const promise = executeApi<T>(base, path, body, reqMethod, token).finally(() => {

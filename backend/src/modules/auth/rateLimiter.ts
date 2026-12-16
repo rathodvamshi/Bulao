@@ -1,11 +1,8 @@
 import { ApiError } from "../../middleware/errors";
 import { AUTH_POLICY } from "./policy";
-import { consumeRollingRateLimits, type RollingRateLimitRule } from "./repository";
+import { consumeRollingRateLimits, rollbackRollingRateLimits, type RollingRateLimitRule } from "./repository";
 
-export async function enforceOtpSendRateLimits(
-  db: D1Database,
-  params: { phoneHash: string; ipHash: string; deviceHash?: string | null; nowSec: number },
-) {
+function buildOtpSendRules(params: { phoneHash: string; ipHash: string; deviceHash?: string | null }): RollingRateLimitRule[] {
   const rules: RollingRateLimitRule[] = [
     {
       key: `rl:p15:${params.phoneHash}`,
@@ -50,6 +47,14 @@ export async function enforceOtpSendRateLimits(
     );
   }
 
+  return rules;
+}
+
+export async function enforceOtpSendRateLimits(
+  db: D1Database,
+  params: { phoneHash: string; ipHash: string; deviceHash?: string | null; nowSec: number },
+) {
+  const rules = buildOtpSendRules(params);
   const result = await consumeRollingRateLimits(db, rules, params.nowSec);
   if (!result.allowed) {
     throw new ApiError(
@@ -59,6 +64,14 @@ export async function enforceOtpSendRateLimits(
       Math.max(1, result.retryAfter ?? 60),
     );
   }
+}
+
+export async function rollbackOtpSendRateLimits(
+  db: D1Database,
+  params: { phoneHash: string; ipHash: string; deviceHash?: string | null; nowSec: number },
+) {
+  if (typeof rollbackRollingRateLimits !== "function") return;
+  await rollbackRollingRateLimits(db, buildOtpSendRules(params), params.nowSec);
 }
 
 export async function enforceOtpVerifyRateLimits(

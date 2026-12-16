@@ -57,15 +57,24 @@ app.use(
     exposeHeaders: ["X-Request-Id", "Retry-After"],
   }),
 );
-app.use(
-  "*",
-  bodyLimit({
-    maxSize: 16384,
-    onError: () => {
-      throw new ApiError("BODY_TOO_LARGE", 413);
-    },
-  }),
-);
+const defaultBodyLimit = bodyLimit({
+  maxSize: 16384,
+  onError: () => {
+    throw new ApiError("BODY_TOO_LARGE", 413);
+  },
+});
+const jobsBodyLimit = bodyLimit({
+  maxSize: 65536,
+  onError: () => {
+    throw new ApiError("BODY_TOO_LARGE", 413);
+  },
+});
+app.use("*", async (c, next) => {
+  if (c.req.path.startsWith("/api/v1/jobs")) {
+    return jobsBodyLimit(c, next);
+  }
+  return defaultBodyLimit(c, next);
+});
 app.get("/share/jobs/:id", (c) => {
   const id = c.req.param("id");
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
@@ -899,6 +908,8 @@ app.post("/api/v1/users/phone/send-otp", requireAuth, async (c) => {
     expiresIn: result.expiresIn,
     resendAfter: result.resendAfter,
     otpLength: result.otpLength,
+    deliveryConfirmed: result.deliveryConfirmed,
+    providerStatus: result.providerStatus,
     message: "OTP sent to your new mobile number.",
   });
 });
@@ -1070,8 +1081,11 @@ export default {
     }));
     ctx.waitUntil(
       Promise.allSettled([
+        env.DB.prepare("DELETE FROM sessions WHERE hash IN (SELECT hash FROM sessions WHERE expires_at < ? LIMIT 500)").bind(authNow()).run(),
         env.DB.prepare("DELETE FROM geo_cache WHERE expires_at < ?").bind(authNow()).run(),
         env.DB.prepare("DELETE FROM image_intents WHERE expires_at < ?").bind(authNow()).run(),
+        env.DB.prepare("DELETE FROM job_idempotency WHERE expires_at < ?").bind(authNow()).run(),
+        env.DB.prepare("DELETE FROM job_notification_outbox WHERE expires_at < ?").bind(authNow()).run(),
       ]),
     );
   },

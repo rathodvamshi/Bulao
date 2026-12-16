@@ -2,7 +2,7 @@ import type { Env } from "../../config/env";
 import { ApiError } from "../../middleware/errors";
 import { otpProvider } from "../../providers/otp/provider";
 import { AUTH_POLICY, progressiveResendCooldown, type OtpPurpose } from "./policy";
-import { enforceOtpSendRateLimits, enforceOtpVerifyRateLimits } from "./rateLimiter";
+import { enforceOtpSendRateLimits, enforceOtpVerifyRateLimits, rollbackOtpSendRateLimits } from "./rateLimiter";
 import {
   claimOtpResend,
   consumeOtpChallenge,
@@ -46,6 +46,8 @@ export interface RequestOtpResponse {
   expiresIn: number;
   resendAfter: number;
   otpLength: number;
+  deliveryConfirmed: boolean;
+  providerStatus: "ACCEPTED";
   phoneHash: string;
   ipHash: string;
   deviceHash: string | null;
@@ -71,7 +73,7 @@ export interface VerifyOtpResult {
 const WIDGET_OTP_SENTINEL = "WIDGET_MANAGED";
 
 function isWidgetMode(env: Env): boolean {
-  return Boolean(env.MSG91_WIDGET_ID && env.MSG91_TOKEN_AUTH);
+  return Boolean(env.MSG91_WIDGET_ID?.trim() && env.MSG91_TOKEN_AUTH?.trim());
 }
 
 function getOtpKeyMaterial(env: Env): string {
@@ -108,6 +110,8 @@ export async function requestOtp(env: Env, input: RequestOtpInput): Promise<Requ
         expiresIn: Math.max(0, idempotent.expiresAt - at),
         resendAfter,
         otpLength: AUTH_POLICY.otpDigits,
+        deliveryConfirmed: true,
+        providerStatus: "ACCEPTED",
         phoneHash,
         ipHash,
         deviceHash,
@@ -159,28 +163,26 @@ export async function requestOtp(env: Env, input: RequestOtpInput): Promise<Requ
     expiresIn: Math.max(0, expiresAt - at),
     resendAfter,
     otpLength: AUTH_POLICY.otpDigits,
+    deliveryConfirmed: true,
+    providerStatus: "ACCEPTED",
     phoneHash,
     ipHash,
     deviceHash,
   });
 
-  const dispatchWidgetOrCustom = async (opts: {
+  const dispatchSinglePipeline = async (opts: {
     challengeId: string;
     aadContext: string;
     attemptNumber: number;
     existingWidgetReqId?: string;
     isResend: boolean;
-    preparedOtp?: string;
+    otp?: string;
   }) => {
-    const canFallback = (errCode?: string | null) =>
-      Boolean(provider.sendCustomOtp) &&
-      errCode !== "PROVIDER_INVALID_RECIPIENT" &&
-      errCode !== "PROVIDER_CREDITS_ERROR";
+    let delivery: import("../../providers/otp/provider").SmsDeliveryResult;
 
     if (widgetMode) {
-      let widgetDelivery: import("../../providers/otp/provider").SmsDeliveryResult;
       if (provider.sendWidgetOtp && provider.resendWidgetOtp) {
-        widgetDelivery = opts.isResend
+        delivery = opts.isResend
           ? await provider.resendWidgetOtp(input.phone, opts.existingWidgetReqId)
           : await provider.sendWidgetOtp(input.phone);
       } else {
@@ -188,15 +190,17 @@ export async function requestOtp(env: Env, input: RequestOtpInput): Promise<Requ
           const reqId = opts.isResend
             ? await provider.resend(input.phone, opts.existingWidgetReqId)
             : await provider.send(input.phone);
-          widgetDelivery = {
-            status: "ACCEPTED",
+          const finalId = typeof reqId === "string" && reqId ? reqId : opts.existingWidgetReqId;
+          delivery = {
+            status: finalId ? "ACCEPTED" : "FAILED",
             provider: env.OTP_PROVIDER,
-            providerMessageId: typeof reqId === "string" && reqId ? reqId : opts.existingWidgetReqId,
+            providerMessageId: finalId,
+            errorCode: finalId ? undefined : "PROVIDER_UNAVAILABLE",
             retryable: false,
             attempts: 1,
           };
         } catch (err) {
-          widgetDelivery = {
+          delivery = {
             status: "FAILED",
             provider: env.OTP_PROVIDER,
             providerMessageId: opts.existingWidgetReqId,
@@ -206,66 +210,34 @@ export async function requestOtp(env: Env, input: RequestOtpInput): Promise<Requ
           };
         }
       }
-
-      await recordOtpDelivery(db, {
-        id: crypto.randomUUID(),
-        challengeId: opts.challengeId,
-        provider: widgetDelivery.provider,
-        providerMessageId: widgetDelivery.providerMessageId ?? null,
-        status: widgetDelivery.status,
-        errorCode: widgetDelivery.errorCode ?? null,
-        attemptNumber: opts.attemptNumber,
-        nowSec: at,
-      });
-
-      if (widgetDelivery.status === "ACCEPTED") {
-        const finalReqId = widgetDelivery.providerMessageId || opts.existingWidgetReqId;
-        if (finalReqId) {
-          const encryptedReqId = await encryptOtpForResend(aesKey, finalReqId, opts.aadContext);
-          await updateOtpChallengePayload(db, opts.challengeId, WIDGET_OTP_SENTINEL, encryptedReqId);
-        }
-        return { ok: true as const, status: "ACCEPTED" as const };
+    } else {
+      if (!provider.sendCustomOtp || !opts.otp) {
+        return { confirmed: false as const, status: "FAILED" as const };
       }
-
-      if (widgetDelivery.status === "UNKNOWN" || !canFallback(widgetDelivery.errorCode)) {
-        return { ok: false as const, status: widgetDelivery.status };
-      }
-
-      console.warn(JSON.stringify({
-        event: "OTP_WIDGET_FALLBACK_TO_CUSTOM",
-        requestId: input.traceId,
-        challengeId: opts.challengeId,
-        widgetErrorCode: widgetDelivery.errorCode ?? "PROVIDER_UNAVAILABLE",
-      }));
+      delivery = await provider.sendCustomOtp(input.phone, opts.otp);
     }
 
-    if (!provider.sendCustomOtp) {
-      return { ok: false as const, status: "FAILED" as const };
-    }
-
-    let otp = opts.preparedOtp;
-    if (!otp) {
-      otp = generateCryptographicOtp(AUTH_POLICY.otpDigits);
-      const [otpHmac, otpEncrypted] = await Promise.all([
-        computeOtpHmac(hmacKey, opts.challengeId, input.purpose, phoneHash, otp),
-        encryptOtpForResend(aesKey, otp, opts.aadContext),
-      ]);
-      await updateOtpChallengePayload(db, opts.challengeId, otpHmac, otpEncrypted);
-    }
-
-    const customDelivery = await provider.sendCustomOtp(input.phone, otp);
     await recordOtpDelivery(db, {
       id: crypto.randomUUID(),
       challengeId: opts.challengeId,
-      provider: customDelivery.provider,
-      providerMessageId: customDelivery.providerMessageId,
-      status: customDelivery.status,
-      errorCode: customDelivery.errorCode,
+      provider: delivery.provider,
+      providerMessageId: delivery.providerMessageId ?? null,
+      status: delivery.status,
+      errorCode: delivery.errorCode ?? null,
       attemptNumber: opts.attemptNumber,
       nowSec: at,
     });
 
-    return { ok: customDelivery.status !== "FAILED", status: customDelivery.status };
+    const confirmed = delivery.status === "ACCEPTED" && Boolean(delivery.providerMessageId);
+    if (confirmed && widgetMode) {
+      const finalReqId = delivery.providerMessageId || opts.existingWidgetReqId;
+      if (finalReqId) {
+        const encryptedReqId = await encryptOtpForResend(aesKey, finalReqId, opts.aadContext);
+        await updateOtpChallengePayload(db, opts.challengeId, WIDGET_OTP_SENTINEL, encryptedReqId);
+      }
+    }
+
+    return { confirmed, status: delivery.status };
   };
 
   // 5A. Active challenge exists -> atomically claim resend and reuse the exact same active OTP
@@ -283,42 +255,29 @@ export async function requestOtp(env: Env, input: RequestOtpInput): Promise<Requ
     const isWidgetChallenge = active.otpHmac === WIDGET_OTP_SENTINEL;
     const decrypted = await decryptOtpForResend(aesKey, claimed.otpEncrypted, aadContext);
 
-    if (isWidgetChallenge) {
-      const result = await dispatchWidgetOrCustom({
-        challengeId: active.id,
-        aadContext,
-        attemptNumber: claimed.resendCount + 1,
-        existingWidgetReqId: decrypted,
-        isResend: true,
-      });
-      if (!result.ok) {
-        throw new ApiError("PROVIDER_UNAVAILABLE", 503, "We couldn't resend a code. Please try again later.");
-      }
-      return buildResponse(active.id, claimed.expiresAt, nextCooldown);
+    if (isWidgetChallenge && !widgetMode) {
+      throw new ApiError("PROVIDER_UNAVAILABLE", 503, "We couldn't resend a code. Please try again later.");
     }
 
-    if (!provider.sendCustomOtp) {
-      throw new ApiError("PROVIDER_UNAVAILABLE", 503, "Phone verification is temporarily unavailable.");
-    }
-    const delivery = await provider.sendCustomOtp(input.phone, decrypted);
-    await recordOtpDelivery(db, {
-      id: crypto.randomUUID(),
+    const result = await dispatchSinglePipeline({
       challengeId: active.id,
-      provider: delivery.provider,
-      providerMessageId: delivery.providerMessageId,
-      status: delivery.status,
-      errorCode: delivery.errorCode,
+      aadContext,
       attemptNumber: claimed.resendCount + 1,
-      nowSec: at,
+      existingWidgetReqId: isWidgetChallenge ? decrypted : undefined,
+      isResend: true,
+      otp: isWidgetChallenge ? undefined : decrypted,
     });
 
-    if (delivery.status === "FAILED") {
+    if (!result.confirmed) {
+      if (result.status === "FAILED") {
+        await rollbackOtpSendRateLimits(db, { phoneHash, ipHash, deviceHash, nowSec: at });
+      }
       throw new ApiError("PROVIDER_UNAVAILABLE", 503, "We couldn't resend a code. Please try again later.");
     }
     return buildResponse(active.id, claimed.expiresAt, nextCooldown);
   }
 
-  // 5B. No active challenge -> create challenge and dispatch via unified provider pipeline
+  // 5B. No active challenge -> create challenge and dispatch only via the configured single pipeline
   const challengeId = crypto.randomUUID();
   const otp = generateCryptographicOtp(AUTH_POLICY.otpDigits);
   const expiresAt = at + AUTH_POLICY.otpLifetime;
@@ -344,16 +303,19 @@ export async function requestOtp(env: Env, input: RequestOtpInput): Promise<Requ
     nowSec: at,
   });
 
-  const result = await dispatchWidgetOrCustom({
+  const result = await dispatchSinglePipeline({
     challengeId,
     aadContext,
     attemptNumber: 1,
     isResend: false,
-    preparedOtp: otp,
+    otp: widgetMode ? undefined : otp,
   });
 
-  if (!result.ok) {
+  if (!result.confirmed) {
     await markOtpChallengeFailed(db, challengeId);
+    if (result.status === "FAILED") {
+      await rollbackOtpSendRateLimits(db, { phoneHash, ipHash, deviceHash, nowSec: at });
+    }
     throw new ApiError("PROVIDER_UNAVAILABLE", 503, "We couldn't send a code. Please try again later.");
   }
 

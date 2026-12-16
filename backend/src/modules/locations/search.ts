@@ -1,5 +1,12 @@
 import type { Context } from "hono";
-import { boundingBox, distanceKm, searchSchema } from "@bulao/domain";
+import {
+  boundingBox,
+  distanceKm,
+  formatDirectPhone,
+  hydrateJobDraftV2FromStorage,
+  projectJobV2ForViewer,
+  searchSchema,
+} from "@bulao/domain";
 import type { AppEnv } from "../../config/env";
 import { identify, now } from "../auth/session";
 type Candidate = {
@@ -10,6 +17,9 @@ type Candidate = {
   distanceKm?: number;
   myApplicationId?: string | null;
   myApplicationStatus?: string | null;
+  canonicalPayload?: string | null;
+  teachingMode?: string | null;
+  schemaVersion?: number | null;
   [key: string]: unknown;
 };
 export async function nearby(c: Context<AppEnv>, kind: "job" | "service") {
@@ -22,7 +32,7 @@ export async function nearby(c: Context<AppEnv>, kind: "job" | "service") {
   const owner = kind === "job" ? "owner_id" : "user_id";
   const baseFields =
     kind === "job"
-      ? "p.id,p.owner_id AS ownerId,COALESCE(NULLIF(p.title, ''), r.name, 'Work Opportunity') AS title,p.title AS customTitle,p.role_id AS roleId,COALESCE(r.name, 'Worker') AS roleName,COALESCE(r.icon, '🛠️') AS roleIcon,p.category_id AS categoryId,COALESCE(cat.name, 'General Work') AS categoryName,COALESCE(cat.icon, '📋') AS categoryIcon,p.area,p.latitude,p.longitude,p.pay_paise AS payPaise,p.pay_unit AS payUnit,COALESCE(p.paid_when, 'after') AS paidWhen,p.starts_at AS startsAt,COALESCE(p.duration, 'one') AS duration,p.ends_at AS endsAt,COALESCE(p.hours, 'full') AS hours,COALESCE(p.start_time, '09:00') AS startTime,COALESCE(p.end_time, '17:00') AS endTime,p.workers,(SELECT COUNT(*) FROM interactions i WHERE i.job_id=p.id AND i.kind='job' AND i.status IN ('ACCEPTED','IN_PROGRESS','COMPLETED')) AS acceptedCount,MAX(0,p.workers-(SELECT COUNT(*) FROM interactions i WHERE i.job_id=p.id AND i.kind='job' AND i.status IN ('ACCEPTED','IN_PROGRESS','COMPLETED'))) AS remainingWorkers,COALESCE(p.experience, 'any') AS experience,COALESCE(p.details, '') AS details,p.extras,p.status,p.created_at AS createdAt,(SELECT COUNT(DISTINCT i.worker_id) FROM interactions i WHERE i.job_id=p.id AND i.kind='job') AS applicantCount,u.name AS ownerName,u.photo_url AS ownerPhotoUrl,u.phone_verified AS ownerVerified,(SELECT ROUND(AVG(stars),1) FROM reviews WHERE target_id=u.id) AS ownerRating,(SELECT COUNT(*) FROM reviews WHERE target_id=u.id) AS ownerReviewsCount"
+      ? "p.id,p.owner_id AS ownerId,COALESCE(NULLIF(p.title, ''), r.name, 'Work Opportunity') AS title,p.title AS customTitle,p.role_id AS roleId,COALESCE(r.name, 'Worker') AS roleName,COALESCE(r.icon, '🛠️') AS roleIcon,p.category_id AS categoryId,COALESCE(cat.name, 'General Work') AS categoryName,COALESCE(cat.icon, '📋') AS categoryIcon,p.area,p.latitude,p.longitude,p.pay_paise AS payPaise,p.pay_unit AS payUnit,COALESCE(p.paid_when, 'after') AS paidWhen,p.starts_at AS startsAt,COALESCE(p.duration, 'one') AS duration,p.ends_at AS endsAt,COALESCE(p.hours, 'full') AS hours,COALESCE(p.start_time, '09:00') AS startTime,COALESCE(p.end_time, '17:00') AS endTime,p.workers,(SELECT COUNT(*) FROM interactions i WHERE i.job_id=p.id AND i.kind='job' AND i.status IN ('ACCEPTED','IN_PROGRESS','COMPLETED')) AS acceptedCount,MAX(0,p.workers-(SELECT COUNT(*) FROM interactions i WHERE i.job_id=p.id AND i.kind='job' AND i.status IN ('ACCEPTED','IN_PROGRESS','COMPLETED'))) AS remainingWorkers,COALESCE(p.experience, 'any') AS experience,COALESCE(p.details, '') AS details,p.extras,p.status,p.created_at AS createdAt,p.schema_version AS schemaVersion,p.teaching_mode AS teachingMode,p.canonical_payload AS canonicalPayload,(SELECT COUNT(DISTINCT i.worker_id) FROM interactions i WHERE i.job_id=p.id AND i.kind='job') AS applicantCount,u.name AS ownerName,u.photo_url AS ownerPhotoUrl,u.phone_verified AS ownerVerified,(SELECT ROUND(AVG(stars),1) FROM reviews WHERE target_id=u.id) AS ownerRating,(SELECT COUNT(*) FROM reviews WHERE target_id=u.id) AS ownerReviewsCount"
       : `p.id,p.user_id AS userId,p.title AS title,u.name AS providerName,u.photo_url AS providerPhoto,
         (SELECT value FROM json_each(CASE WHEN json_valid(p.wizard_state) THEN p.wizard_state ELSE '{}' END, '$.shopPhotos') WHERE type='text' AND (value LIKE 'https://%' OR value LIKE 'http://%') ORDER BY CAST(key AS INTEGER) LIMIT 1) AS shopPhotoUrl,
         c.icon AS categoryIcon,CASE WHEN p.phone_visible=1 THEN u.phone ELSE NULL END AS providerPhone,
@@ -39,7 +49,7 @@ export async function nearby(c: Context<AppEnv>, kind: "job" | "service") {
   const recentEndsCutoff = nowSec - 7 * 86400;    // Multi-day jobs open until 7 days past end date
   const conditions = [
     kind === "job"
-      ? "p.status='PUBLISHED' AND (p.duration='ongoing' OR (p.ends_at IS NOT NULL AND p.ends_at>=?) OR p.starts_at>=?)"
+      ? "p.status='PUBLISHED' AND COALESCE(p.moderation_status, 'approved')='approved' AND (p.duration='ongoing' OR (p.ends_at IS NOT NULL AND p.ends_at>=?) OR p.starts_at>=?)"
       : "p.available=1 AND p.archived_at IS NULL",
     "u.suspended=0",
   ];
@@ -51,15 +61,26 @@ export async function nearby(c: Context<AppEnv>, kind: "job" | "service") {
     args.push(input.serviceMode);
   }
 
-  conditions.push("p.latitude BETWEEN ? AND ?");
-  args.push(box.minLat, box.maxLat);
-  if (!box.allLongitudes) {
-    conditions.push(
-      box.minLon > box.maxLon
+  if (kind === "job") {
+    const lonCond = box.allLongitudes
+      ? "1=1"
+      : box.minLon > box.maxLon
         ? "(p.longitude>=? OR p.longitude<=?)"
-        : "p.longitude BETWEEN ? AND ?",
-    );
-    args.push(box.minLon, box.maxLon);
+        : "p.longitude BETWEEN ? AND ?";
+    conditions.push(`(p.teaching_mode='online' OR (p.latitude BETWEEN ? AND ? AND ${lonCond}))`);
+    args.push(box.minLat, box.maxLat);
+    if (!box.allLongitudes) args.push(box.minLon, box.maxLon);
+  } else {
+    conditions.push("p.latitude BETWEEN ? AND ?");
+    args.push(box.minLat, box.maxLat);
+    if (!box.allLongitudes) {
+      conditions.push(
+        box.minLon > box.maxLon
+          ? "(p.longitude>=? OR p.longitude<=?)"
+          : "p.longitude BETWEEN ? AND ?",
+      );
+      args.push(box.minLon, box.maxLon);
+    }
   }
 
   if (input.categoryId) {
@@ -109,24 +130,64 @@ export async function nearby(c: Context<AppEnv>, kind: "job" | "service") {
     }))
     .filter(
       (row) =>
-        row.distanceKm <= radiusLimit &&
-        (kind === "job" || row.distanceKm <= (row.radiusKm ?? 0)),
+        (kind === "job" && (row as any).teachingMode === "online") ||
+        (row.distanceKm <= radiusLimit &&
+          (kind === "job" || row.distanceKm <= (row.radiusKm ?? 0))),
     )
     .sort((a, b) => a.distanceKm - b.distanceKm)
-    .map(({ latitude, longitude, myApplicationId: _applicationId, myApplicationStatus: _applicationStatus, ...row }) => ({
-      ...row,
-      ...(kind === "job" ? {
+    .map(({ latitude, longitude, myApplicationId: _applicationId, myApplicationStatus: _applicationStatus, canonicalPayload, ...row }) => {
+      const base = {
+        ...row,
+        distanceKm: kind === "job"
+          ? row.distanceKm < 1 ? 0.5 : Math.floor(row.distanceKm)
+          : Math.round(row.distanceKm * 10) / 10,
+      };
+      if (kind !== "job") {
+        return {
+          ...base,
+          providerPhone: typeof (base as any).providerPhone === "string" ? formatDirectPhone((base as any).providerPhone) : null,
+          ownerPhone: typeof (base as any).ownerPhone === "string" ? formatDirectPhone((base as any).ownerPhone) : null,
+        };
+      }
+      const hydrated = hydrateJobDraftV2FromStorage({
+        id: row.id,
+        schema_version: row.schemaVersion ?? 1,
+        canonical_payload: canonicalPayload ?? null,
+        category_id: String(row.categoryId ?? "other"),
+        role_id: String(row.roleId ?? "other-role"),
+        title: String(row.title ?? ""),
+        details: String(row.details ?? ""),
+        workers: Number(row.workers ?? 1),
+        pay_paise: Number(row.payPaise ?? 0),
+        pay_unit: String(row.payUnit ?? "month"),
+        paid_when: String(row.paidWhen ?? "monthly"),
+        duration: String(row.duration ?? "ongoing"),
+        starts_at: Number(row.startsAt ?? 0),
+        ends_at: row.endsAt != null ? Number(row.endsAt) : null,
+        start_time: String(row.startTime ?? "17:00"),
+        end_time: String(row.endTime ?? "18:30"),
+        experience: String(row.experience ?? "any"),
+        latitude,
+        longitude,
+        area: String(row.area ?? ""),
+        extras: row.extras as string | string[] | null,
+        teaching_mode: row.teachingMode ?? null,
+      });
+      const projectedV2 = projectJobV2ForViewer(hydrated, {
+        isOwner: false,
+        isAcceptedWorker: false,
+      });
+      const isOnlineOnly = projectedV2.isOnlineOnly;
+      return {
+        ...base,
+        isOnlineOnly,
         // City-scale map center only. Never expose the exact worksite coordinates
         // through public discovery, including through the map preview.
-        mapLatitude: Math.round(latitude * 10) / 10,
-        mapLongitude: Math.round(longitude * 10) / 10,
-      } : {}),
-      // Keep job distances coarse; precise coordinates are used only for server-side
-      // matching and must never be sent in public discovery responses.
-      distanceKm: kind === "job"
-        ? row.distanceKm < 1 ? 0.5 : Math.floor(row.distanceKm)
-        : Math.round(row.distanceKm * 10) / 10,
-    }));
+        mapLatitude: isOnlineOnly ? null : Math.round(latitude * 10) / 10,
+        mapLongitude: isOnlineOnly ? null : Math.round(longitude * 10) / 10,
+        v2: projectedV2,
+      };
+    });
   return {
     items,
     nextCursor: result.results.length > pageSize ? input.cursor + pageSize : null,

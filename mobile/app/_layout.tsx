@@ -140,7 +140,7 @@ function AppContent() {
   const lastUserIdRef = useRef<string | null>(auth.user?.id || null);
   useEffect(() => {
     const currentUserId = auth.user?.id || null;
-    if (lastUserIdRef.current && currentUserId && lastUserIdRef.current !== currentUserId) {
+    if (lastUserIdRef.current && lastUserIdRef.current !== currentUserId) {
       console.log('User changed from', lastUserIdRef.current, 'to', currentUserId, '- clearing QueryClient cache');
       void client.cancelQueries();
       client.clear();

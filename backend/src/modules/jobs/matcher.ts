@@ -14,6 +14,7 @@ export interface JobForMatching {
   longitude: number;
   payPaise: number;
   payUnit: string;
+  teachingMode?: string;
 }
 
 interface CandidateRow {
@@ -83,10 +84,11 @@ export async function matchAndNotifyNearbyWorkers(job: JobForMatching, env: Env)
       for (const candidate of rows) {
         if (!validCoordinates(candidate.latitude, candidate.longitude) || !Number.isFinite(candidate.radiusKm)) continue;
         const distance = distanceKm(job, candidate);
-        // Coverage is a hard eligibility rule, never overridden by relevance.
-        if (candidate.radiusKm < 1 || candidate.radiusKm > MAX_WORK_RADIUS_KM || distance > candidate.radiusKm) continue;
+        const isOnline = job.teachingMode === "online";
+        // Coverage is a hard eligibility rule for in-person jobs; online jobs still require valid worker radius settings.
+        if (candidate.radiusKm < 1 || candidate.radiusKm > MAX_WORK_RADIUS_KM || (!isOnline && distance > candidate.radiusKm)) continue;
         const score = (candidate.hasCategoryProfile ? 50 : 0) + (candidate.hasPastCategoryHistory ? 30 : 0) +
-          (distance <= 3 ? 40 : distance <= 7 ? 25 : distance <= 15 ? 10 : 5);
+          (isOnline ? 20 : distance <= 3 ? 40 : distance <= 7 ? 25 : distance <= 15 ? 10 : 5);
         const ranked = { userId: candidate.userId, score, distanceKm: distance };
         const prior = bestByUser.get(candidate.userId);
         if (!prior || compareCandidates(ranked, prior) < 0) bestByUser.set(candidate.userId, ranked);

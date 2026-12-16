@@ -90,6 +90,9 @@ function createMockDb(options: {
       },
       async first() {
         executed.push({ sql, args: stmt.args });
+        if (sql.includes("INSERT INTO rate_limits")) {
+          return { count: 1 };
+        }
         if (sql.includes("SELECT id FROM user_locations") && savedRows[0]) {
           return { id: savedRows[0].id };
         }
@@ -342,12 +345,12 @@ describe("end-to-end location isolation invariants", () => {
   const readMobile = (rel: string) => readFileSync(resolve("..", "mobile", rel), "utf8");
 
   it("never lets job or service creation overwrite or clear global browsing location", () => {
-    const postWorkLocation = readMobile("app/post-work/location.tsx");
-    const postWorkReview = readMobile("app/post-work/review.tsx");
+    const postJobLocation = readMobile("src/features/post-job/components/JobLocationSelector.tsx");
+    const postJobArrangements = readMobile("src/features/post-job/screens/ArrangementsScreen.tsx");
     const serviceWizard = readMobile("src/components/service/CreateServiceWizard.tsx");
 
-    expect(postWorkLocation).not.toContain("useLocation");
-    expect(postWorkReview).not.toContain("useLocation.getState().setLocation");
+    expect(postJobLocation).not.toContain("useLocation");
+    expect(postJobArrangements).not.toContain("useLocation.getState().setLocation");
     expect(serviceWizard).not.toContain("useLocation.getState().setLocation");
     expect(serviceWizard).not.toContain("useLocation.getState().clearLocation");
   });

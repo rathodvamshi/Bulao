@@ -156,6 +156,30 @@ async function writeGeoCache(db: D1Database, key: string, payload: unknown, ttlS
   }
 }
 
+const inFlightGeoLookups = new Map<string, Promise<unknown>>();
+
+async function enforcePublicNominatimRateLimit(db: D1Database, geocoderBase: string) {
+  if (!geocoderBase.includes("nominatim.openstreetmap.org")) return;
+  const nowMs = Date.now();
+  const expiresAt = Math.floor(nowMs / 1000) + 60;
+  // Nominatim public usage policy: enforce atomic rolling >= 1,000ms spacing across all Worker isolates.
+  const row = await db
+    .prepare(
+      `INSERT INTO rate_limits (key, bucket, count, expires_at)
+       VALUES ('geo-global:nominatim-ms', 0, ?, ?)
+       ON CONFLICT(key, bucket) DO UPDATE SET
+         count = excluded.count,
+         expires_at = excluded.expires_at
+       WHERE excluded.count - rate_limits.count >= 1000
+       RETURNING count`,
+    )
+    .bind(nowMs, expiresAt)
+    .first<{ count: number }>();
+  if (!row) {
+    throw new ApiError("RATE_LIMITED", 429, "Location search is busy. Please try again in a second.", 1);
+  }
+}
+
 // Search for locations via Nominatim API (OpenStreetMap) with rate limit, edge cache, & D1 cross-PoP cache
 locations.get("/search", requireAuth, async (c) => {
   const query = c.req.query("q")?.trim();
@@ -163,6 +187,7 @@ locations.get("/search", requireAuth, async (c) => {
     return ok(c, { results: [] });
   }
   await rateLimit(c.env.DB, `geo-search:${c.get("userId")}`, 20, 60);
+  const geocoderBase = (c.env.GEOCODER_BASE_URL || "https://nominatim.openstreetmap.org").replace(/\/+$/, "");
 
   const normalizedQuery = query.toLowerCase().replace(/\s+/g, " ").slice(0, 120);
   const geoCacheKey = `search:${normalizedQuery}`;
@@ -184,9 +209,18 @@ locations.get("/search", requireAuth, async (c) => {
     return ok(c, { results: dbCached.results });
   }
 
-  try {
+  const pending = inFlightGeoLookups.get(geoCacheKey) as Promise<unknown[] | null> | undefined;
+  if (pending) {
+    const dedupedResults = await pending;
+    c.header("Cache-Control", "private, max-age=300");
+    return ok(c, { results: dedupedResults ?? [] });
+  }
+
+  await enforcePublicNominatimRateLimit(c.env.DB, geocoderBase);
+
+  const fetchPromise = (async () => {
     const response = await fetch(
-      `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(
+      `${geocoderBase}/search?q=${encodeURIComponent(
         normalizedQuery
       )}&countrycodes=in&format=jsonv2&addressdetails=1&limit=6`,
       {
@@ -209,7 +243,7 @@ locations.get("/search", requireAuth, async (c) => {
       osm_id?: number | string;
       address?: Record<string, string>;
     }>;
-    if (!Array.isArray(data)) return ok(c, { results: [] });
+    if (!Array.isArray(data)) return [];
 
     const seen = new Set<string>();
     const results = data.flatMap((item) => {
@@ -253,6 +287,12 @@ locations.get("/search", requireAuth, async (c) => {
         ).catch(() => {});
       }
     }
+    return results;
+  })();
+
+  inFlightGeoLookups.set(geoCacheKey, fetchPromise);
+  try {
+    const results = await fetchPromise;
     void recordUsage(c.env.DB, "nominatim", "search", true).catch(() => {});
 
     c.header("Cache-Control", "private, max-age=300");
@@ -260,6 +300,8 @@ locations.get("/search", requireAuth, async (c) => {
   } catch {
     void recordUsage(c.env.DB, "nominatim", "search", false).catch(() => {});
     throw new ApiError("GEOCODING_FAILED", 503, "Failed to search for location.");
+  } finally {
+    inFlightGeoLookups.delete(geoCacheKey);
   }
 });
 
@@ -271,6 +313,7 @@ locations.get("/reverse-geocode", requireAuth, async (c) => {
     throw new ApiError("VALIDATION_ERROR", 400, "Valid latitude and longitude are required.");
   }
   await rateLimit(c.env.DB, `geo-reverse:${c.get("userId")}`, 20, 60);
+  const geocoderBase = (c.env.GEOCODER_BASE_URL || "https://nominatim.openstreetmap.org").replace(/\/+$/, "");
 
   const roundedLat = lat.toFixed(4);
   const roundedLon = lon.toFixed(4);
@@ -293,9 +336,18 @@ locations.get("/reverse-geocode", requireAuth, async (c) => {
     return ok(c, { location: dbCached.location });
   }
 
-  try {
+  const pendingReverse = inFlightGeoLookups.get(geoCacheKey) as Promise<unknown | null> | undefined;
+  if (pendingReverse) {
+    const location = await pendingReverse;
+    c.header("Cache-Control", "private, max-age=300");
+    return ok(c, { location });
+  }
+
+  await enforcePublicNominatimRateLimit(c.env.DB, geocoderBase);
+
+  const reversePromise = (async () => {
     const response = await fetch(
-      `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lon}&format=jsonv2&addressdetails=1`,
+      `${geocoderBase}/reverse?lat=${lat}&lon=${lon}&format=jsonv2&addressdetails=1`,
       {
         headers: {
           "Accept-Language": "en-US,en;q=0.9",
@@ -304,7 +356,7 @@ locations.get("/reverse-geocode", requireAuth, async (c) => {
         signal: AbortSignal.timeout(8000),
       },
     );
-    if (!response.ok) return ok(c, { location: null });
+    if (!response.ok) return null;
 
     const result = (await response.json()) as {
       display_name?: string;
@@ -314,7 +366,7 @@ locations.get("/reverse-geocode", requireAuth, async (c) => {
     const area = [address.neighbourhood, address.suburb, address.city_district, address.borough, address.village, address.town, address.city, address.county, address.state_district]
       .find((part) => typeof part === "string" && part.trim().length >= 2)?.trim().slice(0, 100);
     const readableAddress = result.display_name?.trim().slice(0, 500);
-    if (!area || !readableAddress) return ok(c, { location: null });
+    if (!area || !readableAddress) return null;
 
     const city = address.city ?? address.town ?? address.village;
     const location = {
@@ -334,6 +386,12 @@ locations.get("/reverse-geocode", requireAuth, async (c) => {
         }),
       ).catch(() => {});
     }
+    return location;
+  })();
+
+  inFlightGeoLookups.set(geoCacheKey, reversePromise);
+  try {
+    const location = await reversePromise;
     void recordUsage(c.env.DB, "nominatim", "reverse_geocode", true).catch(() => {});
 
     c.header("Cache-Control", "private, max-age=300");
@@ -341,6 +399,8 @@ locations.get("/reverse-geocode", requireAuth, async (c) => {
   } catch {
     void recordUsage(c.env.DB, "nominatim", "reverse_geocode", false).catch(() => {});
     throw new ApiError("GEOCODING_FAILED", 503, "Failed to resolve location.");
+  } finally {
+    inFlightGeoLookups.delete(geoCacheKey);
   }
 });
 

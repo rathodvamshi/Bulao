@@ -23,18 +23,22 @@ export interface OtpProvider {
 }
 
 export function otpProvider(env: Env, requestId?: string): OtpProvider {
+  const authKey = env.MSG91_AUTH_KEY?.trim();
+  const templateId = env.MSG91_TEMPLATE_ID?.trim();
+  const widgetId = env.MSG91_WIDGET_ID?.trim() || undefined;
+  const tokenAuth = env.MSG91_TOKEN_AUTH?.trim() || undefined;
   if (!["staging", "production"].includes(env.APP_ENV) || env.OTP_PROVIDER !== "msg91" ||
-      !env.MSG91_AUTH_KEY || !env.MSG91_TEMPLATE_ID) {
-    console.log("MSG91_INIT_FAIL", "secret_present:", !!env.MSG91_AUTH_KEY, "template_present:", !!env.MSG91_TEMPLATE_ID, "env:", env.APP_ENV, "provider:", env.OTP_PROVIDER);
+      !authKey || !templateId) {
+    console.log("MSG91_INIT_FAIL", "secret_present:", !!authKey, "template_present:", !!templateId, "env:", env.APP_ENV, "provider:", env.OTP_PROVIDER);
     throw new ApiError("PROVIDER_UNAVAILABLE", 503, "Phone verification is temporarily unavailable.");
   }
   return new Msg91OtpProvider(
-    env.MSG91_AUTH_KEY,
-    env.MSG91_TEMPLATE_ID,
+    authKey,
+    templateId,
     undefined,
     requestId,
     env,
-    env.MSG91_WIDGET_ID,
-    env.MSG91_TOKEN_AUTH,
+    widgetId,
+    tokenAuth,
   );
 }

@@ -37,7 +37,19 @@ import type { Job } from "../../src/api/types";
 import { formatDirectPhone } from "../../src/utils/phone";
 import { formatJobTitle } from "../../src/utils/jobTitle";
 import { useAuth } from "../../src/auth";
-import { usePostWorkStore } from "../../src/features/post-work/store";
+import {
+  formatCompensationLabel,
+  formatTeachingModeLabel,
+  getLocalizedText,
+  getOptionLabel,
+  getSubcategoryDefinition,
+} from "@bulao/domain";
+import {
+  applyToJobV2,
+  reportJobV2,
+  useJobDraftStore,
+} from "../../src/features/post-job";
+import { useLanguageStore } from "../../src/i18n";
 import {
   getExperienceOptionsForRole,
 } from "../../src/utils/nameVerification";
@@ -212,7 +224,25 @@ function getJobOverviewDetails(rawDetails?: string) {
   const raw = (rawDetails || "").trim();
   const attributes: { label: string; value: string }[] = [];
   let remaining = raw;
-  const skipKeys = new Set(["category", "location", "work mode", "pay", "budget", "timing", "timings", "schedule", "preferred experience", "tutors required (any gender)"]);
+  const skipKeys = new Set([
+    "category",
+    "location",
+    "work mode",
+    "teaching mode",
+    "pay",
+    "pay rate",
+    "payout",
+    "budget",
+    "timing",
+    "timings",
+    "schedule",
+    "experience",
+    "experience level",
+    "preferred experience",
+    "workers",
+    "members needed",
+    "tutors required (any gender)",
+  ]);
   const humanizeKey = (key: string) => key.replace(/\s+/g, " ").trim().replace(/\b\w/g, (letter) => letter.toUpperCase());
   const bracket = raw.match(/^\[([^\]]+)\]\s*/);
   if (bracket) {
@@ -311,7 +341,9 @@ export default function JobDetailScreen() {
   const token = authSession?.token || null;
   const currentUserId = authUser?.id || authSession?.userId || null;
   const client = useQueryClient();
-  const postWorkStore = usePostWorkStore();
+  const postJobStore = useJobDraftStore();
+  const appLanguage = useLanguageStore((s) => s.language);
+  const [selectedAssignmentKey, setSelectedAssignmentKey] = useState<string | null>(null);
 
   const [applicationsModalVisible, setApplicationsModalVisible] = useState(false);
   const [applyModalVisible, setApplyModalVisible] = useState(false);
@@ -321,7 +353,6 @@ export default function JobDetailScreen() {
   const [mapFullScreenOpen, setMapFullScreenOpen] = useState(false);
   const [mapIsReady, setMapIsReady] = useState(false);
   const [mapLoadTimedOut, setMapLoadTimedOut] = useState(false);
-  const [factsGridWidth, setFactsGridWidth] = useState(0);
   const [aboutGridWidth, setAboutGridWidth] = useState(0);
   const mapViewRef = useRef<UniversalMapHandle>(null);
   const scrollViewRef = useRef<ScrollView>(null);
@@ -429,8 +460,9 @@ export default function JobDetailScreen() {
     const timeout = setTimeout(() => setMapLoadTimedOut(true), 8000);
     return () => clearTimeout(timeout);
   }, [mapResourceKey, hasMapCenter]);
-  const showMapLoadingSkeleton = areaMapQuery.isFetching ||
-    (hasMapCenter && !mapIsReady && !mapLoadTimedOut);
+  const showMapLoadingSkeleton =
+    areaMapQuery.isFetching ||
+    (Platform.OS === "web" && hasMapCenter && !mapIsReady && !mapLoadTimedOut);
 
   // Owner detection
   const effectiveUserId = currentUserId || me.data?.id || null;
@@ -446,7 +478,13 @@ export default function JobDetailScreen() {
       if (isOwner) {
         throw new Error("You are the owner of this job posting and cannot apply to it.");
       }
-      return api(`/jobs/${id}/apply`, {});
+      const chosenKey =
+        selectedAssignmentKey ||
+        job?.assignments?.find((a) => a.remainingTutors > 0)?.assignmentKey;
+      return applyToJobV2(String(id), {
+        assignmentIds: chosenKey ? [chosenKey] : undefined,
+        acknowledgedDemoTerms: Boolean(job?.v2?.demo?.offered),
+      });
     },
     onMutate: async () => {
       await client.cancelQueries({ queryKey: ["job", id] });
@@ -512,13 +550,13 @@ export default function JobDetailScreen() {
 
   const handleEditJob = () => {
     if (!job) return;
-    postWorkStore.initForEdit(job);
+    postJobStore.initForEdit(job as unknown as Record<string, unknown>, appLanguage);
     router.push("/post-work");
   };
 
   const handleRepostJob = () => {
     if (!job || !isOwner) return;
-    postWorkStore.initForRepost(job);
+    postJobStore.initForRepost(job as unknown as Record<string, unknown>, appLanguage);
     router.push("/post-work?stage=1");
   };
 
@@ -678,18 +716,32 @@ export default function JobDetailScreen() {
     );
   }
 
-  const displayTitle = sanitizeTitleWithoutSubject(
-    job.customTitle || job.title,
-    job.roleName || "Work Opportunity"
-  );
-  const categoryLabel = job.categoryName || "General work";
-  const roleLabel = job.roleName || "this job";
+  const isV2Job = Boolean(job.schemaVersion === 2 && job.v2);
+  const v2 = isV2Job ? job.v2! : null;
+  const v2SubDef = v2 ? getSubcategoryDefinition(v2.subcategoryId) : null;
+
+  const rawV2Title = v2 ? v2.presentation.title : "";
+  const cleanV2Title = rawV2Title
+    ? rawV2Title
+        .replace(/\s*\(\d+\s*(?:students?|విద్యార్థులు|छात्र)\)\s*$/i, "")
+        .replace(/\s*\(\d+\)\s*$/, "")
+        .trim()
+    : "";
+  const displayTitle = v2
+    ? (job.customTitle?.trim() || cleanV2Title || job.roleName || "Work Opportunity")
+    : sanitizeTitleWithoutSubject(
+        job.customTitle || job.title,
+        job.roleName || "Work Opportunity"
+      );
+  const categoryLabel = v2
+    ? (v2SubDef ? getLocalizedText(v2SubDef.name, appLanguage) : job.categoryName || "General work")
+    : (job.categoryName || "General work");
+  const roleLabel = job.roleName || categoryLabel || "this job";
 
   // Date and duration calculations
   const startDateDetails = getDateDetails(job.startsAt);
   const endDateDetails = job.endsAt ? getDateDetails(job.endsAt) : null;
   const isMultiDay = Boolean(job.duration === "few" && job.endsAt);
-  const totalDays = isMultiDay && job.endsAt ? Math.max(1, Math.round((job.endsAt - job.startsAt) / 86400)) : 1;
 
   // Timing Formatting
   const startClock = formatClockTime(job.startTime, "09:00 AM");
@@ -702,9 +754,19 @@ export default function JobDetailScreen() {
       : job.experience === "some"
       ? { badge: "Experienced", label: "1–2 Years", icon: "⚡" }
       : { badge: "Any Level", label: "Fresher / Any", icon: "🌱" });
+  const experienceDisplay = v2
+    ? v2.preferences.experienceLevel === "any"
+      ? "Fresher / Any"
+      : getOptionLabel("tutorExperienceLevels", v2.preferences.experienceLevel, appLanguage)
+    : matchedExp.label;
 
-  // Wage
+  // Wage & Compensation
   const wagePerUnit = Math.round(job.payPaise / 100).toLocaleString("en-IN");
+  const payDisplay = v2
+    ? formatCompensationLabel(v2.compensation, appLanguage)
+    : job.payPaise <= 100
+      ? "Negotiable"
+      : `₹${wagePerUnit} / ${job.payUnit}`;
   const payWhenMap: Record<string, string> = {
     after: "Paid upon completion",
     daily: "Paid same day / daily",
@@ -731,26 +793,123 @@ export default function JobDetailScreen() {
   const isClosed = ["CANCELLED", "COMPLETED", "DELETED", "EXPIRED"].includes(job.status);
   const isUnavailable = isStopped || isFilled || isClosed;
   const isOnline = Boolean(
+    job.isOnlineOnly ||
+    job.v2?.isOnlineOnly ||
     job.area?.toLowerCase().includes("online") || /work mode\s*:\s*online/i.test(job.details || "")
   );
   const rawWorkMode = job.details.match(/work mode\s*:\s*(online|home|center|site|flexible)/i)?.[1]?.toLowerCase();
-  const workModeLabel = isOnline
-    ? "Online"
-    : rawWorkMode === "center"
-      ? "At a center"
-      : rawWorkMode === "home"
-        ? "At employer’s location"
-        : rawWorkMode === "flexible"
-          ? "Flexible"
-          : "On site";
+  const workModeLabel = v2
+    ? v2.teachingMode === "online"
+      ? "Online Classes"
+      : v2.teachingMode === "home_visit"
+        ? "Offline (Home Visit)"
+        : v2.teachingMode === "tutor_location"
+          ? "Offline (Tutor's Place)"
+          : v2.teachingMode === "hybrid"
+            ? "Hybrid (Online & Offline)"
+            : v2.teachingMode === "flexible"
+              ? "Online or Offline"
+              : formatTeachingModeLabel(v2.teachingMode, appLanguage)
+    : isOnline
+      ? "Online"
+      : rawWorkMode === "center"
+        ? "Offline (At Center)"
+        : rawWorkMode === "home"
+          ? "Offline (Employer's Location)"
+          : rawWorkMode === "flexible"
+            ? "Online or Offline"
+            : "Offline (On Site)";
   const isAcceptedSeeker = ["ACCEPTED", "IN_PROGRESS", "COMPLETED"].includes(job.myApplication?.status || "");
   const canViewExactLocation = !isOnline && (isOwner || isAcceptedSeeker);
   const hasDestination = hasExactCoords || Boolean(job.address?.trim());
   const canNavigateToWorksite = !isOwner && !isOnline &&
     ["ACCEPTED", "IN_PROGRESS"].includes(job.myApplication?.status || "") && hasDestination;
 
-  const overviewDetails = getJobOverviewDetails(job.details);
-  const glanceTileWidth = getGridItemWidth(factsGridWidth, 156, 8, 4, 4);
+  const overviewDetails = isV2Job ? { attributes: [], description: "" } : getJobOverviewDetails(job.details);
+  const v2ScheduleGrid = (() => {
+    if (!v2) return null;
+    const s = v2.schedule;
+    const startMap: Record<string, string> = {
+      immediately: "Immediately",
+      this_week: "This week",
+      specific_date: startDateDetails.fullDate,
+      after_demo: "After demo",
+      flexible: "Flexible start",
+    };
+    const startText = startMap[s.startPolicy] || startDateDetails.fullDate;
+
+    let timeText = "Flexible timing";
+    if (s.timingMode === "time_slot" && s.timeSlots?.length) {
+      const slotLabels: Record<string, string> = {
+        early_morning: "Early morning",
+        morning: "Morning",
+        afternoon: "Afternoon",
+        evening: "Evening",
+        night: "Night",
+        flexible: "Flexible timing",
+      };
+      timeText = s.timeSlots.map((slot) => slotLabels[slot] || slot).join(", ");
+    } else if (s.timingMode !== "flexible" && s.startTime && s.endTime) {
+      timeText = `${formatClockTime(s.startTime)} – ${formatClockTime(s.endTime)}`;
+    }
+
+    const isOneTime = s.durationType === "one_time" || s.daysMode === "single_session";
+    const frequencyText = isOneTime
+      ? "One-time session"
+      : `${s.sessionsPerWeek} ${s.sessionsPerWeek === 1 ? "day" : "days"} / week`;
+
+    const durationText =
+      s.durationType === "ongoing"
+        ? "Ongoing"
+        : s.durationType === "short_term" && s.periodMonths
+          ? `${s.periodMonths} ${s.periodMonths === 1 ? "month" : "months"}`
+          : s.durationType === "monthly"
+            ? "Monthly"
+            : null;
+
+    const isFlexibleDays = !isOneTime && s.daysMode === "flexible";
+    const activeDays = new Set(s.daysOfWeek || []);
+
+    return {
+      startText,
+      timeText,
+      frequencyText,
+      durationText,
+      isOneTime,
+      isFlexibleDays,
+      activeDays,
+    };
+  })();
+
+  const v2DemoItems = (() => {
+    if (!v2) return [];
+    const d = v2.demo;
+    if (!d.offered) return [{ icon: "play-circle-outline" as const, text: "Direct start (no demo)" }];
+    const items: { icon: keyof typeof Ionicons.glyphMap; text: string }[] = [];
+    if (d.feeMode === "free") {
+      items.push({ icon: "checkmark-circle-outline", text: "Free demo" });
+    } else if (d.feeMode === "discuss") {
+      items.push({ icon: "chatbubble-ellipses-outline", text: "Demo fee discussed" });
+    } else if (d.feeMode === "adjustable_if_hired") {
+      items.push({ icon: "cash-outline", text: `₹${Math.round(d.feePaise / 100).toLocaleString("en-IN")} demo (adjusted in fee)` });
+    } else {
+      items.push({ icon: "cash-outline", text: `Paid demo (₹${Math.round(d.feePaise / 100).toLocaleString("en-IN")})` });
+    }
+    items.push({
+      icon: "time-outline",
+      text: d.durationFlexible ? "Flexible duration" : `${d.durationMinutes} min`,
+    });
+    return items;
+  })();
+  const totalStudentsV2 = v2
+    ? v2.requirementGroups.reduce((acc, g) => acc + Math.max(1, g.studentCount), 0)
+    : 0;
+  const hasV2Preferences = Boolean(
+    v2 &&
+      (v2.preferences.preferredLanguages.length > 0 ||
+        v2.preferences.tutorGenderPreference !== "any" ||
+        v2.extras.length > 0)
+  );
   const aboutTileWidth = getGridItemWidth(
     aboutGridWidth,
     160,
@@ -859,18 +1018,80 @@ export default function JobDetailScreen() {
           onScroll={handleOverviewScroll}
           scrollEventThrottle={16}
         >
-          <View style={styles.introCard}>
-            <View style={styles.introTopRow}>
-              <Text style={styles.categoryEyebrow} numberOfLines={1}>{categoryLabel}</Text>
-              <View style={[styles.statusPill, isCompletedJob ? styles.statusPillCompleted : isStopped ? styles.statusPillPaused : isFilled || isClosed ? styles.statusPillClosed : styles.statusPillOpen]}>
-                <View style={[styles.statusDot, isCompletedJob ? styles.statusDotCompleted : isStopped ? styles.statusDotPaused : isFilled || isClosed ? styles.statusDotClosed : styles.statusDotOpen]} />
-                <Text style={[styles.statusText, isCompletedJob ? styles.statusTextCompleted : isStopped ? styles.statusTextPaused : isFilled || isClosed ? styles.statusTextClosed : styles.statusTextOpen]}>
-                  {isCompletedJob ? "Completed" : isStopped ? "Paused" : isFilled ? "Filled" : isClosed ? "Closed" : "Open"}
-                </Text>
+          {job.status === "PENDING_REVIEW" ? (
+            <View style={styles.pendingReviewBanner}>
+              <Ionicons name="shield-half-outline" size={16} color="#B45309" />
+              <Text style={styles.pendingReviewText}>
+                Under safety review — visible only to you until verified.
+              </Text>
+            </View>
+          ) : null}
+
+          {/* ── 1. REAL-LIFE JOB CARD (HERO + PAY + HIGHLIGHTS + POSTED BY) ── */}
+          <View style={styles.jobHeroCard}>
+            <View style={styles.heroTopMeta}>
+              <View style={styles.heroCategoryPill}>
+                <Text style={styles.heroCategoryPillText} numberOfLines={1}>{categoryLabel}</Text>
+              </View>
+              <View style={styles.heroMetaRight}>
+                {job.createdAt ? (
+                  <Text style={styles.heroPostedTime}>{formatRelativeTime(job.createdAt)}</Text>
+                ) : null}
+                <View style={[styles.statusPill, isCompletedJob ? styles.statusPillCompleted : isStopped ? styles.statusPillPaused : isFilled || isClosed ? styles.statusPillClosed : styles.statusPillOpen]}>
+                  <View style={[styles.statusDot, isCompletedJob ? styles.statusDotCompleted : isStopped ? styles.statusDotPaused : isFilled || isClosed ? styles.statusDotClosed : styles.statusDotOpen]} />
+                  <Text style={[styles.statusText, isCompletedJob ? styles.statusTextCompleted : isStopped ? styles.statusTextPaused : isFilled || isClosed ? styles.statusTextClosed : styles.statusTextOpen]}>
+                    {isCompletedJob ? "Completed" : isStopped ? "Paused" : isFilled ? "Filled" : isClosed ? "Closed" : "Open"}
+                  </Text>
+                </View>
               </View>
             </View>
 
-            <Text style={styles.overviewTitle}>{displayTitle}</Text>
+            <Text style={styles.heroTitle}>{displayTitle}</Text>
+
+            <View style={styles.heroTagsRow}>
+              <View style={[styles.heroTag, isOnline ? styles.heroTagOnline : styles.heroTagOffline]}>
+                <Ionicons
+                  name={isOnline ? "videocam-outline" : v2?.teachingMode === "hybrid" ? "layers-outline" : "home-outline"}
+                  size={12}
+                  color={isOnline ? theme.blueAccent : theme.emeraldDark}
+                />
+                <Text style={[styles.heroTagText, isOnline ? styles.heroTagTextOnline : styles.heroTagTextOffline]}>
+                  {workModeLabel}
+                </Text>
+              </View>
+              {!isOnline && job.area ? (
+                <View style={styles.heroTag}>
+                  <Ionicons name="location-outline" size={12} color={theme.slate} />
+                  <Text style={styles.heroTagText} numberOfLines={1}>
+                    {job.area}
+                  </Text>
+                </View>
+              ) : null}
+              {!isOnline && approximateDistance ? (
+                <View style={styles.heroTag}>
+                  <Ionicons name="navigate-outline" size={12} color={theme.slate} />
+                  <Text style={styles.heroTagText}>
+                    {approximateDistance.replace("About ", "")}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+
+            <LinearGradient
+              colors={["#0C5B42", "#06402E"]}
+              start={{ x: 0, y: 0 }}
+              end={{ x: 1, y: 1 }}
+              style={styles.heroPayStrip}
+            >
+              <View style={styles.heroPayLeft}>
+                <Text style={styles.heroPayLabel}>PAY</Text>
+                <Text style={styles.heroPayValue}>{payDisplay}</Text>
+              </View>
+              <View style={styles.heroPaySchedulePill}>
+                <Ionicons name="wallet-outline" size={13} color="#FFFFFF" />
+                <Text style={styles.heroPayScheduleText}>{payScheduleText}</Text>
+              </View>
+            </LinearGradient>
 
             <View style={styles.providerRow}>
               <Pressable
@@ -902,7 +1123,7 @@ export default function JobDetailScreen() {
                   <View style={styles.providerRatingLine}>
                     <Ionicons name={hasProviderRating ? "star" : "star-outline"} size={12} color={hasProviderRating ? theme.gold : theme.faint} />
                     <Text style={styles.providerRatingText}>{hasProviderRating ? job.ownerRating!.toFixed(1) : "New provider"}</Text>
-                    {hasProviderRating && job.ownerReviewsCount ? <Text style={styles.providerReviewText}>· {job.ownerReviewsCount} reviews</Text> : null}
+                    {hasProviderRating && job.ownerReviewsCount ? <Text style={styles.providerReviewText}>({job.ownerReviewsCount} reviews)</Text> : null}
                   </View>
                 </View>
                 <Ionicons name="chevron-forward" size={14} color={theme.faint} />
@@ -912,104 +1133,452 @@ export default function JobDetailScreen() {
                   <Ionicons name="call-outline" size={16} color={theme.emeraldDark} />
                   <Text style={styles.providerCallText}>Call</Text>
                 </Pressable>
-              ) : !isOwner && job.ownerId ? (
-                <Pressable style={styles.reportButton} onPress={() => router.push({ pathname: "/safety", params: { targetId: job.ownerId } })} accessibilityRole="button" accessibilityLabel="Report provider">
-                  <Ionicons name="flag-outline" size={16} color={theme.slate} />
-                </Pressable>
               ) : null}
             </View>
           </View>
 
-          {isOwner ? (
-            <Pressable style={styles.applicantHubCard} onPress={() => setApplicationsModalVisible(true)} accessibilityRole="button" accessibilityLabel="View applications">
-              <View style={styles.applicantHubIconCircle}><Ionicons name="people" size={19} color={theme.emeraldDark} /></View>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.applicantHubCount}>{applicantsCount} {applicantsCount === 1 ? "applicant" : "applicants"}</Text>
-                <Text style={styles.applicantHubSubtext}>{applicantsCount ? "Review applications for this job" : "Your posting is visible to nearby workers"}</Text>
-              </View>
-              <Ionicons name="chevron-forward" size={18} color={theme.emeraldDark} />
-            </Pressable>
-          ) : null}
-
-          <View style={styles.payCard}>
-            <View style={styles.payCardMain}>
-              <Text style={styles.sectionEyebrow}>PAY RATE</Text>
-              <View style={styles.payAmountLine}>
-                <Text style={styles.payCurrency}>₹</Text>
-                <Text style={styles.payAmount}>{wagePerUnit}</Text>
-                <Text style={styles.payUnit}>/ {job.payUnit}</Text>
-              </View>
-            </View>
-            <View style={styles.payDivider} />
-            <View style={styles.payTimingBlock}>
-              <Ionicons name="wallet-outline" size={16} color={theme.emeraldDark} />
-              <Text style={styles.payTimingText}>{payScheduleText}</Text>
-            </View>
-          </View>
-
-          <View style={styles.overviewSection}>
-            <View style={styles.factsSectionHeader}>
-              <View style={styles.factsSectionIcon}>
-                <Ionicons name="grid-outline" size={17} color={theme.emeraldDark} />
-              </View>
-              <View style={styles.factsSectionHeading}>
-                <Text style={styles.sectionTitle}>At a glance</Text>
-                <Text style={styles.factsSectionHint}>The key details for this job</Text>
-              </View>
-              <View style={styles.factsCountPill}>
-                <Text style={styles.factsCountText}>4 DETAILS</Text>
-              </View>
-            </View>
-            <View
-              style={styles.factsGrid}
-              onLayout={(event) => {
-                const width = event.nativeEvent.layout.width;
-                setFactsGridWidth((current) => Math.abs(current - width) > 1 ? width : current);
-              }}
-            >
-              <View style={[styles.factCell, glanceTileWidth ? { width: glanceTileWidth } : null]}>
-                <View style={styles.factLabelRow}><View style={styles.factIconTile}><Ionicons name="calendar-outline" size={15} color={theme.emeraldDark} /></View><Text style={styles.factLabel}>WHEN</Text></View>
-                <Text style={styles.factValue}>{startDateDetails.fullDate}</Text>
-                  <View style={styles.whenTimePill}>
-                    <Ionicons name="time-outline" size={13} color={theme.emeraldDark} />
-                    <Text style={styles.whenTimeText}>{startClock}{endClock ? ` – ${endClock}` : ""}</Text>
+          {/* ── 2. REQUIREMENTS & SCOPE (SINGLE SOURCE OF TRUTH: V2 OR V1) ── */}
+          {v2 ? (
+            <View style={styles.cardShell}>
+              <View style={styles.cardHeaderRow}>
+                <Text style={styles.cardSectionEyebrow}>REQUIREMENTS & SCOPE</Text>
+                {totalStudentsV2 > 0 ? (
+                  <View style={styles.cardHeaderBadge}>
+                    <Text style={styles.cardHeaderBadgeText}>
+                      {totalStudentsV2} {totalStudentsV2 === 1 ? "student" : "students"}
+                    </Text>
                   </View>
-                {isMultiDay && endDateDetails ? <Text style={styles.factSubValue}>Until {endDateDetails.fullDate}</Text> : null}
+                ) : null}
               </View>
-              <View style={[styles.factCell, glanceTileWidth ? { width: glanceTileWidth } : null]}>
-                <View style={styles.factLabelRow}><View style={styles.factIconTile}><Ionicons name="people-outline" size={15} color={theme.emeraldDark} /></View><Text style={styles.factLabel}>MEMBERS NEEDED</Text></View>
-                <View style={styles.memberCountRow}>
-                  <Text style={styles.factValue}>{acceptedWorkers} of {totalWorkers}</Text>
-                  <Text style={styles.memberAcceptedLabel}>accepted</Text>
+
+              {v2.requirementGroups.map((g, idx) => {
+                const levelChips: string[] = [];
+                const cIds = g.classIds?.length ? g.classIds : g.classId ? [g.classId] : [];
+                if (cIds.length > 0) {
+                  cIds.forEach((cid) => levelChips.push(getOptionLabel("schoolClasses", cid, appLanguage, true)));
+                }
+                if (g.courseId) levelChips.push(getOptionLabel("collegeCourses", g.courseId, appLanguage));
+                if (g.branchId) levelChips.push(getOptionLabel("collegeBranches", g.branchId, appLanguage));
+                if (g.yearSemesterId) levelChips.push(getOptionLabel("collegeYears", g.yearSemesterId, appLanguage));
+                if (g.examId) levelChips.push(getOptionLabel("competitiveExams", g.examId, appLanguage));
+
+                const boardChips: string[] = [];
+                if (g.boardId) {
+                  const b = getOptionLabel("schoolBoards", g.boardId, appLanguage, true);
+                  boardChips.push(g.boardState ? `${b} (${g.boardState})` : b);
+                }
+                if (g.streamId) boardChips.push(getOptionLabel("schoolStreams", g.streamId, appLanguage, true));
+
+                const subjList = g.allSubjects
+                  ? ["All subjects"]
+                  : g.subjectIds.map((sid) =>
+                      getOptionLabel(
+                        v2.subcategoryId === "school-tuition"
+                          ? "schoolSubjects"
+                          : v2.subcategoryId === "college-tuition"
+                            ? "collegeSubjects"
+                            : "competitiveExamSubjects",
+                        sid,
+                        appLanguage,
+                        true,
+                      ),
+                    );
+                const topicList = g.topicIds.map((tid) =>
+                  getOptionLabel(
+                    v2.subcategoryId === "computer-it-courses"
+                      ? "computerTopics"
+                      : v2.subcategoryId === "vocational-skills"
+                        ? "vocationalSkills"
+                        : "languagesCreativeTopics",
+                    tid,
+                    appLanguage,
+                  ),
+                );
+                const focusItems = [...subjList, ...topicList];
+
+                return (
+                  <View
+                    key={g.id || idx}
+                    style={styles.scheduleGridCard}
+                  >
+                    <View style={styles.reqGroupBanner}>
+                      <Ionicons name="school-outline" size={14} color={theme.emeraldDark} />
+                      <Text style={styles.reqGroupTitle}>
+                        {v2.requirementGroups.length > 1 ? `Group ${idx + 1} · ` : ""}
+                        {g.studentCount} {g.studentCount === 1 ? "Student" : "Students"}
+                      </Text>
+                    </View>
+
+                    {levelChips.length > 0 || boardChips.length > 0 ? (
+                      <View style={styles.scheduleGridRow}>
+                        {levelChips.length > 0 ? (
+                          <View style={styles.scheduleGridCell}>
+                            <Text style={styles.scheduleCellLabel}>LEVEL</Text>
+                            <View style={styles.reqTagsWrap}>
+                              {levelChips.map((c, cIdx) => (
+                                <View key={`lvl-${cIdx}`} style={styles.reqTagPill}>
+                                  <Text style={styles.reqTagPillText}>{c}</Text>
+                                </View>
+                              ))}
+                            </View>
+                          </View>
+                        ) : null}
+                        {levelChips.length > 0 && boardChips.length > 0 ? (
+                          <View style={styles.scheduleGridVDivider} />
+                        ) : null}
+                        {boardChips.length > 0 ? (
+                          <View style={styles.scheduleGridCell}>
+                            <Text style={styles.scheduleCellLabel}>BOARD / STREAM</Text>
+                            <View style={styles.reqTagsWrap}>
+                              {boardChips.map((b, bIdx) => (
+                                <View key={`brd-${bIdx}`} style={styles.reqTagPill}>
+                                  <Text style={styles.reqTagPillText}>{b}</Text>
+                                </View>
+                              ))}
+                            </View>
+                          </View>
+                        ) : null}
+                      </View>
+                    ) : null}
+
+                    {focusItems.length > 0 ? (
+                      <>
+                        {levelChips.length > 0 || boardChips.length > 0 ? (
+                          <View style={styles.scheduleGridHDivider} />
+                        ) : null}
+                        <View style={styles.scheduleDaysSection}>
+                          <Text style={styles.scheduleCellLabel}>
+                            {subjList.length > 0 ? "SUBJECTS TO TEACH" : "TOPICS / SKILLS"}
+                          </Text>
+                          <View style={styles.reqTagsWrap}>
+                            {focusItems.map((subj, sIdx) => (
+                              <View key={`subj-${sIdx}`} style={styles.reqSubjectPill}>
+                                <Text style={styles.reqSubjectPillText}>{subj}</Text>
+                              </View>
+                            ))}
+                          </View>
+                        </View>
+                      </>
+                    ) : null}
+
+                    {g.notes ? (
+                      <>
+                        <View style={styles.scheduleGridHDivider} />
+                        <View style={styles.scheduleDaysSection}>
+                          <Text style={styles.scheduleCellLabel}>GROUP NOTES</Text>
+                          <Text style={styles.reqGroupNoteText}>{g.notes}</Text>
+                        </View>
+                      </>
+                    ) : null}
+                  </View>
+                );
+              })}
+
+              {v2.tutorArrangement.totalTutorsNeeded > 1 && v2.tutorArrangement.assignments.length > 0 ? (
+                <View style={styles.aboutDividerTop}>
+                  <Text style={styles.cardSubEyebrow}>ROLE BREAKDOWN</Text>
+                  <View style={styles.reqAssignmentsList}>
+                    {v2.tutorArrangement.assignments.map((a) => (
+                      <View key={a.id} style={styles.reqAssignmentRow}>
+                        <Text style={styles.reqAssignmentTitle}>{a.title}</Text>
+                        <View style={styles.reqAssignmentCountPill}>
+                          <Text style={styles.reqAssignmentCountText}>
+                            {a.requiredTutors} {a.requiredTutors === 1 ? "tutor" : "tutors"}
+                          </Text>
+                        </View>
+                      </View>
+                    ))}
+                  </View>
                 </View>
-                <View style={styles.memberProgressTrack}>
-                  <View style={[styles.memberProgressFill, { width: `${memberProgressPercent}%` }]} />
+              ) : null}
+
+              {hasV2Preferences ? (
+                <View style={styles.scheduleGridCard}>
+                  {v2.preferences.tutorGenderPreference !== "any" || v2.preferences.preferredLanguages.length > 0 ? (
+                    <View style={styles.scheduleGridRow}>
+                      {v2.preferences.tutorGenderPreference !== "any" ? (
+                        <View style={styles.scheduleGridCell}>
+                          <Text style={styles.scheduleCellLabel}>GENDER</Text>
+                          <Text style={styles.scheduleCellValue}>
+                            {getOptionLabel("tutorGenders", v2.preferences.tutorGenderPreference, appLanguage)}
+                          </Text>
+                        </View>
+                      ) : null}
+                      {v2.preferences.tutorGenderPreference !== "any" && v2.preferences.preferredLanguages.length > 0 ? (
+                        <View style={styles.scheduleGridVDivider} />
+                      ) : null}
+                      {v2.preferences.preferredLanguages.length > 0 ? (
+                        <View style={styles.scheduleGridCell}>
+                          <Text style={styles.scheduleCellLabel}>LANGUAGES</Text>
+                          <View style={styles.reqTagsWrap}>
+                            {v2.preferences.preferredLanguages.map((langId) => (
+                              <View key={langId} style={styles.reqTagPill}>
+                                <Text style={styles.reqTagPillText}>
+                                  {getOptionLabel("preferredLanguages", langId, appLanguage)}
+                                </Text>
+                              </View>
+                            ))}
+                          </View>
+                        </View>
+                      ) : null}
+                    </View>
+                  ) : null}
+
+                  {v2.extras.length > 0 ? (
+                    <>
+                      {v2.preferences.tutorGenderPreference !== "any" || v2.preferences.preferredLanguages.length > 0 ? (
+                        <View style={styles.scheduleGridHDivider} />
+                      ) : null}
+                      <View style={styles.scheduleDaysSection}>
+                        <Text style={styles.scheduleCellLabel}>WHAT’S INCLUDED</Text>
+                        <View style={styles.reqTagsWrap}>
+                          {v2.extras.map((ext) => (
+                            <View key={ext} style={styles.extraChip}>
+                              <Ionicons name="checkmark-circle-outline" size={14} color={theme.emeraldDark} />
+                              <Text style={styles.extraChipText}>
+                                {getOptionLabel("requirementExtras", ext, appLanguage)}
+                              </Text>
+                            </View>
+                          ))}
+                        </View>
+                      </View>
+                    </>
+                  ) : null}
                 </View>
-                <Text style={styles.factSubValue}>{remainingWorkers > 0 ? `${remainingWorkers} ${remainingWorkers === 1 ? "spot" : "spots"} remaining` : "All spots filled"}</Text>
+              ) : null}
+
+              {v2.additionalNotes?.trim() ? (
+                <View style={styles.aboutDividerTop}>
+                  <Text style={styles.cardSubEyebrow}>ADDITIONAL NOTES</Text>
+                  <View style={[styles.descriptionBubble, { marginTop: 8 }]}>
+                    <Text style={styles.descriptionText}>{v2.additionalNotes.trim()}</Text>
+                  </View>
+                </View>
+              ) : null}
+            </View>
+          ) : (
+            overviewDetails.description || overviewDetails.attributes.length || extrasList.length ? (
+              <View style={styles.cardShell}>
+                <Text style={styles.cardSectionEyebrow}>ABOUT THIS JOB</Text>
+
+                {overviewDetails.attributes.length ? (
+                  <View
+                    style={styles.aboutDetailsGrid}
+                    onLayout={(event) => {
+                      const width = event.nativeEvent.layout.width;
+                      setAboutGridWidth((current) => Math.abs(current - width) > 1 ? width : current);
+                    }}
+                  >
+                    {overviewDetails.attributes.map((item) => (
+                      <View
+                        key={`${item.label}-${item.value}`}
+                        style={[
+                          styles.aboutDetailTile,
+                          aboutTileWidth ? { width: aboutTileWidth } : null,
+                          overviewDetails.attributes.length === 1 && styles.aboutDetailTileWide,
+                        ]}
+                      >
+                        <View style={styles.aboutTileIconRing}>
+                          <Ionicons name={getRequirementIcon(item.label)} size={15} color={theme.emeraldDark} />
+                        </View>
+                        <View style={styles.aboutTileContent}>
+                          <Text style={styles.requirementLabel}>{item.label}</Text>
+                          <Text style={styles.requirementValue}>{item.value}</Text>
+                        </View>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+
+                {overviewDetails.description ? (
+                  <View style={overviewDetails.attributes.length ? styles.aboutDividerTop : undefined}>
+                    {overviewDetails.attributes.length ? (
+                      <Text style={[styles.cardSubEyebrow, { marginBottom: 8 }]}>DESCRIPTION</Text>
+                    ) : null}
+                    <View style={styles.descriptionBubble}>
+                      <Text style={styles.descriptionText}>{overviewDetails.description}</Text>
+                    </View>
+                  </View>
+                ) : null}
+
+                {extrasList.length ? (
+                  <View style={(overviewDetails.attributes.length || overviewDetails.description) ? styles.aboutDividerTop : undefined}>
+                    <Text style={[styles.cardSubEyebrow, { marginBottom: 8 }]}>WHAT’S INCLUDED</Text>
+                    <View style={styles.extrasWrap}>
+                      {extrasList.map((item, index) => (
+                        <View key={`${item}-${index}`} style={styles.extraChip}>
+                          <Ionicons name="checkmark-circle-outline" size={14} color={theme.emeraldDark} />
+                          <Text style={styles.extraChipText}>{item}</Text>
+                        </View>
+                      ))}
+                    </View>
+                  </View>
+                ) : null}
               </View>
-              <View style={[styles.factCell, glanceTileWidth ? { width: glanceTileWidth } : null]}>
-                <View style={styles.factLabelRow}><View style={styles.factIconTile}><Ionicons name="sparkles-outline" size={15} color={theme.emeraldDark} /></View><Text style={styles.factLabel}>EXPERIENCE</Text></View>
-                <Text style={styles.factValue}>{matchedExp.label}</Text>
+            ) : null
+          )}
+
+          {/* ── 3. JOB OVERVIEW SPECS CARD (BALANCED FULL-WIDTH LAYOUT) ── */}
+          <View style={styles.cardShell}>
+            <Text style={styles.cardSectionEyebrow}>JOB OVERVIEW</Text>
+
+            {/* Full-width Schedule Block */}
+            <View style={styles.overviewBlock}>
+              <View style={styles.overviewBlockLabelRow}>
+                <Ionicons name="calendar-outline" size={14} color={theme.emeraldDark} />
+                <Text style={styles.overviewBlockLabel}>Schedule</Text>
               </View>
-              <View style={[styles.factCell, glanceTileWidth ? { width: glanceTileWidth } : null]}>
-                <View style={styles.factLabelRow}><View style={styles.factIconTile}><Ionicons name={isOnline ? "laptop-outline" : "business-outline"} size={15} color={theme.emeraldDark} /></View><Text style={styles.factLabel}>WORK TYPE</Text></View>
-                <Text style={styles.factValue}>{workModeLabel}</Text>
+              {v2 && v2ScheduleGrid ? (
+                <View style={styles.scheduleGridCard}>
+                  <View style={styles.scheduleGridRow}>
+                    <View style={styles.scheduleGridCell}>
+                      <Text style={styles.scheduleCellLabel}>START</Text>
+                      <Text style={styles.scheduleCellValue}>{v2ScheduleGrid.startText}</Text>
+                    </View>
+                    <View style={styles.scheduleGridVDivider} />
+                    <View style={styles.scheduleGridCell}>
+                      <Text style={styles.scheduleCellLabel}>TIMING</Text>
+                      <Text style={styles.scheduleCellValue}>{v2ScheduleGrid.timeText}</Text>
+                    </View>
+                  </View>
+
+                  <View style={styles.scheduleGridHDivider} />
+
+                  <View style={styles.scheduleGridRow}>
+                    <View style={styles.scheduleGridCell}>
+                      <Text style={styles.scheduleCellLabel}>FREQUENCY</Text>
+                      <Text style={styles.scheduleCellValue}>{v2ScheduleGrid.frequencyText}</Text>
+                    </View>
+                    {v2ScheduleGrid.durationText ? (
+                      <>
+                        <View style={styles.scheduleGridVDivider} />
+                        <View style={styles.scheduleGridCell}>
+                          <Text style={styles.scheduleCellLabel}>DURATION</Text>
+                          <Text style={styles.scheduleCellValue}>{v2ScheduleGrid.durationText}</Text>
+                        </View>
+                      </>
+                    ) : null}
+                  </View>
+
+                  {!v2ScheduleGrid.isOneTime ? (
+                    <>
+                      <View style={styles.scheduleGridHDivider} />
+                      <View style={styles.scheduleDaysSection}>
+                        <Text style={styles.scheduleCellLabel}>DAYS OF WEEK</Text>
+                        {v2ScheduleGrid.isFlexibleDays ? (
+                          <Text style={styles.scheduleCellValue}>Flexible days</Text>
+                        ) : (
+                          <View style={styles.scheduleDaysStrip}>
+                            {(
+                              [
+                                { key: "mon", label: "Mon" },
+                                { key: "tue", label: "Tue" },
+                                { key: "wed", label: "Wed" },
+                                { key: "thu", label: "Thu" },
+                                { key: "fri", label: "Fri" },
+                                { key: "sat", label: "Sat" },
+                                { key: "sun", label: "Sun" },
+                              ] as const
+                            ).map((d) => {
+                              const active = v2ScheduleGrid.activeDays.has(d.key);
+                              return (
+                                <View
+                                  key={d.key}
+                                  style={[
+                                    styles.scheduleDayPill,
+                                    active ? styles.scheduleDayPillActive : styles.scheduleDayPillInactive,
+                                  ]}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.scheduleDayText,
+                                      active ? styles.scheduleDayTextActive : styles.scheduleDayTextInactive,
+                                    ]}
+                                  >
+                                    {d.label}
+                                  </Text>
+                                </View>
+                              );
+                            })}
+                          </View>
+                        )}
+                      </View>
+                    </>
+                  ) : null}
+                </View>
+              ) : (
+                <View style={styles.scheduleGridCard}>
+                  <View style={styles.scheduleGridRow}>
+                    <View style={styles.scheduleGridCell}>
+                      <Text style={styles.scheduleCellLabel}>DATE</Text>
+                      <Text style={styles.scheduleCellValue}>{startDateDetails.fullDate}</Text>
+                      {isMultiDay && endDateDetails ? (
+                        <Text style={styles.scheduleCellSub}>Until {endDateDetails.fullDate}</Text>
+                      ) : null}
+                    </View>
+                    <View style={styles.scheduleGridVDivider} />
+                    <View style={styles.scheduleGridCell}>
+                      <Text style={styles.scheduleCellLabel}>TIMING</Text>
+                      <Text style={styles.scheduleCellValue}>
+                        {startClock}{endClock ? ` – ${endClock}` : ""}
+                      </Text>
+                    </View>
+                  </View>
+                </View>
+              )}
+            </View>
+
+            {/* Full-width Openings Progress Block */}
+            <View style={styles.openingsBox}>
+              <View style={styles.specRowInline}>
+                <View style={styles.overviewBlockLabelRow}>
+                  <Ionicons name="people-outline" size={14} color={theme.emeraldDark} />
+                  <Text style={styles.overviewBlockLabel}>Openings</Text>
+                </View>
+                <Text style={styles.specInlineCount}>{acceptedWorkers} of {totalWorkers} accepted</Text>
+              </View>
+              <View style={styles.memberProgressTrack}>
+                <View style={[styles.memberProgressFill, { width: `${memberProgressPercent}%` }]} />
+              </View>
+              <Text style={styles.specSubValue}>
+                {remainingWorkers > 0 ? `${remainingWorkers} ${remainingWorkers === 1 ? "spot" : "spots"} remaining` : "All spots filled"}
+              </Text>
+            </View>
+
+            {/* 2-Column Experience & Demo/Shift Grid */}
+            <View style={styles.scheduleGridCard}>
+              <View style={styles.scheduleGridRow}>
+                <View style={styles.scheduleGridCell}>
+                  <View style={styles.overviewCellHeader}>
+                    <Ionicons name="sparkles-outline" size={12} color={theme.emeraldDark} />
+                    <Text style={styles.scheduleCellLabel}>EXPERIENCE</Text>
+                  </View>
+                  <Text style={styles.scheduleCellValue}>{experienceDisplay}</Text>
+                </View>
+                <View style={styles.scheduleGridVDivider} />
+                <View style={styles.scheduleGridCell}>
+                  <View style={styles.overviewCellHeader}>
+                    <Ionicons name={v2 ? "play-circle-outline" : "hourglass-outline"} size={12} color={theme.emeraldDark} />
+                    <Text style={styles.scheduleCellLabel}>{v2 ? "DEMO CLASS" : "SHIFT"}</Text>
+                  </View>
+                  {v2 ? (
+                    <>
+                      <Text style={styles.scheduleCellValue}>{v2DemoItems[0]?.text || "Direct start"}</Text>
+                      {v2DemoItems[1] ? (
+                        <Text style={styles.scheduleCellSub}>{v2DemoItems[1].text}</Text>
+                      ) : null}
+                    </>
+                  ) : (
+                    <Text style={styles.scheduleCellValue}>{calculateShiftDuration(job.startTime, job.endTime)}</Text>
+                  )}
+                </View>
               </View>
             </View>
           </View>
 
-          <View style={styles.overviewSection}>
-            <View style={styles.sectionHeadingRow}>
-              <View style={styles.locationHeadingCopy}>
-                <Text style={styles.sectionTitle}>Location</Text>
-                <Text style={styles.locationHeadingHint}>{isOnline ? "Work from anywhere" : "Work area and meeting point"}</Text>
-              </View>
-              <View style={styles.locationPrivacyBadge}>
-                <Ionicons name={isOnline ? "globe-outline" : canViewExactLocation ? "lock-open-outline" : "lock-closed-outline"} size={12} color={theme.emeraldDark} />
-                <Text style={styles.locationPrivacyBadgeText}>{isOnline ? "Online" : canViewExactLocation ? "Shared with you" : "Private until accepted"}</Text>
-              </View>
-            </View>
-            <View style={styles.locationExperienceCard}>
+          {/* ── 4. LOCATION & MAP CARD ── */}
+          <View style={styles.cardShell}>
+            <Text style={styles.cardSectionEyebrow}>LOCATION</Text>
             {!isOnline ? (
               <View
                 ref={mapFrameRef}
@@ -1081,136 +1650,125 @@ export default function JobDetailScreen() {
                 ) : null}
               </View>
             ) : null}
-            <View style={styles.locationCard}>
-              <View style={styles.locationPin}><Ionicons name={isOnline ? "laptop-outline" : "location"} size={18} color={theme.emeraldDark} /></View>
-              <View style={styles.locationCopy}>
-                <Text style={styles.locationArea}>{isOnline ? "Online work" : job.area || "Worksite area"}</Text>
-                {isOnline ? (
-                  <Text style={styles.locationSupportingText}>The provider will share session details after acceptance.</Text>
-                ) : canViewExactLocation ? (
-                  <>
-                    <Text style={styles.locationAddress}>
-                      {job.address?.trim() || (hasExactCoords ? "Precise worksite location set" : "Exact worksite address not added yet")}
-                    </Text>
-                    {approximateDistance ? <Text style={styles.locationSupportingText}>{approximateDistance} from your selected area</Text> : null}
-                  </>
-                ) : (
-                  <>
-                    <View style={styles.approximateAreaBadge}>
-                      <Ionicons name="shield-checkmark-outline" size={12} color={theme.emeraldDark} />
-                      <Text style={styles.approximateAreaBadgeText}>Approximate area shared before acceptance</Text>
-                    </View>
-                    <Text style={styles.locationPrivacyText}>Exact meeting point shared after acceptance.</Text>
-                  </>
-                )}
+            {isOnline ? (
+              <View style={styles.scheduleGridCard}>
+                <View style={styles.scheduleGridRow}>
+                  <View style={styles.scheduleGridCell}>
+                    <Text style={styles.scheduleCellLabel}>WORK MODE</Text>
+                    <Text style={styles.scheduleCellValue}>Online / Remote</Text>
+                  </View>
+                  <View style={styles.scheduleGridVDivider} />
+                  <View style={styles.scheduleGridCell}>
+                    <Text style={styles.scheduleCellLabel}>SESSION DETAILS</Text>
+                    <Text style={styles.scheduleCellValue}>Shared after acceptance</Text>
+                  </View>
+                </View>
               </View>
-            </View>
-            {canNavigateToWorksite ? (
-              <Pressable style={styles.directionsButton} onPress={() => void handleOpenMaps()} accessibilityRole="button" accessibilityLabel="Open directions to the exact worksite">
-                <Ionicons name="navigate-outline" size={16} color="#FFFFFF" />
-                <Text style={styles.directionsButtonText}>Open directions</Text>
-                <Ionicons name="arrow-up-right-box" size={14} color="#FFFFFF" />
-              </Pressable>
-            ) : null}
-            </View>
+            ) : (
+              <>
+                <View style={styles.scheduleGridCard}>
+                  <View style={styles.scheduleGridRow}>
+                    <View style={styles.scheduleGridCell}>
+                      <Text style={styles.scheduleCellLabel}>AREA</Text>
+                      <Text style={styles.scheduleCellValue}>
+                        {job.area?.trim() || "Worksite area"}
+                      </Text>
+                    </View>
+                    {approximateDistance ? (
+                      <>
+                        <View style={styles.scheduleGridVDivider} />
+                        <View style={styles.scheduleGridCell}>
+                          <Text style={styles.scheduleCellLabel}>DISTANCE</Text>
+                          <Text style={styles.scheduleCellValue}>
+                            {approximateDistance.replace("About ", "")}
+                          </Text>
+                        </View>
+                      </>
+                    ) : v2?.location.city?.trim() &&
+                      job.area?.trim().toLowerCase() !== v2.location.city.trim().toLowerCase() ? (
+                      <>
+                        <View style={styles.scheduleGridVDivider} />
+                        <View style={styles.scheduleGridCell}>
+                          <Text style={styles.scheduleCellLabel}>CITY</Text>
+                          <Text style={styles.scheduleCellValue}>
+                            {v2.location.city.trim()}
+                          </Text>
+                        </View>
+                      </>
+                    ) : null}
+                  </View>
+
+                  <View style={styles.scheduleGridHDivider} />
+
+                  {canViewExactLocation ? (
+                    <View style={styles.scheduleDaysSection}>
+                      <Text style={styles.scheduleCellLabel}>EXACT ADDRESS</Text>
+                      <Text style={styles.scheduleCellValue}>
+                        {job.address?.trim() ||
+                          (hasExactCoords
+                            ? "Precise worksite location set"
+                            : "Exact address not added yet")}
+                      </Text>
+                      {v2?.location.landmark?.trim() ? (
+                        <Text style={styles.scheduleCellSub}>
+                          Landmark: {v2.location.landmark.trim()}
+                        </Text>
+                      ) : null}
+                    </View>
+                  ) : (
+                    <View style={styles.locationPrivacyRow}>
+                      <Ionicons name="shield-checkmark-outline" size={15} color={theme.emeraldDark} />
+                      <Text style={styles.locationPrivacyRowText}>
+                        Exact address is shared only after your application is accepted.
+                      </Text>
+                    </View>
+                  )}
+                </View>
+
+                {canNavigateToWorksite ? (
+                  <Pressable
+                    style={styles.directionsButton}
+                    onPress={() => void handleOpenMaps()}
+                    accessibilityRole="button"
+                    accessibilityLabel="Open directions to the exact worksite"
+                  >
+                    <Ionicons name="navigate-outline" size={16} color="#FFFFFF" />
+                    <Text style={styles.directionsButtonText}>Open directions</Text>
+                    <Ionicons name="arrow-up-right-box" size={14} color="#FFFFFF" />
+                  </Pressable>
+                ) : null}
+              </>
+            )}
           </View>
 
-          {overviewDetails.description || overviewDetails.attributes.length ? (
-            <View style={styles.overviewSection}>
-              <View style={styles.aboutHeadingRow}>
-                <View style={styles.aboutHeadingIcon}>
-                  <Ionicons name="document-text" size={18} color={theme.emeraldDark} />
-                </View>
-                <View style={{ flex: 1, gap: 2 }}>
-                  <Text style={styles.sectionTitle}>About this job</Text>
-                  <Text style={styles.aboutHeadingHint}>
-                    {overviewDetails.description && overviewDetails.attributes.length
-                      ? "Key requirements and role description"
-                      : overviewDetails.attributes.length
-                        ? "Specific requirements for this role"
-                        : "What this work involves"}
-                  </Text>
-                </View>
-                {job.categoryName ? (
-                  <View style={styles.aboutCategoryTag}>
-                    <Text style={styles.aboutCategoryTagText}>{job.categoryName}</Text>
-                  </View>
-                ) : null}
-              </View>
-
-              <View style={styles.aboutCard}>
-                {/* 1. Key Requirements & Attributes */}
-                {overviewDetails.attributes.length ? (
-                  <View style={styles.aboutSectionBlock}>
-                    <View style={styles.aboutBlockHeader}>
-                      <Ionicons name="sparkles" size={13} color={theme.emeraldDark} />
-                      <Text style={styles.aboutBlockHeaderText}>ROLE REQUIREMENTS</Text>
-                    </View>
-                    <View
-                      style={styles.aboutDetailsGrid}
-                      onLayout={(event) => {
-                        const width = event.nativeEvent.layout.width;
-                        setAboutGridWidth((current) => Math.abs(current - width) > 1 ? width : current);
-                      }}
-                    >
-                      {overviewDetails.attributes.map((item) => (
-                        <View
-                          key={`${item.label}-${item.value}`}
-                          style={[
-                            styles.aboutDetailTile,
-                            aboutTileWidth ? { width: aboutTileWidth } : null,
-                            overviewDetails.attributes.length === 1 && styles.aboutDetailTileWide,
-                          ]}
-                        >
-                          <View style={styles.aboutTileIconRing}>
-                            <Ionicons name={getRequirementIcon(item.label)} size={15} color={theme.emeraldDark} />
-                          </View>
-                          <View style={styles.aboutTileContent}>
-                            <Text style={styles.requirementLabel}>{item.label}</Text>
-                            <Text style={styles.requirementValue}>{item.value}</Text>
-                          </View>
-                        </View>
-                      ))}
-                    </View>
-                  </View>
-                ) : null}
-
-                {/* Divider between Attributes and Description if both exist */}
-                {overviewDetails.description && overviewDetails.attributes.length ? (
-                  <View style={styles.aboutDivider} />
-                ) : null}
-
-                {/* 2. Work Details & Description Bubble */}
-                {overviewDetails.description ? (
-                  <View style={styles.aboutDescriptionBlock}>
-                    <View style={styles.aboutBlockHeader}>
-                      <Ionicons name="reader-outline" size={13} color={theme.emeraldDark} />
-                      <Text style={styles.aboutBlockHeaderText}>WORK DETAILS & OVERVIEW</Text>
-                    </View>
-                    <View style={styles.descriptionBubble}>
-                      <Text style={styles.descriptionText}>{overviewDetails.description}</Text>
-                    </View>
-                  </View>
-                ) : null}
-
-                {/* Trust Footnote */}
-                <View style={styles.aboutTrustFootnote}>
-                  <Ionicons name="shield-checkmark" size={13} color={theme.emeraldDark} />
-                  <Text style={styles.aboutTrustFootnoteText}>
-                    Verified requirements shared directly by the employer
-                  </Text>
-                </View>
-              </View>
-            </View>
-          ) : null}
-
-          {extrasList.length ? (
-            <View style={styles.overviewSection}>
-              <Text style={styles.sectionTitle}>What’s included</Text>
-              <View style={styles.extrasWrap}>
-                {extrasList.map((item, index) => <View key={`${item}-${index}`} style={styles.extraChip}><Ionicons name="checkmark-circle-outline" size={14} color={theme.emeraldDark} /><Text style={styles.extraChipText}>{item}</Text></View>)}
-              </View>
-            </View>
+          {/* ── 6. SAFETY & REPORT FOOTER ── */}
+          {!isOwner ? (
+            <Pressable
+              style={styles.safetyFooterLink}
+              onPress={() => {
+                if (isV2Job) {
+                  Alert.alert("Report listing", "Submit a safety report for this job?", [
+                    { text: "Cancel", style: "cancel" },
+                    {
+                      text: "Report",
+                      style: "destructive",
+                      onPress: () => {
+                        void reportJobV2(job.id, { reason: "inappropriate_content" })
+                          .then(() => showToast("Listing reported. Our safety team will review it."))
+                          .catch((e: any) => Alert.alert("Notice", e?.message || "Already reported."));
+                      },
+                    },
+                  ]);
+                } else if (job.ownerId) {
+                  router.push({ pathname: "/safety", params: { targetId: job.ownerId } });
+                }
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Report this listing"
+            >
+              <Ionicons name="flag-outline" size={14} color={theme.muted} />
+              <Text style={styles.safetyFooterText}>Report this listing</Text>
+            </Pressable>
           ) : null}
         </ScrollView>
         {/* ── 6. STRATEGIC BOTTOM DOCK ── */}
@@ -1335,7 +1893,9 @@ export default function JobDetailScreen() {
               </Pressable>
               <View style={styles.fullMapHeading}>
                 <Text style={styles.fullMapTitle} numberOfLines={1}>{job.area || "Work area"}</Text>
-                <Text style={styles.fullMapSubtitle}>Approximate area · exact location hidden</Text>
+                <Text style={styles.fullMapSubtitle}>
+                  {canViewExactLocation ? "Worksite area" : "Approximate area (exact location hidden)"}
+                </Text>
               </View>
               <View style={{ width: 40 }} />
             </View>
@@ -1393,6 +1953,7 @@ export default function JobDetailScreen() {
         <Modal
           visible={applyModalVisible}
           transparent
+          statusBarTranslucent
           animationType="fade"
           onRequestClose={() => setApplyModalVisible(false)}
         >
@@ -1402,6 +1963,43 @@ export default function JobDetailScreen() {
                 <Ionicons name="paper-plane" size={22} color={theme.emeraldDark} />
               </View>
               <Text style={styles.applyPromptTitle}>Apply for {roleLabel}?</Text>
+              {job?.assignments && job.assignments.length > 1 ? (
+                <View style={{ width: "100%", marginBottom: 12, gap: 6 }}>
+                  <Text style={{ fontSize: 12.5, fontWeight: "600", color: theme.ink }}>
+                    Choose role opening:
+                  </Text>
+                  {job.assignments
+                    .filter((a) => a.remainingTutors > 0)
+                    .map((assign) => {
+                      const activeKey =
+                        selectedAssignmentKey ||
+                        job.assignments?.find((x) => x.remainingTutors > 0)?.assignmentKey;
+                      const isSel = activeKey === assign.assignmentKey;
+                      return (
+                        <Pressable
+                          key={assign.assignmentKey}
+                          onPress={() => setSelectedAssignmentKey(assign.assignmentKey)}
+                          style={{
+                            padding: 10,
+                            borderRadius: 10,
+                            borderWidth: 1,
+                            borderColor: isSel ? "#15803D" : "#E2E8F0",
+                            backgroundColor: isSel ? "#F0FDF4" : "#FFFFFF",
+                          }}
+                        >
+                          <Text style={{ fontSize: 13, fontWeight: "600", color: "#0F172A" }}>
+                            {assign.title} ({assign.remainingTutors} open)
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                </View>
+              ) : null}
+              {job?.v2?.demo?.offered ? (
+                <Text style={{ fontSize: 12.5, fontWeight: "600", color: "#15803D", textAlign: "center", marginBottom: 8 }}>
+                  Includes demo class: {job.v2.presentation.demoLabel}
+                </Text>
+              ) : null}
               <Text style={styles.applyPromptDesc}>
                 The employer can review your application. Your phone number stays private until your application is accepted.
               </Text>
@@ -1553,8 +2151,494 @@ const styles = StyleSheet.create({
   },
   overviewContent: {
     paddingHorizontal: 14,
-    paddingTop: 9,
+    paddingTop: 10,
+    gap: 12,
+  },
+  jobHeroCard: {
+    backgroundColor: theme.surface,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: theme.borderLight,
+    padding: 16,
+    shadowColor: "#10271D",
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.06,
+    shadowRadius: 12,
+    elevation: 2,
+  },
+  heroTopMeta: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  heroCategoryPill: {
+    flexShrink: 1,
+  },
+  heroCategoryPillText: {
+    color: theme.emeraldPrimary,
+    fontSize: 11.5,
+    fontWeight: "700",
+    letterSpacing: 0.2,
+  },
+  heroMetaRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    flexShrink: 0,
+  },
+  heroPostedTime: {
+    color: theme.muted,
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  heroTitle: {
+    color: theme.ink,
+    fontSize: 18,
+    lineHeight: 24,
+    fontWeight: "800",
+    letterSpacing: -0.3,
+    marginTop: 10,
+  },
+  heroTagsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+    marginTop: 10,
+  },
+  heroTag: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    backgroundColor: theme.canvas,
+    borderWidth: 1,
+    borderColor: theme.borderLight,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 8,
+    maxWidth: "100%",
+  },
+  heroTagText: {
+    color: theme.charcoal,
+    fontSize: 11.5,
+    fontWeight: "600",
+    flexShrink: 1,
+  },
+  heroTagOnline: {
+    backgroundColor: theme.blueSoft,
+    borderColor: "#BFDBFE",
+  },
+  heroTagTextOnline: {
+    color: theme.blueAccent,
+    fontWeight: "700",
+  },
+  heroTagOffline: {
+    backgroundColor: theme.emeraldSoft,
+    borderColor: "#CBE8D7",
+  },
+  heroTagTextOffline: {
+    color: theme.emeraldDark,
+    fontWeight: "700",
+  },
+  heroPayStrip: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 8,
+    marginTop: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderRadius: 14,
+    backgroundColor: "#084B36",
+  },
+  heroPayLeft: {
+    gap: 2,
+  },
+  heroPayLabel: {
+    color: "rgba(255,255,255,0.72)",
+    fontSize: 9.5,
+    fontWeight: "800",
+    letterSpacing: 0.8,
+  },
+  heroPayValue: {
+    color: "#FFFFFF",
+    fontSize: 20,
+    lineHeight: 25,
+    fontWeight: "900",
+    letterSpacing: -0.4,
+  },
+  heroPaySchedulePill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    backgroundColor: "rgba(255,255,255,0.14)",
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.22)",
+  },
+  heroPayScheduleText: {
+    color: "#FFFFFF",
+    fontSize: 11,
+    fontWeight: "700",
+  },
+  cardShell: {
+    backgroundColor: theme.surface,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: theme.borderLight,
+    padding: 16,
+    gap: 14,
+    shadowColor: "#10271D",
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.045,
+    shadowRadius: 10,
+    elevation: 2,
+  },
+  cardSectionEyebrow: {
+    color: theme.muted,
+    fontSize: 10.5,
+    fontWeight: "800",
+    letterSpacing: 0.9,
+    textTransform: "uppercase",
+  },
+  cardSubEyebrow: {
+    color: theme.emeraldDark,
+    fontSize: 10,
+    fontWeight: "800",
+    letterSpacing: 0.7,
+    textTransform: "uppercase",
+  },
+  cardHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  cardHeaderBadge: {
+    backgroundColor: theme.emeraldSoft,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#D1EADB",
+  },
+  cardHeaderBadgeText: {
+    color: theme.emeraldDark,
+    fontSize: 11,
+    fontWeight: "700",
+  },
+  specRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 12,
+  },
+  specIconWell: {
+    width: 36,
+    height: 36,
+    borderRadius: 11,
+    backgroundColor: "#EFF7F1",
+    borderWidth: 1,
+    borderColor: "#DCECE2",
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  specContent: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  specRowInline: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  specLabel: {
+    color: theme.muted,
+    fontSize: 11.5,
+    fontWeight: "600",
+  },
+  specInlineCount: {
+    color: theme.ink,
+    fontSize: 12.5,
+    fontWeight: "800",
+  },
+  specValue: {
+    color: theme.ink,
+    fontSize: 14,
+    lineHeight: 19,
+    fontWeight: "700",
+  },
+  specSubValue: {
+    color: theme.muted,
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: "500",
+    marginTop: 1,
+  },
+  specDivider: {
+    height: 1,
+    backgroundColor: theme.borderSubtle,
+  },
+  reqTagsWrap: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+    marginTop: 3,
+    marginBottom: 2,
+  },
+  reqTagPill: {
+    backgroundColor: theme.canvas,
+    borderWidth: 1,
+    borderColor: theme.borderLight,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  reqTagPillText: {
+    color: theme.charcoal,
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  specWrapPills: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+    marginTop: 4,
+  },
+  scheduleGridCard: {
+    backgroundColor: "#F8FBF9",
+    borderRadius: 13,
+    borderWidth: 1,
+    borderColor: "#E1ECE4",
+    overflow: "hidden",
+  },
+  overviewBlock: {
+    gap: 8,
+  },
+  overviewBlockLabelRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  overviewBlockLabel: {
+    color: theme.ink,
+    fontSize: 12.5,
+    fontWeight: "700",
+  },
+  overviewCellHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    marginBottom: 2,
+  },
+  openingsBox: {
+    backgroundColor: "#F8FBF9",
+    borderRadius: 13,
+    borderWidth: 1,
+    borderColor: "#E1ECE4",
+    paddingHorizontal: 13,
+    paddingVertical: 12,
+    gap: 6,
+  },
+  scheduleGridRow: {
+    flexDirection: "row",
+    alignItems: "stretch",
+  },
+  scheduleGridCell: {
+    flex: 1,
+    minWidth: 0,
+    paddingHorizontal: 13,
+    paddingVertical: 11,
+    gap: 4,
+  },
+  scheduleCellLabel: {
+    color: theme.muted,
+    fontSize: 9.5,
+    fontWeight: "800",
+    letterSpacing: 0.6,
+    textTransform: "uppercase",
+  },
+  scheduleCellValue: {
+    color: theme.ink,
+    fontSize: 13,
+    lineHeight: 17,
+    fontWeight: "700",
+  },
+  scheduleCellSub: {
+    color: theme.muted,
+    fontSize: 11,
+    fontWeight: "500",
+  },
+  scheduleGridVDivider: {
+    width: 1,
+    backgroundColor: "#E4EFE7",
+  },
+  scheduleGridHDivider: {
+    height: 1,
+    backgroundColor: "#E4EFE7",
+  },
+  scheduleDaysSection: {
+    paddingHorizontal: 13,
+    paddingVertical: 11,
+    gap: 8,
+  },
+  scheduleDaysStrip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  scheduleDayPill: {
+    flex: 1,
+    height: 26,
+    borderRadius: 7,
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 1,
+  },
+  scheduleDayPillActive: {
+    backgroundColor: theme.emeraldSoft,
+    borderColor: "#B7E2CA",
+  },
+  scheduleDayPillInactive: {
+    backgroundColor: "#FFFFFF",
+    borderColor: theme.borderLight,
+  },
+  scheduleDayText: {
+    fontSize: 10.5,
+    fontWeight: "700",
+  },
+  scheduleDayTextActive: {
+    color: theme.emeraldDark,
+  },
+  scheduleDayTextInactive: {
+    color: theme.faint,
+  },
+  specChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    backgroundColor: "#F2F8F4",
+    borderWidth: 1,
+    borderColor: "#D6E8DC",
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 9,
+    maxWidth: "100%",
+  },
+  specChipText: {
+    color: theme.ink,
+    fontSize: 12.5,
+    fontWeight: "700",
+    flexShrink: 1,
+  },
+  reqGroupCard: {
+    backgroundColor: "#F8FBF9",
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: "#E2ECE5",
+    padding: 12,
     gap: 10,
+  },
+  reqGroupHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingBottom: 6,
+    borderBottomWidth: 1,
+    borderBottomColor: "#E6EFE9",
+  },
+  reqGroupBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    backgroundColor: "#EFF7F1",
+    borderBottomWidth: 1,
+    borderBottomColor: "#DCECE2",
+  },
+  reqGroupTitle: {
+    color: theme.emeraldDark,
+    fontSize: 12.5,
+    fontWeight: "800",
+    letterSpacing: 0.2,
+  },
+  reqFieldRow: {
+    gap: 4,
+  },
+  reqFieldLabel: {
+    color: theme.muted,
+    fontSize: 10.5,
+    fontWeight: "700",
+    letterSpacing: 0.4,
+    textTransform: "uppercase",
+  },
+  reqSubjectPill: {
+    backgroundColor: theme.emeraldSoft,
+    borderWidth: 1,
+    borderColor: "#CBE8D7",
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  reqSubjectPillText: {
+    color: theme.emeraldDark,
+    fontSize: 12,
+    fontWeight: "700",
+  },
+  reqGroupNoteBox: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 6,
+    backgroundColor: "#FFFFFF",
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: theme.borderLight,
+    padding: 9,
+  },
+  reqGroupNoteText: {
+    flex: 1,
+    color: theme.slate,
+    fontSize: 12.5,
+    lineHeight: 18,
+  },
+  reqAssignmentsList: {
+    gap: 6,
+    marginTop: 8,
+  },
+  reqAssignmentRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    backgroundColor: theme.canvas,
+    borderWidth: 1,
+    borderColor: theme.borderLight,
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  reqAssignmentTitle: {
+    flex: 1,
+    color: theme.ink,
+    fontSize: 13,
+    fontWeight: "700",
+  },
+  reqAssignmentCountPill: {
+    backgroundColor: theme.emeraldSoft,
+    borderRadius: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  reqAssignmentCountText: {
+    color: theme.emeraldDark,
+    fontSize: 11,
+    fontWeight: "700",
   },
   introCard: {
     backgroundColor: theme.surface,
@@ -1568,8 +2652,38 @@ const styles = StyleSheet.create({
     shadowRadius: 10,
     elevation: 2,
   },
+  pendingReviewBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "#FEF3C7",
+    borderWidth: 1,
+    borderColor: "#FDE68A",
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 12,
+  },
+  pendingReviewText: {
+    flex: 1,
+    fontSize: 12.5,
+    fontWeight: "600",
+    color: "#B45309",
+  },
   introTopRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
-  categoryEyebrow: { flex: 1, color: theme.muted, fontSize: 10, fontWeight: "800", letterSpacing: 1 },
+  introPillsLeft: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8 },
+  categoryEyebrow: { flexShrink: 1, color: theme.muted, fontSize: 10, fontWeight: "800", letterSpacing: 1, textTransform: "uppercase" },
+  workModePill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 10,
+    backgroundColor: theme.borderSubtle,
+    borderWidth: 1,
+    borderColor: theme.borderLight,
+  },
+  workModePillText: { fontSize: 10, fontWeight: "700", color: theme.slate },
   statusPill: { flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 9, paddingVertical: 5, borderRadius: 20 },
   statusPillOpen: { backgroundColor: "#EAF5EE" },
   statusPillPaused: { backgroundColor: theme.goldSoft },
@@ -1602,6 +2716,7 @@ const styles = StyleSheet.create({
   reportButton: { width: 34, height: 34, alignItems: "center", justifyContent: "center", borderRadius: 12, backgroundColor: theme.borderSubtle },
   payCard: { backgroundColor: "#EAF5EE", borderRadius: 16, borderWidth: 1, borderColor: "#D7E9DC", padding: 13, gap: 9 },
   payCardMain: { gap: 4 },
+  payDisplayText: { color: theme.emeraldDark, fontSize: 24, lineHeight: 30, fontWeight: "900", letterSpacing: -0.5 },
   sectionEyebrow: { color: "#668074", fontSize: 9.5, fontWeight: "800", letterSpacing: 1 },
   payAmountLine: { flexDirection: "row", alignItems: "baseline", gap: 3 },
   payCurrency: { color: theme.emeraldDark, fontSize: 20, fontWeight: "800" },
@@ -1661,6 +2776,21 @@ const styles = StyleSheet.create({
   approximateAreaBadge: { alignSelf: "flex-start", maxWidth: "100%", flexDirection: "row", alignItems: "center", gap: 5, marginTop: 2, paddingHorizontal: 8, paddingVertical: 5, borderRadius: 10, backgroundColor: "#EAF5EE", borderWidth: 1, borderColor: "#D9EBDD" },
   approximateAreaBadgeText: { flexShrink: 1, color: theme.emeraldDark, fontSize: 9.5, lineHeight: 13, fontWeight: "700" },
   locationPrivacyText: { color: "#60786A", fontSize: 10.5, lineHeight: 15, fontWeight: "600", marginTop: 1 },
+  locationPrivacyRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 10,
+    backgroundColor: "#F2F8F4",
+  },
+  locationPrivacyRowText: {
+    flex: 1,
+    color: theme.emeraldDark,
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: "600",
+  },
   directionsButton: { minHeight: 44, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, paddingHorizontal: 14, borderRadius: 14, backgroundColor: theme.emeraldDark },
   directionsButtonText: { color: "#FFFFFF", fontSize: 13, fontWeight: "800" },
   aboutHeadingRow: {
@@ -1822,6 +2952,25 @@ const styles = StyleSheet.create({
   extrasWrap: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   extraChip: { flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: theme.surface, borderWidth: 1, borderColor: theme.borderLight, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 12 },
   extraChipText: { color: theme.slate, fontSize: 11.5, fontWeight: "650" as any },
+  v2GroupBlock: { gap: 4 },
+  aboutDividerTop: { paddingTop: 12, borderTopWidth: 1, borderTopColor: "#EEF3F0" },
+  v2GroupHeading: { color: theme.emeraldDark, fontSize: 11.5, fontWeight: "800", letterSpacing: 0.3, textTransform: "uppercase" },
+  v2GroupMeta: { color: theme.slate, fontSize: 13, lineHeight: 18, fontWeight: "600" },
+  v2GroupSubjects: { color: theme.ink, fontSize: 14, lineHeight: 20, fontWeight: "700" },
+  v2GroupNotes: { color: theme.muted, fontSize: 12.5, lineHeight: 18, fontStyle: "italic", marginTop: 2 },
+  safetyFooterLink: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    paddingVertical: 10,
+    marginTop: 2,
+  },
+  safetyFooterText: {
+    color: theme.muted,
+    fontSize: 12,
+    fontWeight: "600",
+  },
   scrollInner: {
     padding: 14,
     gap: 12,

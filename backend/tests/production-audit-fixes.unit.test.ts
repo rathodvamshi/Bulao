@@ -257,4 +257,275 @@ describe("production audit security & privacy fixes", () => {
     expect(responses.every((r) => r.status === 200)).toBe(true);
     expect(elapsedMs).toBeLessThan(5000);
   });
+
+  it("enforces suspended=0 and blocks check on applicant phone numbers in GET /jobs/:id", async () => {
+    const mock = makeMockDb({
+      first: (sql) => {
+        if (sql.includes("FROM jobs j")) {
+          return {
+            id: "job-1",
+            ownerId: "user-1",
+            categoryId: "tuition",
+            roleId: "school-tuition",
+            title: "Maths Tutor",
+            customTitle: "Maths Tutor",
+            categoryName: "Tuition",
+            categoryIcon: "📚",
+            roleName: "School tuition",
+            roleIcon: "📖",
+            area: "Madhapur",
+            address: "123 Main St",
+            latitude: 17.448,
+            longitude: 78.391,
+            startsAt: 1700000000,
+            duration: "ongoing",
+            endsAt: null,
+            hours: "full",
+            startTime: "09:00",
+            endTime: "17:00",
+            workers: 1,
+            acceptedCount: 1,
+            completedCount: 0,
+            experience: "any",
+            payPaise: 500000,
+            payUnit: "month",
+            paidWhen: "monthly",
+            extras: "[]",
+            details: "Home tuition",
+            formData: null,
+            repostedFromJobId: null,
+            status: "PUBLISHED",
+            createdAt: 1700000000,
+            ownerName: "Owner",
+            ownerPhone: "9876543210",
+            ownerPhotoUrl: null,
+            ownerVerified: 1,
+            ownerRating: null,
+            ownerReviewsCount: 0,
+          };
+        }
+        if (sql.includes("COUNT(DISTINCT worker_id)")) return { count: 1 };
+        return null;
+      },
+      all: (sql) => {
+        if (sql.includes("FROM interactions i")) {
+          return {
+            results: [{
+              applicationId: "app-1",
+              id: "worker-blocked",
+              name: "Blocked Worker",
+              phone: null,
+              area: "Kondapur",
+              photoUrl: null,
+              appliedAt: 1700000000,
+              rating: null,
+              totalReviews: 0,
+              reviewedByProvider: 0,
+              ownerConfirmedAt: null,
+              workerConfirmedAt: null,
+              completionRejectedAt: null,
+              completionRejectedBy: null,
+              completionRejectionReason: null,
+              cancellationReason: null,
+              status: "ACCEPTED",
+            }],
+            success: true,
+          };
+        }
+        return { results: [], success: true };
+      },
+    });
+    env = { DB: mock.DB, APP_ENV: "production", ALLOWED_ORIGIN: "https://bulao.in" };
+
+    const res = await app.request("https://example.test/api/v1/jobs/job-1", {
+      headers: { Authorization: "Bearer valid-user-token" },
+    }, env);
+    expect(res.status).toBe(200);
+    const body = await res.json() as any;
+    expect(body.data.applicants[0].phone).toBeNull();
+    const applicantSql = mock.executed.find((e) => e.sql.includes("FROM interactions i") && e.sql.includes("as phone"))?.sql || "";
+    expect(applicantSql).toContain("u.suspended=0");
+    expect(applicantSql).toContain("FROM blocks");
+  });
+
+  it("consolidates GET /jobs/provider/stats into 2 D1 aggregation queries", async () => {
+    const mock = makeMockDb({
+      first: (sql) => {
+        if (sql.includes("FROM jobs") && sql.includes("currentJobsCount")) {
+          return { total: 4, active: 2, currentJobsCount: 3, previousJobsCount: 1 };
+        }
+        if (sql.includes("FROM interactions") && sql.includes("pendingResponses")) {
+          return {
+            allResponses: 10,
+            pendingResponses: 3,
+            allAccepted: 5,
+            allCompleted: 2,
+            currentHires: 3,
+            currentResponses: 6,
+            previousResponses: 3,
+            currentAccepted: 4,
+            previousAccepted: 2,
+            currentCompleted: 2,
+          };
+        }
+        return null;
+      },
+    });
+    env = { DB: mock.DB, APP_ENV: "production", ALLOWED_ORIGIN: "https://bulao.in" };
+
+    const res = await app.request("https://example.test/api/v1/jobs/provider/stats?period=month", {
+      headers: { Authorization: "Bearer valid-user-token" },
+    }, env);
+    expect(res.status).toBe(200);
+    const body = await res.json() as any;
+    expect(body.data).toMatchObject({
+      jobsPosted: 4,
+      active: 2,
+      interested: 6,
+      hired: 5,
+      currentHires: 3,
+      completed: 2,
+      pendingResponses: 3,
+      trends: {
+        jobsPosted: 200,
+        interested: 100,
+        hired: 100,
+        active: null,
+      },
+    });
+    const statsQueries = mock.executed.filter((e) => !e.sql.includes("FROM sessions"));
+    expect(statsQueries).toHaveLength(2);
+  });
+
+  it("formats providerPhone and ownerPhone on GET /services discovery", async () => {
+    const mock = makeMockDb({
+      all: (sql) => {
+        if (sql.includes("FROM service_profiles p")) {
+          return {
+            results: [{
+              id: "svc-1",
+              userId: "provider-1",
+              title: "AC Repair",
+              providerName: "Ravi",
+              providerPhoto: null,
+              shopPhotoUrl: null,
+              categoryIcon: "❄️",
+              providerPhone: "+919876543210",
+              ownerPhone: null,
+              providerVerified: 1,
+              category: "AC",
+              categoryId: "ac",
+              area: "Madhapur",
+              latitude: 17.448,
+              longitude: 78.391,
+              radiusKm: 10,
+              experienceYears: 5,
+              experience: 5,
+              available: 1,
+              serviceMode: "doorstep",
+              pricingModel: "fixed",
+              basePricePaise: 50000,
+              operatingHours: null,
+              portfolioUrls: "[]",
+              offeredServices: "[]",
+              phoneVisible: 1,
+              rating: 4.8,
+              totalReviews: 10,
+              ownerRating: 4.8,
+              ownerReviewsCount: 10,
+            }],
+            success: true,
+          };
+        }
+        return { results: [], success: true };
+      },
+    });
+    env = { DB: mock.DB, APP_ENV: "production", ALLOWED_ORIGIN: "https://bulao.in" };
+
+    const res = await app.request("https://example.test/api/v1/services?latitude=17.448&longitude=78.391&radiusKm=5", {}, env);
+    expect(res.status).toBe(200);
+    const body = await res.json() as any;
+    expect(body.data.items[0].providerPhone).toBe("9876543210");
+  });
+
+  it("enforces atomic rolling >= 1000ms Nominatim spacing across second boundaries while bypassing limit on cache hits", async () => {
+    const rollingRows = new Map<string, number>();
+    const geoCache = new Map<string, string>();
+    const mockDb = {
+      prepare(sql: string) {
+        let bound: unknown[] = [];
+        return {
+          bind(...args: unknown[]) { bound = args; return this; },
+          async first() {
+            if (sql.includes("INSERT INTO rate_limits") && sql.includes("geo-global:nominatim-ms")) {
+              const nowMs = Number(bound[0]);
+              const prevMs = rollingRows.get("geo-global:nominatim-ms");
+              if (prevMs === undefined || nowMs - prevMs >= 1000) {
+                rollingRows.set("geo-global:nominatim-ms", nowMs);
+                return { count: nowMs };
+              }
+              return null;
+            }
+            if (sql.includes("INSERT INTO rate_limits")) {
+              return { count: 1 };
+            }
+            if (sql.includes("FROM geo_cache")) {
+              const payload = geoCache.get(String(bound[0]));
+              return payload ? { payload } : null;
+            }
+            return null;
+          },
+          async run() {
+            if (sql.includes("INSERT INTO geo_cache")) {
+              geoCache.set(String(bound[0]), String(bound[1]));
+            }
+            return { success: true, meta: { changes: 1 } };
+          },
+          async all() { return { results: [], success: true }; },
+        };
+      },
+    } as unknown as D1Database;
+
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify([
+      { name: "Madhapur", display_name: "Madhapur, Hyderabad", lat: "17.448", lon: "78.391", osm_type: "node", osm_id: 1 },
+    ]), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    let fakeNow = 1_700_000_000_950; // .950s
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    try {
+      env = { DB: mockDb, APP_ENV: "production", ALLOWED_ORIGIN: "https://bulao.in" };
+      // 1. First /search at .950s succeeds and populates geo_cache
+      const s1 = await app.request("https://example.test/api/v1/search?q=Madhapur", {
+        headers: { Authorization: "Bearer valid-user-token" },
+      }, env);
+      expect(s1.status).toBe(200);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // 2. Cache hit 50ms later does NOT consume external capacity
+      fakeNow = 1_700_000_001_000;
+      const s1Cached = await app.request("https://example.test/api/v1/search?q=Madhapur", {
+        headers: { Authorization: "Bearer valid-user-token" },
+      }, env);
+      expect(s1Cached.status).toBe(200);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // 3. Uncached /reverse-geocode at 1001.050s (only 100ms after s1, across second boundary!) is rejected
+      fakeNow = 1_700_000_001_050;
+      const revBlocked = await app.request("https://example.test/api/v1/reverse-geocode?lat=17.448&lon=78.391", {
+        headers: { Authorization: "Bearer valid-user-token" },
+      }, env);
+      expect(revBlocked.status).toBe(429);
+      expect(revBlocked.headers.get("Retry-After")).toBe("1");
+
+      // 4. Uncached /reverse-geocode at 1001.950s (1,000ms after s1) succeeds
+      fakeNow = 1_700_000_001_950;
+      const revAllowed = await app.request("https://example.test/api/v1/reverse-geocode?lat=17.448&lon=78.391", {
+        headers: { Authorization: "Bearer valid-user-token" },
+      }, env);
+      expect(revAllowed.status).toBe(200);
+    } finally {
+      dateSpy.mockRestore();
+    }
+  });
 });

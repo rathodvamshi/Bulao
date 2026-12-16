@@ -18,6 +18,7 @@ const repo = vi.hoisted(() => ({
   revokeSession: vi.fn(),
   writeAuthEvent: vi.fn(),
   consumeRollingRateLimits: vi.fn(),
+  rollbackRollingRateLimits: vi.fn(),
   upsertOtpDevice: vi.fn(),
   findActiveOtpChallenge: vi.fn(),
   findLockedOtpChallenge: vi.fn(),
@@ -452,9 +453,11 @@ describe("Production OTP System — Crypto, Lifecycle, Resend, Security & MSG91"
       throw new Error(`Unexpected fetch URL: ${url}`);
     });
 
-    // 1. Send OTP -> calls /widget/sendOtp
+    // 1. Send OTP -> calls /widget/sendOtp and confirms delivery
     const first = await requestOtp(env, { phone, purpose: "login", ip: "192.0.2.10", installationId });
     expect(first.requestId).toBe(storedChallenge.id);
+    expect(first.deliveryConfirmed).toBe(true);
+    expect(first.providerStatus).toBe("ACCEPTED");
     expect(storedChallenge.otpHmac).toBe("WIDGET_MANAGED");
     expect(String(vi.mocked(fetch).mock.calls[0]![0])).toContain("/widget/sendOtp");
     expect(repo.recordOtpDelivery).toHaveBeenCalledWith(
@@ -514,48 +517,30 @@ describe("Production OTP System — Crypto, Lifecycle, Resend, Security & MSG91"
     expect(transportRedirect).toHaveBeenCalledTimes(1);
   });
 
-  it("records failed widget delivery and falls back to sendCustomOtp when widget rejects, but never falls back on timeout", async () => {
+  it("never falls back to unconfirmed routes, rolls back quota on provider FAILED, and fails closed on timeout or missing provider ID", async () => {
     vi.useRealTimers();
     const env = makeEnv({ MSG91_WIDGET_ID: "widget-123", MSG91_TOKEN_AUTH: "token-456" });
-    let storedChallenge: any = null;
-    repo.createOtpChallenge.mockImplementation(async (_db, record) => {
-      storedChallenge = { ...record, resendCount: 0, lastSentAt: record.nowSec, attempts: 0, used: 0, status: "PENDING" };
-    });
-    repo.findOtpChallengeById.mockImplementation(async () => storedChallenge);
-    repo.consumeOtpChallenge.mockResolvedValue({ id: "chg-fb" });
+    repo.createOtpChallenge.mockResolvedValue(undefined);
+    repo.rollbackRollingRateLimits.mockResolvedValue(undefined);
 
-    // 1. Widget returns 401 -> records FAILED with PROVIDER_AUTH_REJECTED and falls back to /api/v5/otp custom OTP
-    vi.mocked(fetch).mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.includes("/widget/sendOtp")) {
-        return Response.json({ type: "error", message: "Authentication failure" }, { status: 401 });
-      }
-      if (url.includes("control.msg91.com/api/v5/otp")) {
-        return Response.json({ type: "success", request_id: "custom-fallback-1" }, { status: 200 });
-      }
-      throw new Error(`Unexpected URL: ${url}`);
+    // 1. Widget returns 401 -> fails loudly, records FAILED, marks challenge FAILED, and rolls back rate-limit quota
+    vi.mocked(fetch).mockResolvedValue(Response.json({ type: "error", message: "Authentication failure" }, { status: 401 }));
+    await expect(requestOtp(env, { phone, purpose: "login", ip: "192.0.2.20", installationId })).rejects.toMatchObject({
+      status: 503,
+      code: "PROVIDER_UNAVAILABLE",
     });
-
-    const res = await requestOtp(env, { phone, purpose: "login", ip: "192.0.2.20", installationId });
-    expect(res.requestId).toBe(storedChallenge.id);
-    expect(storedChallenge.otpHmac).not.toBe("WIDGET_MANAGED");
-    expect(repo.recordOtpDelivery).toHaveBeenNthCalledWith(
-      1,
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+    expect(repo.recordOtpDelivery).toHaveBeenCalledWith(
       env.DB,
       expect.objectContaining({ status: "FAILED", errorCode: "PROVIDER_AUTH_REJECTED", attemptNumber: 1 }),
     );
-    expect(repo.recordOtpDelivery).toHaveBeenNthCalledWith(
-      2,
-      env.DB,
-      expect.objectContaining({ status: "ACCEPTED", providerMessageId: "custom-fallback-1", attemptNumber: 1 }),
-    );
-    const customUrl = new URL(String(vi.mocked(fetch).mock.calls[1]![0]));
-    const sentOtp = customUrl.searchParams.get("otp")!;
-    await expect(verifyOtp(env, { phone, requestId: res.requestId, otp: sentOtp, purpose: "login", ip: "192.0.2.20" })).resolves.toBeDefined();
+    expect(repo.markOtpChallengeFailed).toHaveBeenCalled();
+    expect(repo.rollbackRollingRateLimits).toHaveBeenCalledTimes(1);
 
-    // 2. Widget times out -> records UNKNOWN (PROVIDER_TIMEOUT) and does NOT fall back to sendCustomOtp
+    // 2. Widget times out -> records UNKNOWN (PROVIDER_TIMEOUT), fails 503, and does NOT roll back quota
     vi.mocked(fetch).mockReset();
     repo.recordOtpDelivery.mockClear();
+    repo.rollbackRollingRateLimits.mockClear();
     vi.mocked(fetch).mockRejectedValue(Object.assign(new Error("timed out"), { name: "TimeoutError" }));
     await expect(requestOtp(env, { phone, purpose: "login", ip: "192.0.2.21", installationId })).rejects.toMatchObject({
       status: 503,
@@ -566,20 +551,17 @@ describe("Production OTP System — Crypto, Lifecycle, Resend, Security & MSG91"
       env.DB,
       expect.objectContaining({ status: "UNKNOWN", errorCode: "PROVIDER_TIMEOUT" }),
     );
-    expect(repo.markOtpChallengeFailed).toHaveBeenCalled();
+    expect(repo.rollbackRollingRateLimits).not.toHaveBeenCalled();
 
-    // 3. Widget returns credits error -> records PROVIDER_CREDITS_ERROR and skips redundant fallback
+    // 3. Custom OTP without provider request_id -> rejected 503 (never confirms without provider ID)
+    const customEnv = makeEnv();
     vi.mocked(fetch).mockReset();
     repo.recordOtpDelivery.mockClear();
-    vi.mocked(fetch).mockResolvedValue(Response.json({ type: "error", message: "Insufficient balance" }, { status: 200 }));
-    await expect(requestOtp(env, { phone, purpose: "login", ip: "192.0.2.22", installationId })).rejects.toMatchObject({
+    vi.mocked(fetch).mockResolvedValue(Response.json({ type: "success" }, { status: 200 }));
+    await expect(requestOtp(customEnv, { phone, purpose: "login", ip: "192.0.2.22", installationId })).rejects.toMatchObject({
       status: 503,
       code: "PROVIDER_UNAVAILABLE",
     });
-    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
-    expect(repo.recordOtpDelivery).toHaveBeenCalledWith(
-      env.DB,
-      expect.objectContaining({ status: "FAILED", errorCode: "PROVIDER_CREDITS_ERROR" }),
-    );
+    expect(repo.markOtpChallengeFailed).toHaveBeenCalled();
   });
 });

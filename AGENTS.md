@@ -23,3 +23,9 @@ These rules are mandatory for all changes across `backend/`, `mobile/`, and `pac
 - **Map tiles & WebView safety:** Never point `UniversalMap` at raw `tile.openstreetmap.org` as primary or hide tile attribution. Keep `mixedContentMode="never"` and restrict `originWhitelist`.
 - **Low-end Android performance:** Never call React `setState` inside `onScroll` at 60fps; drive header/scroll opacity with `Animated.Value`. Keep idle session checks ≥ 10 minutes (`600_000` ms) and rely on `AppState` foreground resume + `401` handling.
 - **Crash & error visibility:** Fatal startup/JS errors must route through `reportCrash` in `mobile/src/utils/telemetry.ts` with PII scrubbing.
+
+## 5. Query Consolidation, State Isolation & Operations
+- **Consolidate D1 aggregations:** Prefer single-pass `SUM(CASE WHEN ...)` queries and `Promise.all` over sequential `.first()` calls (e.g., `/jobs/provider/stats`).
+- **Bound ephemeral tables:** `scheduled()` must clean expired `sessions`, `rate_limits`, `otp_challenges`, `geo_cache`, `image_intents`, `job_idempotency`, and `job_notification_outbox` in bounded batches.
+- **React Query & account isolation:** Centralize query keys and invalidation in `mobile/src/api/queryConfig.ts`; cancel and clear `QueryClient` on both user switch and logout (`mobile/app/_layout.tsx`).
+- **Dormant DO & recovery:** `AuthCoordinator` is retained solely for Cloudflare Durable Object migration compatibility (unused at runtime). Worker rollback (`wrangler rollback`) does not reverse D1 migrations; use D1 Time Travel for database recovery.

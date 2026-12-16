@@ -30,54 +30,55 @@ interactions.get("/history", async (c) => {
   const offset = Math.max(Number(c.req.query("offset") || 0), 0);
 
   const userCondition = role === "seeker" ? "i.worker_id = ?" : "i.owner_id = ?";
-  const rows = await c.env.DB.prepare(`
-    SELECT
-      i.id,
-      i.kind,
-      i.job_id AS jobId,
-      i.service_id AS serviceId,
-      i.status,
-      i.owner_id AS ownerId,
-      i.worker_id AS workerId,
-      i.owner_confirmed_at AS ownerConfirmedAt,
-      i.worker_confirmed_at AS workerConfirmedAt,
-      i.completion_rejected_at AS completionRejectedAt,
-      i.completion_rejected_by AS completionRejectedBy,
-      i.completion_rejection_reason AS completionRejectionReason,
-      MAX(COALESCE(i.worker_confirmed_at, i.created_at), COALESCE(i.owner_confirmed_at, i.created_at)) AS completedAt,
-      i.created_at AS createdAt,
-      i.accepted_at AS acceptedAt,
-      COALESCE(NULLIF(j.title, ''), r.name, 'Work Opportunity') AS title,
-      COALESCE(NULLIF(i.role_name_snapshot, ''), r.name, 'Worker') AS roleName,
-      COALESCE(c.name, 'General') AS categoryName,
-      COALESCE(i.pay_paise_snapshot, j.pay_paise) AS payPaise,
-      COALESCE(i.pay_unit_snapshot, j.pay_unit) AS payUnit,
-      COALESCE(i.area, j.area) AS area,
-      j.starts_at AS startsAt,
-      u.id AS otherId,
-      u.name AS otherName,
-      u.photo_url AS otherPhotoUrl,
-      EXISTS(SELECT 1 FROM reviews WHERE interaction_id=i.id AND author_id=?) AS reviewed,
-      (SELECT stars FROM reviews WHERE interaction_id=i.id AND author_id=?) AS myRating,
-      (SELECT body FROM reviews WHERE interaction_id=i.id AND author_id=?) AS myFeedback,
-      (SELECT stars FROM reviews WHERE interaction_id=i.id AND target_id=?) AS receivedRating,
-      (SELECT body FROM reviews WHERE interaction_id=i.id AND target_id=?) AS receivedFeedback
-    FROM interactions i
-    LEFT JOIN jobs j ON j.id = i.job_id
-    LEFT JOIN roles r ON r.id = j.role_id
-    LEFT JOIN categories c ON c.id = j.category_id
-    JOIN users u ON u.id = CASE WHEN i.owner_id = ? THEN i.worker_id ELSE i.owner_id END
-    WHERE ${userCondition} AND i.kind = 'job' AND i.status = 'COMPLETED'
-      AND NOT EXISTS (SELECT 1 FROM user_hidden_interaction_history h WHERE h.user_id=? AND h.interaction_id=i.id)
-    ORDER BY MAX(COALESCE(i.worker_confirmed_at, i.created_at), COALESCE(i.owner_confirmed_at, i.created_at)) DESC, i.id DESC
-    LIMIT ? OFFSET ?
-  `).bind(uid, uid, uid, uid, uid, uid, uid, uid, limit, offset).all();
-
-  const totalRes = await c.env.DB.prepare(`
-    SELECT COUNT(*) as count FROM interactions i
-    WHERE ${userCondition} AND i.kind = 'job' AND i.status = 'COMPLETED'
-      AND NOT EXISTS (SELECT 1 FROM user_hidden_interaction_history h WHERE h.user_id=? AND h.interaction_id=i.id)
-  `).bind(uid, uid).first<{ count: number }>();
+  const [rows, totalRes] = await Promise.all([
+    c.env.DB.prepare(`
+      SELECT
+        i.id,
+        i.kind,
+        i.job_id AS jobId,
+        i.service_id AS serviceId,
+        i.status,
+        i.owner_id AS ownerId,
+        i.worker_id AS workerId,
+        i.owner_confirmed_at AS ownerConfirmedAt,
+        i.worker_confirmed_at AS workerConfirmedAt,
+        i.completion_rejected_at AS completionRejectedAt,
+        i.completion_rejected_by AS completionRejectedBy,
+        i.completion_rejection_reason AS completionRejectionReason,
+        MAX(COALESCE(i.worker_confirmed_at, i.created_at), COALESCE(i.owner_confirmed_at, i.created_at)) AS completedAt,
+        i.created_at AS createdAt,
+        i.accepted_at AS acceptedAt,
+        COALESCE(NULLIF(j.title, ''), r.name, 'Work Opportunity') AS title,
+        COALESCE(NULLIF(i.role_name_snapshot, ''), r.name, 'Worker') AS roleName,
+        COALESCE(c.name, 'General') AS categoryName,
+        COALESCE(i.pay_paise_snapshot, j.pay_paise) AS payPaise,
+        COALESCE(i.pay_unit_snapshot, j.pay_unit) AS payUnit,
+        COALESCE(i.area, j.area) AS area,
+        j.starts_at AS startsAt,
+        u.id AS otherId,
+        u.name AS otherName,
+        u.photo_url AS otherPhotoUrl,
+        EXISTS(SELECT 1 FROM reviews WHERE interaction_id=i.id AND author_id=?) AS reviewed,
+        (SELECT stars FROM reviews WHERE interaction_id=i.id AND author_id=?) AS myRating,
+        (SELECT body FROM reviews WHERE interaction_id=i.id AND author_id=?) AS myFeedback,
+        (SELECT stars FROM reviews WHERE interaction_id=i.id AND target_id=?) AS receivedRating,
+        (SELECT body FROM reviews WHERE interaction_id=i.id AND target_id=?) AS receivedFeedback
+      FROM interactions i
+      LEFT JOIN jobs j ON j.id = i.job_id
+      LEFT JOIN roles r ON r.id = j.role_id
+      LEFT JOIN categories c ON c.id = j.category_id
+      JOIN users u ON u.id = CASE WHEN i.owner_id = ? THEN i.worker_id ELSE i.owner_id END
+      WHERE ${userCondition} AND i.kind = 'job' AND i.status = 'COMPLETED'
+        AND NOT EXISTS (SELECT 1 FROM user_hidden_interaction_history h WHERE h.user_id=? AND h.interaction_id=i.id)
+      ORDER BY MAX(COALESCE(i.worker_confirmed_at, i.created_at), COALESCE(i.owner_confirmed_at, i.created_at)) DESC, i.id DESC
+      LIMIT ? OFFSET ?
+    `).bind(uid, uid, uid, uid, uid, uid, uid, uid, limit, offset).all(),
+    c.env.DB.prepare(`
+      SELECT COUNT(*) as count FROM interactions i
+      WHERE ${userCondition} AND i.kind = 'job' AND i.status = 'COMPLETED'
+        AND NOT EXISTS (SELECT 1 FROM user_hidden_interaction_history h WHERE h.user_id=? AND h.interaction_id=i.id)
+    `).bind(uid, uid).first<{ count: number }>(),
+  ]);
 
   const total = Number(totalRes?.count || 0);
   const items = (rows.results || []).map((row: any) => ({
@@ -446,6 +447,27 @@ interactions.post("/:id/action", async (c) => {
     )
       .bind(next, uid, reason || "", nowTs, row.id, row.status)
       .first();
+    if (result && row.kind === "job" && row.job_id) {
+      try {
+        await c.env.DB.prepare("UPDATE job_hires SET status = 'CANCELLED', updated_at = ? WHERE interaction_id = ?")
+          .bind(nowTs, row.id)
+          .run();
+        await c.env.DB.prepare(
+          `UPDATE job_assignments
+           SET hired_tutors = (
+             SELECT COUNT(*) FROM interactions i
+             WHERE i.job_id = job_assignments.job_id AND i.kind = 'job'
+               AND i.assignment_key = job_assignments.assignment_key
+               AND i.status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED')
+           )
+           WHERE job_id = ?`,
+        )
+          .bind(row.job_id)
+          .run();
+      } catch {
+        // Pre-0039 graceful no-op
+      }
+    }
   } else if (action === "accept") {
     try {
       result = await c.env.DB.prepare(
@@ -453,6 +475,45 @@ interactions.post("/:id/action", async (c) => {
       )
         .bind(next, nowTs, row.id, row.status)
         .first();
+      if (result && row.kind === "job" && row.job_id) {
+        try {
+          const iMeta = await c.env.DB.prepare(
+            "SELECT assignment_key AS assignmentKey, worker_id AS workerId FROM interactions WHERE id = ?",
+          )
+            .bind(row.id)
+            .first<{ assignmentKey?: string | null; workerId?: string | null }>();
+          if (iMeta?.assignmentKey && iMeta?.workerId) {
+            await c.env.DB.prepare(
+              `INSERT INTO job_hires (id, job_id, assignment_key, interaction_id, worker_id, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
+               ON CONFLICT(interaction_id) DO UPDATE SET status = 'ACTIVE', updated_at = excluded.updated_at`,
+            )
+              .bind(crypto.randomUUID(), row.job_id, iMeta.assignmentKey, row.id, iMeta.workerId, nowTs, nowTs)
+              .run();
+            await c.env.DB.prepare(
+              `UPDATE job_assignments
+               SET hired_tutors = (
+                 SELECT COUNT(*) FROM interactions i
+                 WHERE i.job_id = job_assignments.job_id AND i.kind = 'job'
+                   AND i.assignment_key = job_assignments.assignment_key
+                   AND i.status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED')
+               ),
+               status = CASE
+                 WHEN (
+                   SELECT COUNT(*) FROM interactions i
+                   WHERE i.job_id = job_assignments.job_id AND i.kind = 'job'
+                     AND i.assignment_key = job_assignments.assignment_key
+                     AND i.status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED')
+                 ) >= required_tutors THEN 'FILLED' ELSE 'OPEN' END
+               WHERE job_id = ? AND assignment_key = ?`,
+            )
+              .bind(row.job_id, iMeta.assignmentKey)
+              .run();
+          }
+        } catch {
+          // Pre-0039 graceful no-op
+        }
+      }
     } catch (error) {
       const message = String(error instanceof Error ? error.message : error);
       if (message.includes("JOB_CAPACITY")) throw new ApiError("JOB_CAPACITY", 409, "All required member spots have already been accepted.");

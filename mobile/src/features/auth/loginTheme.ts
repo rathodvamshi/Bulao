@@ -26,6 +26,15 @@ export function loginError(failure: unknown): string {
       if (item.retryAfter < 60) {
         return `Too many attempts. Please wait ${item.retryAfter} seconds and try again.`;
       }
+      if (item.retryAfter >= 3600) {
+        const hours = Math.floor(item.retryAfter / 3600);
+        const remMins = Math.ceil((item.retryAfter % 3600) / 60);
+        if (remMins > 0 && remMins < 60) {
+          return `Too many attempts. Please wait ${hours} ${hours === 1 ? "hour" : "hours"} ${remMins} min and try again.`;
+        }
+        const totalHours = Math.ceil(item.retryAfter / 3600);
+        return `Too many attempts. Please wait ${totalHours} ${totalHours === 1 ? "hour" : "hours"} and try again.`;
+      }
       const mins = Math.ceil(item.retryAfter / 60);
       return `Too many attempts. Please wait ${mins} ${mins === 1 ? "minute" : "minutes"} and try again.`;
     }

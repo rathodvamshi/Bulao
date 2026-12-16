@@ -17,25 +17,40 @@ interface Msg91VerifyResponse {
 
 function classifyMsg91Failure(status: number | null, message: string): { code: string; retryable: boolean } {
   const normalized = message.toLowerCase();
-  if (status === 401 || status === 403 || /auth|key|unauthoriz|access denied/.test(normalized)) {
-    return { code: "PROVIDER_AUTH_REJECTED", retryable: false };
+  if (/balance|credit|insufficient.*fund/.test(normalized)) {
+    return { code: "PROVIDER_CREDITS_ERROR", retryable: false };
+  }
+  if (/kyc|compliance/.test(normalized)) {
+    return { code: "PROVIDER_KYC_REQUIRED", retryable: false };
   }
   if (/template|sender|dlt/.test(normalized)) {
     return { code: "PROVIDER_TEMPLATE_ERROR", retryable: false };
   }
-  if (/balance|credit/.test(normalized)) {
-    return { code: "PROVIDER_CREDITS_ERROR", retryable: false };
+  if (status === 401 || status === 403 || /auth|key|tokenauth|invalid.*token|token.*expired|unauthoriz|access denied/.test(normalized)) {
+    return { code: "PROVIDER_AUTH_REJECTED", retryable: false };
   }
-  if (/invalid.*mobile|invalid.*number|recipient/.test(normalized)) {
+  if (/invalid.*mobile|invalid.*number|recipient|identifier/.test(normalized)) {
     return { code: "PROVIDER_INVALID_RECIPIENT", retryable: false };
   }
-  if (status === 429 || (status !== null && status >= 500) || /rate.?limit|too many|limit exceeded/.test(normalized)) {
+  if (/ip|whitelist|origin|domain/.test(normalized)) {
+    return { code: "PROVIDER_IP_OR_ORIGIN_BLOCKED", retryable: false };
+  }
+  if (/widget|disabled|inactive/.test(normalized)) {
+    return { code: "PROVIDER_WIDGET_ERROR", retryable: false };
+  }
+  if (/country|region/.test(normalized)) {
+    return { code: "PROVIDER_COUNTRY_BLOCKED", retryable: false };
+  }
+  if (/block|spam|suspend|black.?list/.test(normalized)) {
+    return { code: "PROVIDER_NUMBER_BLOCKED", retryable: false };
+  }
+  if (status === 429 || (status !== null && status >= 500) || /rate.?limit|too many|limit exceeded|already.*sent|wait|cooldown/.test(normalized)) {
     return { code: "PROVIDER_TRANSIENT_ERROR", retryable: true };
   }
   if (status !== null && status >= 400 && status < 500) {
-    return { code: "PROVIDER_REJECTED", retryable: false };
+    return { code: `PROVIDER_REJECTED_${status}`, retryable: false };
   }
-  return { code: "PROVIDER_REJECTED", retryable: false };
+  return { code: status !== null ? `PROVIDER_REJECTED_${status}` : "PROVIDER_REJECTED", retryable: false };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -284,6 +299,7 @@ export class Msg91OtpProvider implements OtpProvider {
       otp,
       otp_length: String(AUTH_POLICY.otpDigits),
       otp_expiry: String(Math.ceil(AUTH_POLICY.otpLifetime / 60)),
+      realTimeResponse: "1",
     }).toString();
 
     return this.executeDeliveryWithRetry("MSG91_CUSTOM_OTP", "send", async (attempt) => {

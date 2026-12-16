@@ -11,6 +11,7 @@ import {
   StyleSheet,
   Platform,
   Modal,
+  Animated,
 } from "react-native";
 import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -59,6 +60,27 @@ export type ActiveJobItem = {
   myApplicationStatus?: string | null;
 };
 
+type ReputationSummaryBlock = {
+  rating: number | null;
+  totalReviews: number;
+  totalFeedback?: number;
+  stars5?: number;
+  stars4?: number;
+  stars3?: number;
+  stars2?: number;
+  stars1?: number;
+  reviews?: {
+    id: string;
+    stars: number;
+    body: string;
+    author: string;
+    authorId?: string;
+    authorPhotoUrl?: string | null;
+    jobTitle?: string;
+    createdAt?: number;
+  }[];
+};
+
 type PublicProfileData = {
   id: string;
   name: string;
@@ -83,6 +105,8 @@ type PublicProfileData = {
   reliabilityScore?: number | null;
   createdAt?: number;
   activeJobs?: ActiveJobItem[];
+  workerReputation?: ReputationSummaryBlock | null;
+  serviceReputation?: ReputationSummaryBlock | null;
   reviews: {
     id: string;
     stars: number;
@@ -129,19 +153,21 @@ export default function PublicProfile() {
   const { session, user } = useAuth();
   const isOwnProfile = user?.id === id;
   const [selectedPhoto, setSelectedPhoto] = useState<string | null>(null);
-  const [reputationWindowWidth, setReputationWindowWidth] = useState(0);
   const [reputationTab, setReputationTab] = useState<"rating" | "feedback">("rating");
-  const reputationTabRef = useRef<"rating" | "feedback">("rating");
-  const reputationPagerRef = useRef<ScrollView | null>(null);
-
-  useEffect(() => {
-    if (reputationWindowWidth > 0) {
-      reputationPagerRef.current?.scrollTo({
-        x: reputationTabRef.current === "feedback" ? reputationWindowWidth : 0,
-        animated: false,
-      });
-    }
-  }, [reputationWindowWidth]);
+  const [reputationWindowWidth, setReputationWindowWidth] = useState(0);
+  const [reputationTabsWidth, setReputationTabsWidth] = useState(0);
+  const repSlideAnim = useRef(new Animated.Value(0)).current;
+  const scrollY = useRef(new Animated.Value(0)).current;
+  const stickyNavOpacity = scrollY.interpolate({
+    inputRange: [70, 145],
+    outputRange: [0, 1],
+    extrapolate: "clamp",
+  });
+  const stickyTitleTranslateY = scrollY.interpolate({
+    inputRange: [90, 155],
+    outputRange: [6, 0],
+    extrapolate: "clamp",
+  });
 
   const queryParams = [
     jobId ? `jobId=${encodeURIComponent(jobId)}` : "",
@@ -244,14 +270,38 @@ export default function PublicProfile() {
   const providerName = data?.name || "Service Provider";
   const providerPhoto = data?.photoUrl || null;
   const isVerified = Boolean(data?.phoneVerified);
+  const isServiceContext = Boolean(serviceId) || queryRole === "service";
+
+  const hasPrimaryReviews = Number(data?.totalReviews ?? data?.reviews?.length ?? 0) > 0;
+  const hasWorkerFallback = !isSeekerContext && !isServiceContext && !hasPrimaryReviews && Number(data?.workerReputation?.totalReviews || 0) > 0;
+  const hasServiceFallback = !isSeekerContext && !isServiceContext && !hasPrimaryReviews && !hasWorkerFallback && Number(data?.serviceReputation?.totalReviews || 0) > 0;
+
+  const activeReputation: ReputationSummaryBlock | undefined = hasWorkerFallback
+    ? (data?.workerReputation ?? undefined)
+    : hasServiceFallback
+      ? (data?.serviceReputation ?? undefined)
+      : data;
+
+  const activeRepContext: "seeker" | "service" | "employer" =
+    isSeekerContext || hasWorkerFallback
+      ? "seeker"
+      : isServiceContext || hasServiceFallback
+        ? "service"
+        : "employer";
+
   const ratingValue =
-    data?.rating !== null && data?.rating !== undefined
-      ? Number(data.rating).toFixed(1)
+    activeReputation?.rating !== null && activeReputation?.rating !== undefined
+      ? Number(activeReputation.rating).toFixed(1)
       : "New";
-  const reviewCount = data?.totalReviews ?? (data?.reviews?.length || 0);
-  const feedbackReviews = data?.reviews?.filter((review) => Boolean(review.body?.trim())) ?? [];
-  const feedbackCount = data?.totalFeedback ?? feedbackReviews.length;
-  const feedbackCountLabel = data?.totalFeedback == null && feedbackReviews.length >= 20
+  const reviewCount = activeReputation?.totalReviews ?? (activeReputation?.reviews?.length || 0);
+  const allRepReviews = activeReputation?.reviews ?? [];
+  const textFeedbackReviews = allRepReviews.filter((review) => Boolean(review.body?.trim()));
+  const feedbackReviews = textFeedbackReviews.length > 0 ? textFeedbackReviews : allRepReviews;
+  const feedbackCount =
+    textFeedbackReviews.length > 0
+      ? (activeReputation?.totalFeedback ?? textFeedbackReviews.length)
+      : allRepReviews.length;
+  const feedbackCountLabel = activeReputation?.totalFeedback == null && feedbackReviews.length >= 20
     ? "20+"
     : String(feedbackCount);
   const completedJobs = data?.completed ?? 0;
@@ -267,26 +317,30 @@ export default function PublicProfile() {
     ? new Date(data.createdAt * 1000).toLocaleDateString("en-IN", { month: "short", year: "numeric" })
     : "Recently";
   const ratingBreakdown = [
-    { stars: 5, count: data?.stars5 ?? 0 },
-    { stars: 4, count: data?.stars4 ?? 0 },
-    { stars: 3, count: data?.stars3 ?? 0 },
-    { stars: 2, count: data?.stars2 ?? 0 },
-    { stars: 1, count: data?.stars1 ?? 0 },
+    { stars: 5, count: activeReputation?.stars5 ?? 0 },
+    { stars: 4, count: activeReputation?.stars4 ?? 0 },
+    { stars: 3, count: activeReputation?.stars3 ?? 0 },
+    { stars: 2, count: activeReputation?.stars2 ?? 0 },
+    { stars: 1, count: activeReputation?.stars1 ?? 0 },
   ];
   const selectReputationTab = (tab: "rating" | "feedback") => {
-    if (tab === reputationTabRef.current) return;
-    reputationTabRef.current = tab;
     setReputationTab(tab);
-    reputationPagerRef.current?.scrollTo({
-      x: tab === "rating" ? 0 : reputationWindowWidth,
-      animated: true,
-    });
+    Animated.spring(repSlideAnim, {
+      toValue: tab === "rating" ? 0 : 1,
+      damping: 22,
+      stiffness: 240,
+      mass: 0.85,
+      useNativeDriver: true,
+    }).start();
   };
-  const isServiceContext = Boolean(serviceId) || queryRole === "service";
+  const hasTrustHighlights =
+    completionRate != null ||
+    primaryService?.experienceYears != null ||
+    completedJobs > 0;
 
-  const reputationTitle = isSeekerContext
+  const reputationTitle = activeRepContext === "seeker"
     ? "Worker reputation"
-    : isServiceContext
+    : activeRepContext === "service"
       ? "Service reputation"
       : "Employer reputation";
 
@@ -296,51 +350,51 @@ export default function PublicProfile() {
       ? "Verified provider"
       : "Verified employer";
 
-  const ratingOverviewCaption = isSeekerContext
+  const ratingOverviewCaption = activeRepContext === "seeker"
     ? "Ratings from employers after completed jobs"
-    : isServiceContext
+    : activeRepContext === "service"
       ? "Ratings from completed service bookings"
       : "Ratings from hired workers after completed jobs";
 
-  const emptyRatingCaption = isSeekerContext
+  const emptyRatingCaption = activeRepContext === "seeker"
     ? "No employer ratings yet"
-    : isServiceContext
+    : activeRepContext === "service"
       ? "No client ratings yet"
       : "No worker ratings yet";
 
-  const feedbackPanelTitle = isSeekerContext
+  const feedbackPanelTitle = activeRepContext === "seeker"
     ? "Employer feedback"
-    : isServiceContext
+    : activeRepContext === "service"
       ? "Customer feedback"
       : "Worker feedback";
 
-  const feedbackPanelCaption = isSeekerContext
+  const feedbackPanelCaption = activeRepContext === "seeker"
     ? "Reviews from employers after completed jobs"
-    : isServiceContext
+    : activeRepContext === "service"
       ? "Reviews from verified service clients"
       : "Reviews from hired workers after completed jobs";
 
-  const defaultReviewerName = isSeekerContext
+  const defaultReviewerName = activeRepContext === "seeker"
     ? "Employer"
-    : isServiceContext
+    : activeRepContext === "service"
       ? "Customer"
       : "Worker";
 
-  const feedbackTagLabel = isSeekerContext
+  const feedbackTagLabel = activeRepContext === "seeker"
     ? "EMPLOYER FEEDBACK"
-    : isServiceContext
+    : activeRepContext === "service"
       ? "CUSTOMER FEEDBACK"
       : "WORKER FEEDBACK";
 
-  const emptyFeedbackTitle = isSeekerContext
+  const emptyFeedbackTitle = activeRepContext === "seeker"
     ? "No employer feedback yet"
-    : isServiceContext
+    : activeRepContext === "service"
       ? "No customer feedback yet"
       : "No worker feedback yet";
 
-  const emptyFeedbackText = isSeekerContext
+  const emptyFeedbackText = activeRepContext === "seeker"
     ? "Employer comments will appear here after completed jobs."
-    : isServiceContext
+    : activeRepContext === "service"
       ? "Customer comments will appear here after completed services."
       : "Worker comments will appear here after completed jobs.";
 
@@ -473,14 +527,75 @@ export default function PublicProfile() {
 
   return (
     <View style={styles.container}>
-      <ScrollView
+      {/* ── Sticky Scroll-Aware Top Navbar ── */}
+      <View style={styles.stickyNavRoot} pointerEvents="box-none">
+        <Animated.View
+          pointerEvents="none"
+          style={[styles.stickyNavBg, { opacity: stickyNavOpacity }]}
+        />
+        <SafeAreaView edges={["top"]} style={styles.navBarOverlay} pointerEvents="box-none">
+          <Pressable
+            onPress={() => router.back()}
+            style={styles.navCircleBtn}
+            accessibilityLabel="Back"
+          >
+            <Ionicons
+              name="arrow-back"
+              size={20}
+              color={colors.marketplaceInk}
+            />
+          </Pressable>
+
+          <Animated.View
+            pointerEvents="none"
+            style={[
+              styles.stickyNavTitleWrap,
+              {
+                opacity: stickyNavOpacity,
+                transform: [{ translateY: stickyTitleTranslateY }],
+              },
+            ]}
+          >
+            <Text style={styles.stickyNavTitle} numberOfLines={1}>
+              {providerName}
+            </Text>
+          </Animated.View>
+
+          <View style={styles.navRightGroup}>
+            <Pressable
+              onPress={handleShare}
+              style={styles.navCircleBtn}
+              accessibilityLabel="Share profile"
+            >
+              <Ionicons
+                name="share-social-outline"
+                size={18}
+                color={colors.marketplaceInk}
+              />
+            </Pressable>
+          </View>
+        </SafeAreaView>
+      </View>
+
+      <Animated.ScrollView
         showsVerticalScrollIndicator={false}
         contentContainerStyle={styles.scrollContent}
+        scrollEventThrottle={16}
+        onScroll={Animated.event(
+          [{ nativeEvent: { contentOffset: { y: scrollY } } }],
+          { useNativeDriver: true },
+        )}
       >
         {/* ── Cover Hero Header ── */}
         <View style={styles.coverContainer}>
           <View style={styles.coverPlaceholder}>
-            <Ionicons name="school" size={60} color="#CBD5E1" />
+            <View style={styles.coverIconBadge}>
+              <Ionicons
+                name={isSeekerContext ? "person" : isServiceContext ? "storefront" : "briefcase"}
+                size={34}
+                color="#0A6B4A"
+              />
+            </View>
           </View>
           {workPhotos[0] && (
             <AppImage
@@ -489,42 +604,19 @@ export default function PublicProfile() {
               resizeMode="cover"
             />
           )}
-
-          {/* Navigation Overlay Buttons */}
-          <SafeAreaView edges={["top"]} style={styles.navBarOverlay}>
-            <Pressable
-              onPress={() => router.back()}
-              style={styles.navCircleBtn}
-              accessibilityLabel="Back"
-            >
-              <Ionicons
-                name="arrow-back"
-                size={20}
-                color={colors.marketplaceInk}
-              />
-            </Pressable>
-
-            <View style={styles.navRightGroup}>
-              <Pressable
-                onPress={handleShare}
-                style={styles.navCircleBtn}
-                accessibilityLabel="Share profile"
-              >
-                <Ionicons
-                  name="share-social-outline"
-                  size={18}
-                  color={colors.marketplaceInk}
-                />
-              </Pressable>
-            </View>
-          </SafeAreaView>
         </View>
 
         {/* ── Main Profile Card ── */}
         <View style={styles.profileCard}>
           {/* Avatar with Verified checkmark */}
           <View style={styles.avatarRow}>
-            <View style={styles.avatarContainer}>
+            <Pressable
+              style={styles.avatarContainer}
+              disabled={!providerPhoto}
+              onPress={() => providerPhoto && setSelectedPhoto(providerPhoto)}
+              accessibilityRole={providerPhoto ? "button" : undefined}
+              accessibilityLabel={providerPhoto ? `View ${providerName}'s profile photo` : undefined}
+            >
               {providerPhoto ? (
                 <AppImage
                   source={{ uri: providerPhoto }}
@@ -544,7 +636,7 @@ export default function PublicProfile() {
                   <Ionicons name="checkmark" size={13} color="#FFFFFF" />
                 </View>
               )}
-            </View>
+            </Pressable>
 
             <View style={styles.identityText}>
               {/* Name & Title */}
@@ -603,12 +695,36 @@ export default function PublicProfile() {
               ) : null}
             </View>
 
-            <View style={styles.reputationTabs}>
+            <View
+              style={styles.reputationTabs}
+              onLayout={(event) => {
+                setReputationTabsWidth(event.nativeEvent.layout.width);
+              }}
+            >
+              {reputationTabsWidth > 0 ? (
+                <Animated.View
+                  pointerEvents="none"
+                  style={[
+                    styles.reputationTabSlider,
+                    {
+                      width: (reputationTabsWidth - 13) / 2,
+                      transform: [
+                        {
+                          translateX: repSlideAnim.interpolate({
+                            inputRange: [0, 1],
+                            outputRange: [0, (reputationTabsWidth - 13) / 2 + 5],
+                          }),
+                        },
+                      ],
+                    },
+                  ]}
+                />
+              ) : null}
               <Pressable
                 accessibilityRole="tab"
                 accessibilityState={{ selected: reputationTab === "rating" }}
                 onPress={() => selectReputationTab("rating")}
-                style={[styles.reputationTab, reputationTab === "rating" && styles.reputationTabActive]}
+                style={[styles.reputationTab, reputationTabsWidth === 0 && reputationTab === "rating" && styles.reputationTabActive]}
               >
                 <Ionicons name="star" size={16} color={reputationTab === "rating" ? "#FFFFFF" : "#557467"} />
                 <Text style={[styles.reputationTabText, reputationTab === "rating" && styles.reputationTabTextActive]}>Rating ({ratingValue})</Text>
@@ -617,7 +733,7 @@ export default function PublicProfile() {
                 accessibilityRole="tab"
                 accessibilityState={{ selected: reputationTab === "feedback" }}
                 onPress={() => selectReputationTab("feedback")}
-                style={[styles.reputationTab, reputationTab === "feedback" && styles.reputationTabActive]}
+                style={[styles.reputationTab, reputationTabsWidth === 0 && reputationTab === "feedback" && styles.reputationTabActive]}
               >
                 <Ionicons name="chatbubble-ellipses" size={15} color={reputationTab === "feedback" ? "#FFFFFF" : "#557467"} />
                 <Text style={[styles.reputationTabText, reputationTab === "feedback" && styles.reputationTabTextActive]}>Feedback ({feedbackCountLabel})</Text>
@@ -630,131 +746,133 @@ export default function PublicProfile() {
                 setReputationWindowWidth(event.nativeEvent.layout.width);
               }}
             >
-              <ScrollView
-                ref={reputationPagerRef}
-                horizontal
-                pagingEnabled
-                decelerationRate="fast"
-                disableIntervalMomentum
-                snapToInterval={reputationWindowWidth || undefined}
-                snapToAlignment="start"
-                showsHorizontalScrollIndicator={false}
-                style={styles.reputationPager}
-                contentContainerStyle={styles.reputationPagerContent}
-                scrollEnabled={reputationWindowWidth > 0}
-                onMomentumScrollEnd={(event) => {
-                  if (!reputationWindowWidth) return;
-                  const page = Math.round(event.nativeEvent.contentOffset.x / reputationWindowWidth);
-                  const tab = page === 0 ? "rating" : "feedback";
-                  reputationTabRef.current = tab;
-                  setReputationTab(tab);
+              <Animated.View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "flex-start",
+                  width: reputationWindowWidth ? reputationWindowWidth * 2 : "200%",
+                  transform: [
+                    {
+                      translateX: repSlideAnim.interpolate({
+                        inputRange: [0, 1],
+                        outputRange: [0, -(reputationWindowWidth || 0)],
+                      }),
+                    },
+                  ],
                 }}
               >
-              <View style={[styles.reputationPage, { width: reputationWindowWidth || "100%" }]}>
-              <View style={styles.reputationPanel}>
-                <Text style={styles.reputationPanelTitle}>Rating overview</Text>
-                <Text style={styles.reputationPanelCaption}>{ratingOverviewCaption}</Text>
-                <View style={styles.ratingBreakdownCard}>
-                  <View style={styles.ratingBreakdownScore}>
-                    <Text style={styles.ratingBreakdownValue}>{ratingValue}</Text>
-                    <View style={styles.reviewStarsRow}>
-                      {[1, 2, 3, 4, 5].map((star) => {
-                        const filled = Boolean(reviewCount && data?.rating && star <= Math.round(Number(data.rating)));
-                        return (
-                          <Ionicons key={star} name={filled ? "star" : "star-outline"} size={15} color={filled ? "#F59E0B" : "#C8D1CB"} />
-                        );
-                      })}
-                    </View>
-                    <Text style={styles.ratingBreakdownCaption}>{reviewCount ? `${reviewCount} ratings` : emptyRatingCaption}</Text>
-                  </View>
-                  <View style={styles.ratingBreakdownRows}>
-                    {ratingBreakdown.map(({ stars, count }) => (
-                      <View key={stars} style={styles.ratingBreakdownRow}>
-                        <Text style={styles.ratingBreakdownStarLabel}>{stars}</Text>
-                        <Ionicons name="star" size={10} color="#D99A22" />
-                        <View style={styles.ratingTrack}>
-                          <View style={[styles.ratingTrackFill, { width: `${reviewCount ? Math.min(100, (count / reviewCount) * 100) : 0}%` }]} />
+                <View style={{ width: reputationWindowWidth || "50%" }}>
+                  <View style={styles.reputationPanel}>
+                    <Text style={styles.reputationPanelTitle}>Rating overview</Text>
+                    <Text style={styles.reputationPanelCaption}>{ratingOverviewCaption}</Text>
+                    <View style={styles.ratingBreakdownCard}>
+                      <View style={styles.ratingBreakdownScore}>
+                        <Text style={styles.ratingBreakdownValue}>{ratingValue}</Text>
+                        <View style={styles.reviewStarsRow}>
+                          {[1, 2, 3, 4, 5].map((star) => {
+                            const filled = Boolean(reviewCount && activeReputation?.rating && star <= Math.round(Number(activeReputation.rating)));
+                            return (
+                              <Ionicons key={star} name={filled ? "star" : "star-outline"} size={15} color={filled ? "#F59E0B" : "#C8D1CB"} />
+                            );
+                          })}
                         </View>
-                        <Text style={styles.ratingBreakdownPercent}>{reviewCount ? `${Math.round((count / reviewCount) * 100)}%` : "0%"}</Text>
+                        <Text style={styles.ratingBreakdownCaption}>{reviewCount ? `${reviewCount} ratings` : emptyRatingCaption}</Text>
                       </View>
-                    ))}
-                  </View>
-                </View>
-                <Text style={styles.trustHighlightsLabel}>TRUST HIGHLIGHTS</Text>
-                <View style={styles.trustHighlights}>
-                  {completionRate != null ? <View style={styles.trustHighlight}><Ionicons name="checkmark-circle" size={14} color="#0A9B71" /><Text style={styles.trustHighlightText}>{completionRate}% completion</Text></View> : null}
-                  {primaryService?.experienceYears != null ? <View style={styles.trustHighlight}><Ionicons name="flash" size={14} color="#D69A19" /><Text style={styles.trustHighlightText}>{primaryService.experienceYears}+ years experience</Text></View> : null}
-                  {completedJobs > 0 ? <View style={styles.trustHighlight}><Ionicons name="briefcase" size={14} color="#5B8C75" /><Text style={styles.trustHighlightText}>{completedJobs} jobs completed</Text></View> : null}
-                </View>
-                <Text style={styles.trustHighlightsLabel}>VERIFIED TRUST CREDENTIALS</Text>
-                <View style={styles.credentialCard}>
-                  <View style={styles.credentialIcon}>
-                    <Ionicons name="shield-checkmark-outline" size={20} color={isVerified ? "#0A9B71" : "#8B9690"} />
-                  </View>
-                  <View style={styles.credentialCopy}>
-                    <Text style={styles.credentialTitle}>{isVerified ? "Phone verified" : "Phone not verified"}</Text>
-                    <Text style={styles.credentialCaption}>Phone number stays private until the job is accepted.</Text>
-                  </View>
-                </View>
-              </View>
-              </View>
-              <View style={[styles.reputationPage, { width: reputationWindowWidth || "100%" }]}>
-              <View style={styles.reputationPanel}>
-                <Text style={styles.reputationPanelTitle}>{feedbackPanelTitle}</Text>
-                <Text style={styles.reputationPanelCaption}>
-                  {data.totalFeedback == null && feedbackReviews.length >= 20
-                    ? `Showing latest ${feedbackReviews.length} comments`
-                    : feedbackCount > feedbackReviews.length
-                      ? `Showing latest ${feedbackReviews.length} of ${feedbackCount} comments`
-                      : feedbackPanelCaption}
-                </Text>
-                  {feedbackCount > 0 ? (
-                    <ScrollView nestedScrollEnabled showsVerticalScrollIndicator style={styles.feedbackReviewScroll}>
-                      <View style={styles.feedbackReviewList}>
-                        {feedbackReviews.map((rev) => (
-                          <View key={rev.id} style={[styles.reviewCard, styles.feedbackReviewItem]}>
-                            <Pressable
-                              disabled={!rev.authorId}
-                              onPress={() => rev.authorId && router.push({ pathname: "/profile/[id]", params: { id: rev.authorId } } as never)}
-                              style={styles.reviewTopRow}
-                            >
-                              <View style={[styles.reviewerAvatar, { overflow: "hidden" }]}>
-                                {rev.authorPhotoUrl ? (
-                                  <AppImage
-                                    source={{ uri: rev.authorPhotoUrl }}
-                                    style={{ width: "100%", height: "100%", borderRadius: 999 }}
-                                    accessibilityLabel={rev.author || defaultReviewerName}
-                                  />
-                                ) : (
-                                  <Text style={styles.reviewerAvatarText}>{getInitials(rev.author)}</Text>
-                                )}
-                              </View>
-                              <View style={styles.reviewerInfo}>
-                                <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-                                  <Text style={styles.reviewerName} numberOfLines={1}>{rev.author || defaultReviewerName}</Text>
-                                  {rev.authorId ? <Ionicons name="chevron-forward" size={11} color="#8CA095" /> : null}
-                                </View>
-                                <View style={styles.reviewStarsRow}>{[1, 2, 3, 4, 5].map((star) => <Ionicons key={star} name={star <= rev.stars ? "star" : "star-outline"} size={10} color="#F59E0B" />)}</View>
-                              </View>
-                              <Text style={styles.reviewDate}>{formatReviewDate(rev.createdAt)}</Text>
-                            </Pressable>
-                            <Text style={styles.feedbackLabel}>{feedbackTagLabel}</Text>
-                            <Text style={styles.reviewBody} numberOfLines={6}>{rev.body}</Text>
-                            {rev.jobTitle ? <Text style={styles.feedbackJob} numberOfLines={1}>{rev.jobTitle}</Text> : null}
+                      <View style={styles.ratingBreakdownRows}>
+                        {ratingBreakdown.map(({ stars, count }) => (
+                          <View key={stars} style={styles.ratingBreakdownRow}>
+                            <Text style={styles.ratingBreakdownStarLabel}>{stars}</Text>
+                            <Ionicons name="star" size={10} color="#D99A22" />
+                            <View style={styles.ratingTrack}>
+                              <View style={[styles.ratingTrackFill, { width: `${reviewCount ? Math.min(100, (count / reviewCount) * 100) : 0}%` }]} />
+                            </View>
+                            <Text style={styles.ratingBreakdownPercent}>{reviewCount ? `${Math.round((count / reviewCount) * 100)}%` : "0%"}</Text>
                           </View>
                         ))}
                       </View>
-                    </ScrollView>
-                  ) : (
-                    <View style={[styles.feedbackEmpty, styles.feedbackEmptyFull]}>
-                      <Ionicons name="chatbubble-ellipses-outline" size={24} color="#93A79B" />
-                      <Text style={styles.feedbackEmptyTitle}>{emptyFeedbackTitle}</Text>
-                      <Text style={styles.feedbackEmptyText}>{emptyFeedbackText}</Text>
                     </View>
-                  )}
-              </View>
-              </View>
-              </ScrollView>
+                    {hasTrustHighlights ? (
+                      <>
+                        <Text style={styles.trustHighlightsLabel}>TRUST HIGHLIGHTS</Text>
+                        <View style={styles.trustHighlights}>
+                          {completionRate != null ? <View style={styles.trustHighlight}><Ionicons name="checkmark-circle" size={14} color="#0A9B71" /><Text style={styles.trustHighlightText}>{completionRate}% completion</Text></View> : null}
+                          {primaryService?.experienceYears != null ? <View style={styles.trustHighlight}><Ionicons name="flash" size={14} color="#D69A19" /><Text style={styles.trustHighlightText}>{primaryService.experienceYears}+ years experience</Text></View> : null}
+                          {completedJobs > 0 ? <View style={styles.trustHighlight}><Ionicons name="briefcase" size={14} color="#5B8C75" /><Text style={styles.trustHighlightText}>{completedJobs} jobs completed</Text></View> : null}
+                        </View>
+                      </>
+                    ) : null}
+                    <Text style={[styles.trustHighlightsLabel, !hasTrustHighlights && { marginTop: 14 }]}>VERIFIED TRUST CREDENTIALS</Text>
+                    <View style={styles.credentialCard}>
+                      <View style={styles.credentialIcon}>
+                        <Ionicons name="shield-checkmark-outline" size={20} color={isVerified ? "#0A9B71" : "#8B9690"} />
+                      </View>
+                      <View style={styles.credentialCopy}>
+                        <Text style={styles.credentialTitle}>{isVerified ? "Phone verified" : "Phone not verified"}</Text>
+                        <Text style={styles.credentialCaption}>Phone number stays private until the job is accepted.</Text>
+                      </View>
+                    </View>
+                  </View>
+                </View>
+
+                <View style={{ width: reputationWindowWidth || "50%" }}>
+                  <View style={styles.reputationPanel}>
+                    <Text style={styles.reputationPanelTitle}>{feedbackPanelTitle}</Text>
+                    <Text style={styles.reputationPanelCaption}>
+                      {activeReputation?.totalFeedback == null && feedbackReviews.length >= 20
+                        ? `Showing latest ${feedbackReviews.length} comments`
+                        : feedbackCount > feedbackReviews.length
+                          ? `Showing latest ${feedbackReviews.length} of ${feedbackCount} comments`
+                          : feedbackPanelCaption}
+                    </Text>
+                    {feedbackReviews.length > 0 ? (
+                      <ScrollView nestedScrollEnabled showsVerticalScrollIndicator style={styles.feedbackReviewScroll}>
+                        <View style={styles.feedbackReviewList}>
+                          {feedbackReviews.map((rev) => (
+                            <View key={rev.id} style={[styles.reviewCard, styles.feedbackReviewItem]}>
+                              <Pressable
+                                disabled={!rev.authorId}
+                                onPress={() => rev.authorId && router.push({ pathname: "/profile/[id]", params: { id: rev.authorId } } as never)}
+                                style={styles.reviewTopRow}
+                              >
+                                <View style={[styles.reviewerAvatar, { overflow: "hidden" }]}>
+                                  {rev.authorPhotoUrl ? (
+                                    <AppImage
+                                      source={{ uri: rev.authorPhotoUrl }}
+                                      style={{ width: "100%", height: "100%", borderRadius: 999 }}
+                                      accessibilityLabel={rev.author || defaultReviewerName}
+                                    />
+                                  ) : (
+                                    <Text style={styles.reviewerAvatarText}>{getInitials(rev.author)}</Text>
+                                  )}
+                                </View>
+                                <View style={styles.reviewerInfo}>
+                                  <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                                    <Text style={styles.reviewerName} numberOfLines={1}>{rev.author || defaultReviewerName}</Text>
+                                    {rev.authorId ? <Ionicons name="chevron-forward" size={11} color="#8CA095" /> : null}
+                                  </View>
+                                  <View style={styles.reviewStarsRow}>{[1, 2, 3, 4, 5].map((star) => <Ionicons key={star} name={star <= rev.stars ? "star" : "star-outline"} size={10} color="#F59E0B" />)}</View>
+                                </View>
+                                <Text style={styles.reviewDate}>{formatReviewDate(rev.createdAt)}</Text>
+                              </Pressable>
+                              <Text style={styles.feedbackLabel}>{feedbackTagLabel}</Text>
+                              <Text style={styles.reviewBody} numberOfLines={6}>
+                                {rev.body?.trim() ? rev.body : "Rated without written comment."}
+                              </Text>
+                              {rev.jobTitle ? <Text style={styles.feedbackJob} numberOfLines={1}>{rev.jobTitle}</Text> : null}
+                            </View>
+                          ))}
+                        </View>
+                      </ScrollView>
+                    ) : (
+                      <View style={[styles.feedbackEmpty, styles.feedbackEmptyFull]}>
+                        <Ionicons name="chatbubble-ellipses-outline" size={24} color="#93A79B" />
+                        <Text style={styles.feedbackEmptyTitle}>{emptyFeedbackTitle}</Text>
+                        <Text style={styles.feedbackEmptyText}>{emptyFeedbackText}</Text>
+                      </View>
+                    )}
+                  </View>
+                </View>
+              </Animated.View>
             </View>
           </View>
 
@@ -932,10 +1050,11 @@ export default function PublicProfile() {
             <Text style={styles.safetyLinkText}>Report profile or issue</Text>
           </Pressable>
         </View>
-      </ScrollView>
+      </Animated.ScrollView>
       <Modal
         visible={Boolean(selectedPhoto)}
         transparent
+        statusBarTranslucent
         animationType="fade"
         onRequestClose={() => setSelectedPhoto(null)}
       >
@@ -955,7 +1074,7 @@ export default function PublicProfile() {
               resizeMode="contain"
             />
           )}
-          {selectedPhoto && workPhotos.length > 1 && (
+          {selectedPhoto && workPhotos.includes(selectedPhoto) && workPhotos.length > 1 && (
             <View
               style={{
                 flexDirection: "row",
@@ -1019,18 +1138,49 @@ const styles = StyleSheet.create({
     ...StyleSheet.absoluteFillObject,
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: "#E8ECEF",
+    backgroundColor: "#E8F3EC",
   },
-  navBarOverlay: {
+  coverIconBadge: {
+    width: 72,
+    height: 72,
+    borderRadius: 24,
+    backgroundColor: "rgba(255, 255, 255, 0.72)",
+    borderWidth: 1,
+    borderColor: "#CBE4D5",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  stickyNavRoot: {
     position: "absolute",
     top: 0,
     left: 0,
     right: 0,
+    zIndex: 20,
+  },
+  stickyNavBg: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "rgba(255, 255, 255, 0.96)",
+    borderBottomWidth: 1,
+    borderBottomColor: "#E2E8F0",
+  },
+  navBarOverlay: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     paddingHorizontal: 16,
     paddingTop: 8,
+    paddingBottom: 10,
+  },
+  stickyNavTitleWrap: {
+    flex: 1,
+    alignItems: "center",
+    paddingHorizontal: 12,
+  },
+  stickyNavTitle: {
+    fontSize: 15,
+    fontWeight: "800",
+    color: colors.marketplaceInk,
+    letterSpacing: -0.2,
   },
   navCircleBtn: {
     width: 38,
@@ -1335,8 +1485,21 @@ const styles = StyleSheet.create({
   reputationTitle: { color: colors.marketplaceInk, fontSize: 17, fontWeight: "800", letterSpacing: -0.3 },
   verifiedProviderPill: { flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 8, paddingVertical: 5, borderRadius: 15, backgroundColor: "#EAF7F0" },
   verifiedProviderText: { color: "#176A4F", fontSize: 9, fontWeight: "700" },
-  reputationTabs: { flexDirection: "row", gap: 5, padding: 4, marginBottom: 12, borderRadius: 15, backgroundColor: "#EEF4F0" },
-  reputationTab: { flex: 1, minHeight: 42, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 7, borderRadius: 12 },
+  reputationTabs: { position: "relative", flexDirection: "row", gap: 5, padding: 4, marginBottom: 12, borderRadius: 15, backgroundColor: "#EEF4F0" },
+  reputationTabSlider: {
+    position: "absolute",
+    top: 4,
+    bottom: 4,
+    left: 4,
+    borderRadius: 12,
+    backgroundColor: "#086345",
+    shadowColor: "#064E38",
+    shadowOpacity: 0.16,
+    shadowRadius: 5,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 2,
+  },
+  reputationTab: { flex: 1, minHeight: 42, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 7, borderRadius: 12, zIndex: 1 },
   reputationTabActive: { backgroundColor: "#086345", shadowColor: "#064E38", shadowOpacity: 0.16, shadowRadius: 5, shadowOffset: { width: 0, height: 3 }, elevation: 2 },
   reputationTabText: { color: "#557467", fontSize: 12, fontWeight: "700" },
   reputationTabTextActive: { color: "#FFFFFF" },

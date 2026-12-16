@@ -205,6 +205,21 @@ export async function consumeRollingRateLimits(
   };
 }
 
+export async function rollbackRollingRateLimits(
+  db: D1Database,
+  rules: RollingRateLimitRule[],
+  nowSec: number,
+): Promise<void> {
+  if (rules.length === 0) return;
+  const statements = rules.map((rule) => {
+    const currentBucket = Math.floor(nowSec / rule.bucketSeconds);
+    return db
+      .prepare("UPDATE rate_limits SET count = MAX(0, count - 1) WHERE key = ? AND bucket = ?")
+      .bind(rule.key, currentBucket);
+  });
+  await db.batch(statements);
+}
+
 export async function upsertOtpDevice(
   db: D1Database,
   installationHash: string,

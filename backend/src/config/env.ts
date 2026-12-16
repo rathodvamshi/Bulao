@@ -20,6 +20,7 @@ export interface Env {
   CLOUDINARY_API_SECRET?: string;
   CLOUDINARY_UPLOAD_PRESET?: string;
   EXPO_PUSH_ACCESS_TOKEN?: string;
+  GEOCODER_BASE_URL?: string;
 }
 export type AppEnv = {
   Bindings: Env;

@@ -179,6 +179,9 @@ export function CommonIdentityCard({
     try {
       setIsSendingOtp(true);
       const res = await sendPhoneChangeOtp(cleaned, newRequestIdempotencyKey());
+      if (!res?.requestId || res.deliveryConfirmed !== true) {
+        throw new Error("We couldn't confirm your OTP was sent. Please try again.");
+      }
       setRequestId(res.requestId);
       setResendAt(Date.now() + (res.resendAfter || 30) * 1000);
       setOtpStep("otp_sent");

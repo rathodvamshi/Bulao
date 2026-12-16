@@ -7,6 +7,8 @@ export interface OtpDispatchResult {
   expiresIn: number;
   resendAfter: number;
   otpLength: number;
+  deliveryConfirmed?: boolean;
+  providerStatus?: string;
 }
 
 export interface VerifyLoginOtpResult {

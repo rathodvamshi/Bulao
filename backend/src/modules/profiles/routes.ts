@@ -154,8 +154,8 @@ profiles.get("/:id", async (c) => {
   }
 
   // Employer reputation: reviews seekers (workers) gave the provider (employer) for completed jobs.
-  // Service ratings are strictly kept separate and not blended into the employer job rating.
-  const [summaryResult, reviewsResult] = await c.env.DB.batch([
+  // Service & worker ratings are kept separate and never blended into the employer job rating.
+  const [summaryResult, reviewsResult, workerSummaryResult, workerReviewsResult] = await c.env.DB.batch([
     c.env.DB.prepare(
       `SELECT ROUND(AVG(r.stars), 1) AS rating, COUNT(r.id) AS totalReviews,
          COALESCE(SUM(CASE WHEN r.stars=5 THEN 1 ELSE 0 END), 0) AS stars5,
@@ -167,7 +167,7 @@ profiles.get("/:id", async (c) => {
        FROM reviews r
        JOIN interactions i ON i.id = r.interaction_id
        WHERE r.target_id=? AND i.kind='job' AND i.owner_id=? AND i.worker_id=r.author_id
-         AND i.status='COMPLETED' AND i.owner_confirmed_at IS NOT NULL AND i.worker_confirmed_at IS NOT NULL`,
+         AND UPPER(i.status)='COMPLETED'`,
     ).bind(id, id),
     c.env.DB.prepare(
       `SELECT r.id, r.stars, r.body, r.created_at AS createdAt, u.id AS authorId, u.name AS author, u.photo_url AS authorPhotoUrl,
@@ -178,26 +178,85 @@ profiles.get("/:id", async (c) => {
        LEFT JOIN jobs j ON j.id = i.job_id
        LEFT JOIN roles roles ON roles.id = j.role_id
        WHERE r.target_id=? AND i.kind='job' AND i.owner_id=? AND i.worker_id=r.author_id
-         AND i.status='COMPLETED' AND i.owner_confirmed_at IS NOT NULL AND i.worker_confirmed_at IS NOT NULL
+         AND UPPER(i.status)='COMPLETED'
+       ORDER BY r.created_at DESC, r.id DESC LIMIT 20`,
+    ).bind(id, id),
+    c.env.DB.prepare(
+      `SELECT ROUND(AVG(r.stars), 1) AS rating, COUNT(r.id) AS totalReviews,
+         COALESCE(SUM(CASE WHEN r.stars=5 THEN 1 ELSE 0 END), 0) AS stars5,
+         COALESCE(SUM(CASE WHEN r.stars=4 THEN 1 ELSE 0 END), 0) AS stars4,
+         COALESCE(SUM(CASE WHEN r.stars=3 THEN 1 ELSE 0 END), 0) AS stars3,
+         COALESCE(SUM(CASE WHEN r.stars=2 THEN 1 ELSE 0 END), 0) AS stars2,
+         COALESCE(SUM(CASE WHEN r.stars=1 THEN 1 ELSE 0 END), 0) AS stars1,
+         COALESCE(SUM(CASE WHEN TRIM(COALESCE(r.body,''))<>'' THEN 1 ELSE 0 END), 0) AS totalFeedback
+       FROM reviews r
+       JOIN interactions i ON i.id = r.interaction_id
+       WHERE r.target_id=? AND i.kind='job' AND i.worker_id=? AND i.owner_id=r.author_id
+         AND UPPER(i.status)='COMPLETED'`,
+    ).bind(id, id),
+    c.env.DB.prepare(
+      `SELECT r.id, r.stars, r.body, r.created_at AS createdAt, u.id AS authorId, u.name AS author, u.photo_url AS authorPhotoUrl,
+         COALESCE(NULLIF(j.title, ''), roles.name, 'Completed job') AS jobTitle
+       FROM reviews r
+       JOIN users u ON u.id = r.author_id
+       JOIN interactions i ON i.id = r.interaction_id
+       LEFT JOIN jobs j ON j.id = i.job_id
+       LEFT JOIN roles roles ON roles.id = j.role_id
+       WHERE r.target_id=? AND i.kind='job' AND i.worker_id=? AND i.owner_id=r.author_id
+         AND UPPER(i.status)='COMPLETED'
        ORDER BY r.created_at DESC, r.id DESC LIMIT 20`,
     ).bind(id, id),
   ]);
   const employerSummary: any = summaryResult?.results?.[0] ?? {};
   const employerReviews = reviewsResult?.results ?? [];
+  const workerSummary: any = workerSummaryResult?.results?.[0] ?? {};
+  const workerReviews = workerReviewsResult?.results ?? [];
+  const workerReputation = Number(workerSummary.totalReviews || 0) > 0
+    ? {
+        ...workerSummary,
+        totalReviews: Number(workerSummary.totalReviews || 0),
+        totalFeedback: Number(workerSummary.totalFeedback || 0),
+        reviews: workerReviews,
+      }
+    : null;
 
   // Query service reputation separately so the provider profile can display it in a distinct section
   let serviceReputation: any = null;
   try {
-    const sResult = await c.env.DB.prepare(
-      `SELECT ROUND(AVG(sr.stars), 1) AS rating, COUNT(sr.id) AS totalReviews,
-         COALESCE(SUM(CASE WHEN TRIM(COALESCE(sr.feedback,''))<>'' THEN 1 ELSE 0 END), 0) AS totalFeedback
-       FROM service_ratings sr WHERE sr.provider_id=?`,
-    ).bind(id).first();
-    if (sResult) {
+    const [sResult, sReviewsResult] = await c.env.DB.batch([
+      c.env.DB.prepare(
+        `SELECT ROUND(AVG(sr.stars), 1) AS rating, COUNT(sr.id) AS totalReviews,
+           COALESCE(SUM(CASE WHEN sr.stars=5 THEN 1 ELSE 0 END), 0) AS stars5,
+           COALESCE(SUM(CASE WHEN sr.stars=4 THEN 1 ELSE 0 END), 0) AS stars4,
+           COALESCE(SUM(CASE WHEN sr.stars=3 THEN 1 ELSE 0 END), 0) AS stars3,
+           COALESCE(SUM(CASE WHEN sr.stars=2 THEN 1 ELSE 0 END), 0) AS stars2,
+           COALESCE(SUM(CASE WHEN sr.stars=1 THEN 1 ELSE 0 END), 0) AS stars1,
+           COALESCE(SUM(CASE WHEN TRIM(COALESCE(sr.feedback,''))<>'' THEN 1 ELSE 0 END), 0) AS totalFeedback
+         FROM service_ratings sr WHERE sr.provider_id=?`,
+      ).bind(id),
+      c.env.DB.prepare(
+        `SELECT sr.id, sr.stars, sr.feedback AS body, sr.created_at AS createdAt,
+           u.id AS authorId, u.name AS author, u.photo_url AS authorPhotoUrl, COALESCE(cats.name, 'Verified Service') AS jobTitle
+         FROM service_ratings sr
+         JOIN users u ON u.id=sr.customer_id
+         LEFT JOIN service_profiles sp ON sp.id=sr.service_id
+         LEFT JOIN categories cats ON cats.id=sp.category_id
+         WHERE sr.provider_id=?
+         ORDER BY sr.created_at DESC, sr.id DESC LIMIT 20`,
+      ).bind(id),
+    ]);
+    const sRow: any = sResult?.results?.[0];
+    if (sRow) {
       serviceReputation = {
-        rating: sResult.rating ?? null,
-        totalReviews: Number(sResult.totalReviews || 0),
-        totalFeedback: Number(sResult.totalFeedback || 0),
+        rating: sRow.rating ?? null,
+        totalReviews: Number(sRow.totalReviews || 0),
+        totalFeedback: Number(sRow.totalFeedback || 0),
+        stars5: Number(sRow.stars5 || 0),
+        stars4: Number(sRow.stars4 || 0),
+        stars3: Number(sRow.stars3 || 0),
+        stars2: Number(sRow.stars2 || 0),
+        stars1: Number(sRow.stars1 || 0),
+        reviews: sReviewsResult?.results ?? [],
       };
     }
   } catch (error) {
@@ -216,6 +275,7 @@ profiles.get("/:id", async (c) => {
     ...profile,
     ...employerSummary,
     reputationType: "employer",
+    workerReputation,
     serviceReputation,
     activeJobs,
     // A provider's precise area is private profile data; seekers use the job's

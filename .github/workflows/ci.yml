@@ -30,6 +30,9 @@ jobs:
       - name: Location release preflight
         run: node scripts/check-location-implementation.mjs
 
+      - name: Verify database migrations
+        run: node scripts/check-migrations.mjs
+
       - name: Type check
         run: pnpm typecheck
       

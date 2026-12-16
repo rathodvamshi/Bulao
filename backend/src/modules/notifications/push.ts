@@ -335,6 +335,7 @@ async function consumePushDeliveries(batch: MessageBatch<DeliveryMessage>, env: 
         response = await fetch(EXPO_PUSH_URL, {
           method: "POST",
           headers: expoHeaders(env),
+          signal: AbortSignal.timeout(10000),
           body: JSON.stringify({
             to: row.expo_push_token,
             sound: "default",
@@ -454,6 +455,7 @@ async function checkReceipts(env: Env) {
   try {
     response = await fetch(EXPO_RECEIPTS_URL, {
       method: "POST", headers: expoHeaders(env),
+      signal: AbortSignal.timeout(10000),
       body: JSON.stringify({ ids: rows.map((row) => row.expo_ticket_id) }),
     });
   } catch {

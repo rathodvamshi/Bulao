@@ -156,32 +156,34 @@ notificationRoutes.get("/", async (c) => {
       );
     }
   }
-  const result = await c.env.DB.prepare(
-    `SELECT notifications.id, notifications.type, notifications.title, notifications.message, notifications.data, notifications.read, notifications.created_at as createdAt,
-            ${notificationRoleSql} as recipientRole,
-            json_object(
-              'title', NULLIF(j.title, ''),
-              'location', NULLIF(j.area, ''),
-              'price', CASE WHEN j.pay_paise IS NOT NULL THEN CAST(j.pay_paise / 100.0 AS TEXT) END,
-              'ownerName', NULLIF(owner.name, '')
-            ) as searchMetadata
-       FROM notifications
-       LEFT JOIN jobs j ON j.id = json_extract(CASE WHEN json_valid(notifications.data) THEN notifications.data ELSE '{}' END, '$.jobId')
-       LEFT JOIN users owner ON owner.id = j.owner_id
-      WHERE notifications.user_id = ? AND ${notificationRoleSql} = ? AND ${scopeSql} ${before ? "AND (notifications.created_at < ? OR (notifications.created_at = ? AND notifications.id < ?))" : ""}
-      ORDER BY notifications.created_at DESC, notifications.id DESC LIMIT 51`,
-  )
-    .bind(
-      userId,
-      role,
-      ...(before ? [before.createdAt, before.createdAt, before.id] : []),
+  const [result, count] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT notifications.id, notifications.type, notifications.title, notifications.message, notifications.data, notifications.read, notifications.created_at as createdAt,
+              ${notificationRoleSql} as recipientRole,
+              json_object(
+                'title', NULLIF(j.title, ''),
+                'location', NULLIF(j.area, ''),
+                'price', CASE WHEN j.pay_paise IS NOT NULL THEN CAST(j.pay_paise / 100.0 AS TEXT) END,
+                'ownerName', NULLIF(owner.name, '')
+              ) as searchMetadata
+         FROM notifications
+         LEFT JOIN jobs j ON j.id = json_extract(CASE WHEN json_valid(notifications.data) THEN notifications.data ELSE '{}' END, '$.jobId')
+         LEFT JOIN users owner ON owner.id = j.owner_id
+        WHERE notifications.user_id = ? AND ${notificationRoleSql} = ? AND ${scopeSql} ${before ? "AND (notifications.created_at < ? OR (notifications.created_at = ? AND notifications.id < ?))" : ""}
+        ORDER BY notifications.created_at DESC, notifications.id DESC LIMIT 51`,
     )
-    .all<{ id: string; createdAt: number; read: number }>();
-  const count = await c.env.DB.prepare(
-    `SELECT COUNT(*) as count FROM notifications WHERE user_id = ? AND ${notificationRoleSql} = ? AND ${scopeSql} AND read = 0`,
-  )
-    .bind(userId, role)
-    .first<{ count: number }>();
+      .bind(
+        userId,
+        role,
+        ...(before ? [before.createdAt, before.createdAt, before.id] : []),
+      )
+      .all<{ id: string; createdAt: number; read: number }>(),
+    c.env.DB.prepare(
+      `SELECT COUNT(*) as count FROM notifications WHERE user_id = ? AND ${notificationRoleSql} = ? AND ${scopeSql} AND read = 0`,
+    )
+      .bind(userId, role)
+      .first<{ count: number }>(),
+  ]);
   const rows = result.results || [];
   const items = rows
     .slice(0, 50)

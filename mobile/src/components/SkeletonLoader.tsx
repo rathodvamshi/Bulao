@@ -431,71 +431,156 @@ export function ActivityJobSkeleton() {
 export function JobDetailSkeleton({ bottomInset = 0 }: { bottomInset?: number }) {
   return (
     <View style={{ flex: 1, backgroundColor: "#F8FAFC" }}>
-      <View style={{ height: 54, paddingHorizontal: 18, flexDirection: "row", alignItems: "center", justifyContent: "space-between", backgroundColor: "#03402D" }}>
-        <Skeleton width={36} height={36} borderRadius={18} style={{ backgroundColor: "rgba(255,255,255,0.22)" }} />
-        <Skeleton width={96} height={17} borderRadius={6} style={{ backgroundColor: "rgba(255,255,255,0.3)" }} />
-        <Skeleton width={36} height={36} borderRadius={18} style={{ backgroundColor: "rgba(255,255,255,0.22)" }} />
+      <View style={{ minHeight: 52, paddingHorizontal: 16, flexDirection: "row", alignItems: "center", justifyContent: "space-between", backgroundColor: "#03402D" }}>
+        <Skeleton width={34} height={34} borderRadius={17} style={{ backgroundColor: "rgba(255,255,255,0.18)" }} />
+        <Skeleton width={88} height={15} borderRadius={6} style={{ backgroundColor: "rgba(255,255,255,0.28)" }} />
+        <Skeleton width={34} height={34} borderRadius={17} style={{ backgroundColor: "rgba(255,255,255,0.18)" }} />
       </View>
-      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ padding: 16, paddingBottom: 28, gap: 14 }}>
-        <View style={{ backgroundColor: colors.white, borderRadius: 18, padding: 16, gap: 15, borderWidth: 1, borderColor: "#E2E8F0" }}>
+
+      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingHorizontal: 14, paddingTop: 10, paddingBottom: 28, gap: 12 }}>
+        {/* 1. Hero Card Skeleton (with integrated dark forest green Pay Strip) */}
+        <View style={{ backgroundColor: colors.white, borderRadius: 20, padding: 16, gap: 10, borderWidth: 1, borderColor: "#E2E8F0" }}>
           <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-            <Skeleton width={110} height={12} borderRadius={4} />
-            <Skeleton width={58} height={22} borderRadius={11} />
+            <Skeleton width={104} height={12} borderRadius={4} />
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <Skeleton width={40} height={11} borderRadius={4} />
+              <Skeleton width={56} height={22} borderRadius={11} />
+            </View>
           </View>
-          <View style={{ gap: 7 }}>
-            <Skeleton width="88%" height={24} borderRadius={6} />
-            <Skeleton width="62%" height={24} borderRadius={6} />
+          <View style={{ gap: 6, marginTop: 2 }}>
+            <Skeleton width="86%" height={20} borderRadius={6} />
+            <Skeleton width="58%" height={20} borderRadius={6} />
           </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            <Skeleton width={126} height={26} borderRadius={8} />
+            <Skeleton width={92} height={26} borderRadius={8} />
+            <Skeleton width={78} height={26} borderRadius={8} />
+          </View>
+          <View style={{ backgroundColor: "#084B36", borderRadius: 14, paddingHorizontal: 14, paddingVertical: 12, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 2 }}>
+            <View style={{ gap: 5 }}>
+              <Skeleton width={34} height={9} borderRadius={3} style={{ backgroundColor: "rgba(255,255,255,0.25)" }} />
+              <Skeleton width={132} height={22} borderRadius={6} style={{ backgroundColor: "rgba(255,255,255,0.32)" }} />
+            </View>
+            <Skeleton width={118} height={28} borderRadius={10} style={{ backgroundColor: "rgba(255,255,255,0.18)" }} />
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 9, paddingTop: 10, borderTopWidth: 1, borderTopColor: "#F1F5F9" }}>
             <Skeleton width={42} height={42} borderRadius={21} />
             <View style={{ flex: 1, gap: 6 }}>
-              <Skeleton width="48%" height={14} borderRadius={5} />
-              <Skeleton width="32%" height={11} borderRadius={4} />
+              <Skeleton width="46%" height={13} borderRadius={5} />
+              <Skeleton width="34%" height={11} borderRadius={4} />
             </View>
           </View>
         </View>
 
-        <View style={{ backgroundColor: "#03402D", borderRadius: 18, padding: 16, gap: 10 }}>
-          <Skeleton width={74} height={10} borderRadius={4} style={{ backgroundColor: "rgba(255,255,255,0.25)" }} />
-          <Skeleton width={158} height={31} borderRadius={7} style={{ backgroundColor: "rgba(255,255,255,0.3)" }} />
-          <Skeleton width={118} height={12} borderRadius={4} style={{ backgroundColor: "rgba(255,255,255,0.2)" }} />
-        </View>
-
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
-          {[0, 1, 2, 3].map((item) => (
-            <View key={item} style={{ width: "48%", minHeight: 82, padding: 12, gap: 9, backgroundColor: colors.white, borderRadius: 16, borderWidth: 1, borderColor: "#E2E8F0" }}>
-              <Skeleton width="58%" height={10} borderRadius={4} />
-              <Skeleton width="76%" height={15} borderRadius={5} />
-              <Skeleton width="46%" height={10} borderRadius={4} />
-            </View>
-          ))}
-        </View>
-
-        <View style={{ gap: 10 }}>
+        {/* 2. Requirements & Scope Card Skeleton */}
+        <View style={{ backgroundColor: colors.white, borderRadius: 20, padding: 16, gap: 12, borderWidth: 1, borderColor: "#E2E8F0" }}>
           <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-            <Skeleton width={72} height={19} borderRadius={5} />
-            <Skeleton width={112} height={22} borderRadius={11} />
+            <Skeleton width={144} height={11} borderRadius={4} />
+            <Skeleton width={68} height={22} borderRadius={10} />
           </View>
-          <Skeleton width="100%" height={168} borderRadius={17} />
-          <View style={{ backgroundColor: colors.white, borderRadius: 16, borderWidth: 1, borderColor: "#E2E8F0", padding: 14, flexDirection: "row", gap: 11, alignItems: "center" }}>
-            <Skeleton width={36} height={36} borderRadius={12} />
-            <View style={{ flex: 1, gap: 7 }}>
-              <Skeleton width="45%" height={14} borderRadius={5} />
-              <Skeleton width="82%" height={11} borderRadius={4} />
+          <View style={{ backgroundColor: "#F8FBF9", borderRadius: 13, borderWidth: 1, borderColor: "#E1ECE4", overflow: "hidden" }}>
+            <View style={{ paddingHorizontal: 11, paddingVertical: 9, backgroundColor: "#EFF7F1", borderBottomWidth: 1, borderBottomColor: "#DCECE2" }}>
+              <Skeleton width={92} height={13} borderRadius={4} />
+            </View>
+            <View style={{ flexDirection: "row" }}>
+              <View style={{ flex: 1, paddingHorizontal: 11, paddingVertical: 9, gap: 6 }}>
+                <Skeleton width={42} height={9} borderRadius={3} />
+                <Skeleton width={74} height={22} borderRadius={7} />
+              </View>
+              <View style={{ width: 1, backgroundColor: "#E4EFE7" }} />
+              <View style={{ flex: 1, paddingHorizontal: 11, paddingVertical: 9, gap: 6 }}>
+                <Skeleton width={82} height={9} borderRadius={3} />
+                <Skeleton width={64} height={22} borderRadius={7} />
+              </View>
+            </View>
+            <View style={{ height: 1, backgroundColor: "#E4EFE7" }} />
+            <View style={{ paddingHorizontal: 11, paddingVertical: 9, gap: 6 }}>
+              <Skeleton width={104} height={9} borderRadius={3} />
+              <View style={{ flexDirection: "row", gap: 6 }}>
+                <Skeleton width={82} height={24} borderRadius={8} />
+                <Skeleton width={74} height={24} borderRadius={8} />
+              </View>
             </View>
           </View>
         </View>
 
-        <View style={{ backgroundColor: colors.white, borderRadius: 16, borderWidth: 1, borderColor: "#E2E8F0", padding: 15, gap: 12 }}>
-          <Skeleton width={126} height={17} borderRadius={5} />
-          <Skeleton width="96%" height={13} borderRadius={4} />
-          <Skeleton width="82%" height={13} borderRadius={4} />
-          <Skeleton width="63%" height={13} borderRadius={4} />
+        {/* 3. Job Overview Card Skeleton */}
+        <View style={{ backgroundColor: colors.white, borderRadius: 20, padding: 16, gap: 12, borderWidth: 1, borderColor: "#E2E8F0" }}>
+          <Skeleton width={92} height={11} borderRadius={4} />
+          <View style={{ gap: 6 }}>
+            <Skeleton width={74} height={13} borderRadius={4} />
+            <View style={{ backgroundColor: "#F8FBF9", borderRadius: 13, borderWidth: 1, borderColor: "#E1ECE4", overflow: "hidden" }}>
+              <View style={{ flexDirection: "row" }}>
+                <View style={{ flex: 1, paddingHorizontal: 11, paddingVertical: 9, gap: 5 }}>
+                  <Skeleton width={40} height={9} borderRadius={3} />
+                  <Skeleton width="72%" height={14} borderRadius={4} />
+                </View>
+                <View style={{ width: 1, backgroundColor: "#E4EFE7" }} />
+                <View style={{ flex: 1, paddingHorizontal: 11, paddingVertical: 9, gap: 5 }}>
+                  <Skeleton width={44} height={9} borderRadius={3} />
+                  <Skeleton width="78%" height={14} borderRadius={4} />
+                </View>
+              </View>
+              <View style={{ height: 1, backgroundColor: "#E4EFE7" }} />
+              <View style={{ paddingHorizontal: 11, paddingVertical: 9, gap: 6 }}>
+                <Skeleton width={78} height={9} borderRadius={3} />
+                <View style={{ flexDirection: "row", gap: 4 }}>
+                  {[0, 1, 2, 3, 4, 5, 6].map((d) => (
+                    <View key={d} style={{ flex: 1 }}>
+                      <Skeleton width="100%" height={26} borderRadius={7} />
+                    </View>
+                  ))}
+                </View>
+              </View>
+            </View>
+          </View>
+          <View style={{ backgroundColor: "#F8FBF9", borderRadius: 13, borderWidth: 1, borderColor: "#E1ECE4", paddingHorizontal: 12, paddingVertical: 10, gap: 7 }}>
+            <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
+              <Skeleton width={72} height={13} borderRadius={4} />
+              <Skeleton width={92} height={13} borderRadius={4} />
+            </View>
+            <Skeleton width="100%" height={5} borderRadius={3} />
+            <Skeleton width={98} height={11} borderRadius={4} />
+          </View>
+          <View style={{ backgroundColor: "#F8FBF9", borderRadius: 13, borderWidth: 1, borderColor: "#E1ECE4", flexDirection: "row" }}>
+            <View style={{ flex: 1, paddingHorizontal: 11, paddingVertical: 9, gap: 5 }}>
+              <Skeleton width={68} height={9} borderRadius={3} />
+              <Skeleton width="70%" height={14} borderRadius={4} />
+            </View>
+            <View style={{ width: 1, backgroundColor: "#E4EFE7" }} />
+            <View style={{ flex: 1, paddingHorizontal: 11, paddingVertical: 9, gap: 5 }}>
+              <Skeleton width={68} height={9} borderRadius={3} />
+              <Skeleton width="72%" height={14} borderRadius={4} />
+            </View>
+          </View>
+        </View>
+
+        {/* 4. Location Card Skeleton */}
+        <View style={{ backgroundColor: colors.white, borderRadius: 20, padding: 16, gap: 12, borderWidth: 1, borderColor: "#E2E8F0" }}>
+          <Skeleton width={64} height={11} borderRadius={4} />
+          <Skeleton width="100%" height={164} borderRadius={15} />
+          <View style={{ backgroundColor: "#F8FBF9", borderRadius: 13, borderWidth: 1, borderColor: "#E1ECE4", overflow: "hidden" }}>
+            <View style={{ flexDirection: "row" }}>
+              <View style={{ flex: 1, paddingHorizontal: 11, paddingVertical: 9, gap: 5 }}>
+                <Skeleton width={36} height={9} borderRadius={3} />
+                <Skeleton width="75%" height={14} borderRadius={4} />
+              </View>
+              <View style={{ width: 1, backgroundColor: "#E4EFE7" }} />
+              <View style={{ flex: 1, paddingHorizontal: 11, paddingVertical: 9, gap: 5 }}>
+                <Skeleton width={54} height={9} borderRadius={3} />
+                <Skeleton width="68%" height={14} borderRadius={4} />
+              </View>
+            </View>
+            <View style={{ height: 1, backgroundColor: "#E4EFE7" }} />
+            <View style={{ paddingHorizontal: 11, paddingVertical: 10 }}>
+              <Skeleton width="88%" height={12} borderRadius={4} />
+            </View>
+          </View>
         </View>
       </ScrollView>
-      <View style={{ paddingHorizontal: 14, paddingTop: 14, paddingBottom: 14 + bottomInset, backgroundColor: "#FFFFFF", borderTopWidth: 1, borderTopColor: "#E2E8F0", flexDirection: "row", gap: 10 }}>
-        <Skeleton width="52%" height={48} borderRadius={12} />
-        <Skeleton width="48%" height={48} borderRadius={12} />
+
+      <View style={{ paddingHorizontal: 14, paddingTop: 12, paddingBottom: Math.max(bottomInset, 16), backgroundColor: "#FFFFFF", borderTopWidth: 1, borderTopColor: "#E2E8F0" }}>
+        <Skeleton width="100%" height={48} borderRadius={12} />
       </View>
     </View>
   );

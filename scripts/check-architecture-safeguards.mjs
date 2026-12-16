@@ -69,6 +69,18 @@ assert(!mobilePkg.dependencies?.["@msg91comm/sendotp-react-native"], "Remove unu
 const appConfig = read("mobile/app.config.js");
 assert(!appConfig.includes("READ_EXTERNAL_STORAGE") && !appConfig.includes("WRITE_EXTERNAL_STORAGE"), "Remove deprecated Android external storage permissions from app.config.js");
 
+// 7. Applicant phone privacy & logout QueryClient cache isolation
+const jobsRoutesSrc = read("backend/src/modules/jobs/routes.ts");
+assert(
+  jobsRoutesSrc.includes("u.suspended=0 AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.user_id=i.owner_id AND b.target_id=i.worker_id) OR (b.user_id=i.worker_id AND b.target_id=i.owner_id)) THEN u.phone"),
+  "jobs/routes.ts must enforce suspended=0 and blocks check before exposing applicant phone",
+);
+const rootLayoutSrc = read("mobile/app/_layout.tsx");
+assert(
+  rootLayoutSrc.includes("lastUserIdRef.current && lastUserIdRef.current !== currentUserId"),
+  "mobile/app/_layout.tsx must clear QueryClient cache on logout as well as user switch",
+);
+
 if (failures.length) {
   console.error("Architecture safeguard failures:\n- " + failures.join("\n- "));
   process.exit(1);

@@ -99,6 +99,11 @@ describe("mobile query caching & SWR architecture", () => {
           invalidatedPrefixes.push(String(opts.queryKey[0]));
         } else if (opts.predicate) {
           const probes = [
+            ["jobs-nearby", "u1", "17.3850,78.4867", 5, "all", ""],
+            ["seeker-applications", "u1"],
+            ["provider-stats", "u1", "month"],
+            ["connection", "i1", "u1"],
+            ["notifications", "u1", "seeker", "work"],
             ["my-services", "u1"],
             ["service-dashboard-recent-split", "u1"],
             ["service-provider-stats", "u1"],

@@ -127,9 +127,18 @@ export const jobs = sqliteTable(
     extras: text("extras", { mode: "json" }).$type<string[]>().notNull().default([]),
     details: text("details").notNull(),
     status: text("status").notNull().default("PUBLISHED"),
+    schemaVersion: integer("schema_version").notNull().default(1),
+    catalogueVersion: integer("catalogue_version").notNull().default(1),
+    canonicalPayload: text("canonical_payload"),
+    moderationStatus: text("moderation_status").notNull().default("approved"),
+    teachingMode: text("teaching_mode"),
+    closeReason: text("close_reason"),
+    updatedAt: integer("updated_at"),
     archivedAt: integer("archived_at"),
     deletedAt: integer("deleted_at"),
     createdAt: integer("created_at").notNull(),
+    assignmentKey: text("assignment_key"),
+    demoStatus: text("demo_status"),
   },
   (t) => [index("jobs_discovery").on(t.status, t.categoryId, t.latitude)],
 );
@@ -219,6 +228,8 @@ export const interactions = sqliteTable(
     payPaiseSnapshot: integer("pay_paise_snapshot"),
     payUnitSnapshot: text("pay_unit_snapshot"),
     createdAt: integer("created_at").notNull(),
+    assignmentKey: text("assignment_key"),
+    demoStatus: text("demo_status"),
   },
   (t) => [
     uniqueIndex("application_unique").on(t.jobId, t.workerId).where(sql`${t.kind}='job' AND ${t.status} IN ('PENDING','ACCEPTED','IN_PROGRESS','COMPLETED')`),
@@ -247,6 +258,8 @@ export const notifications = sqliteTable(
     data: text("data"),
     read: integer("read").notNull().default(0),
     createdAt: integer("created_at").notNull(),
+    assignmentKey: text("assignment_key"),
+    demoStatus: text("demo_status"),
   },
   (t) => [index("notifications_user_idx").on(t.userId, t.read, t.createdAt)],
 );
@@ -313,6 +326,8 @@ export const reviews = sqliteTable(
     stars: integer("stars").notNull(),
     body: text("body").notNull(),
     createdAt: integer("created_at").notNull(),
+    assignmentKey: text("assignment_key"),
+    demoStatus: text("demo_status"),
   },
   (t) => [
     uniqueIndex("review_once").on(t.interactionId, t.authorId),
@@ -555,3 +570,127 @@ export const workerLocationPreferences = sqliteTable("worker_location_preference
   enabled: integer("enabled", { mode: "boolean" }).notNull().default(false),
   updatedAt: integer("updated_at").notNull(),
 }, (t) => [index("worker_location_geo").on(t.enabled,t.latitude,t.longitude,t.userId)]);
+
+export const jobRequirements = sqliteTable("job_requirements", {
+  id: text("id").primaryKey(),
+  jobId: text("job_id").notNull().references(() => jobs.id),
+  groupIndex: integer("group_index").notNull().default(0),
+  studentCount: integer("student_count").notNull().default(1),
+  classId: text("class_id"),
+  boardId: text("board_id"),
+  streamId: text("stream_id"),
+  courseId: text("course_id"),
+  branchId: text("branch_id"),
+  yearSemesterId: text("year_semester_id"),
+  examId: text("exam_id"),
+  subjectsJson: text("subjects_json").notNull().default("[]"),
+  topicsJson: text("topics_json").notNull().default("[]"),
+  mediumId: text("medium_id"),
+  levelId: text("level_id"),
+  notes: text("notes").notNull().default(""),
+}, (t) => [index("idx_job_requirements_job").on(t.jobId, t.groupIndex)]);
+
+export const jobAssignments = sqliteTable("job_assignments", {
+  id: text("id").primaryKey(),
+  jobId: text("job_id").notNull().references(() => jobs.id),
+  assignmentKey: text("assignment_key").notNull(),
+  title: text("title").notNull(),
+  subjectIdsJson: text("subject_ids_json").notNull().default("[]"),
+  groupIdsJson: text("group_ids_json").notNull().default("[]"),
+  requiredTutors: integer("required_tutors").notNull().default(1),
+  hiredTutors: integer("hired_tutors").notNull().default(0),
+  status: text("status").notNull().default("OPEN"),
+  createdAt: integer("created_at").notNull(),
+}, (t) => [uniqueIndex("idx_job_assignments_unique").on(t.jobId, t.assignmentKey)]);
+
+export const jobHires = sqliteTable("job_hires", {
+  id: text("id").primaryKey(),
+  jobId: text("job_id").notNull().references(() => jobs.id),
+  assignmentKey: text("assignment_key").notNull(),
+  interactionId: text("interaction_id").notNull().unique().references(() => interactions.id),
+  workerId: text("worker_id").notNull().references(() => users.id),
+  status: text("status").notNull().default("ACTIVE"),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+}, (t) => [index("idx_job_hires_job_assign").on(t.jobId, t.assignmentKey, t.status)]);
+
+export const jobDemos = sqliteTable("job_demos", {
+  id: text("id").primaryKey(),
+  jobId: text("job_id").notNull().references(() => jobs.id),
+  interactionId: text("interaction_id").notNull().unique().references(() => interactions.id),
+  ownerId: text("owner_id").notNull().references(() => users.id),
+  workerId: text("worker_id").notNull().references(() => users.id),
+  status: text("status").notNull().default("REQUESTED"),
+  feeMode: text("fee_mode").notNull().default("free"),
+  feePaise: integer("fee_paise").notNull().default(0),
+  scheduledAt: integer("scheduled_at"),
+  durationMinutes: integer("duration_minutes").notNull().default(45),
+  mode: text("mode").notNull().default("same_as_job"),
+  notes: text("notes").notNull().default(""),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+}, (t) => [index("idx_job_demos_job").on(t.jobId, t.status)]);
+
+export const jobRevisions = sqliteTable("job_revisions", {
+  id: text("id").primaryKey(),
+  jobId: text("job_id").notNull().references(() => jobs.id),
+  editorId: text("editor_id").notNull().references(() => users.id),
+  revisionNumber: integer("revision_number").notNull(),
+  changedSectionsJson: text("changed_sections_json").notNull().default("[]"),
+  isMaterial: integer("is_material", { mode: "boolean" }).notNull().default(false),
+  previousPayload: text("previous_payload").notNull(),
+  nextPayload: text("next_payload").notNull(),
+  createdAt: integer("created_at").notNull(),
+}, (t) => [uniqueIndex("idx_job_revisions_unique").on(t.jobId, t.revisionNumber)]);
+
+export const jobModeration = sqliteTable("job_moderation", {
+  id: text("id").primaryKey(),
+  jobId: text("job_id").notNull().references(() => jobs.id),
+  ownerId: text("owner_id").notNull().references(() => users.id),
+  status: text("status").notNull(),
+  reasonsJson: text("reasons_json").notNull().default("[]"),
+  flaggedFieldsJson: text("flagged_fields_json").notNull().default("[]"),
+  reviewerId: text("reviewer_id").references(() => users.id),
+  reviewerNotes: text("reviewer_notes").notNull().default(""),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+}, (t) => [index("idx_job_moderation_status").on(t.status, t.createdAt)]);
+
+export const jobIdempotency = sqliteTable("job_idempotency", {
+  ownerId: text("owner_id").notNull().references(() => users.id),
+  submissionKey: text("submission_key").notNull(),
+  payloadHash: text("payload_hash").notNull(),
+  jobId: text("job_id").notNull(),
+  responseJson: text("response_json").notNull(),
+  statusCode: integer("status_code").notNull().default(201),
+  createdAt: integer("created_at").notNull(),
+  expiresAt: integer("expires_at").notNull(),
+}, (t) => [
+  primaryKey({ columns: [t.ownerId, t.submissionKey] }),
+  index("idx_job_idempotency_expires").on(t.expiresAt),
+]);
+
+export const jobNotificationOutbox = sqliteTable("job_notification_outbox", {
+  id: text("id").primaryKey(),
+  jobId: text("job_id").notNull().references(() => jobs.id),
+  eventType: text("event_type").notNull(),
+  recipientUserId: text("recipient_user_id").notNull().references(() => users.id),
+  payloadJson: text("payload_json").notNull().default("{}"),
+  status: text("status").notNull().default("PENDING"),
+  createdAt: integer("created_at").notNull(),
+  processedAt: integer("processed_at"),
+  expiresAt: integer("expires_at").notNull(),
+}, (t) => [
+  index("idx_job_outbox_status").on(t.status, t.createdAt),
+  index("idx_job_outbox_expires").on(t.expiresAt),
+]);
+
+export const jobReports = sqliteTable("job_reports", {
+  id: text("id").primaryKey(),
+  jobId: text("job_id").notNull().references(() => jobs.id),
+  reporterId: text("reporter_id").notNull().references(() => users.id),
+  reason: text("reason").notNull(),
+  details: text("details").notNull().default(""),
+  status: text("status").notNull().default("OPEN"),
+  createdAt: integer("created_at").notNull(),
+}, (t) => [uniqueIndex("idx_job_reports_unique").on(t.jobId, t.reporterId)]);

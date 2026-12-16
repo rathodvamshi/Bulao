@@ -8,6 +8,8 @@ import { useAuth } from "../auth";
 import { JobApplicationsModal } from "./JobApplicationsModal";
 import { AppImage } from "./AppImage";
 import { formatJobTitle } from "../utils/jobTitle";
+import { formatCompensationLabel, formatDemoSummary } from "@bulao/domain";
+import { useLanguageStore } from "../i18n";
 
 function formatClockTime(value: string | null | undefined, fallback: Date) {
   const match = value?.trim().match(/^(\d{1,2})(?::(\d{2}))?(?:\s*([ap]m))?$/i);
@@ -37,9 +39,32 @@ interface JobCardProps {
   onViewDetails: (job: Job) => void;
   onViewApplications?: (job: Job) => void;
   onApply?: (job: Job) => Promise<void> | void;
+  statusBadge?: {
+    label: string;
+    tone: "accepted" | "in_progress" | "completion" | "pending" | "rejected" | "cancelled" | "completed";
+  };
+  hideDefaultButtons?: boolean;
+  footerSlot?: React.ReactNode;
+  highlighted?: boolean;
+  banner?: React.ReactNode;
+  thirdMetric?: {
+    label: string;
+    value: string;
+  };
 }
 
-export function JobCard({ job, onViewDetails, onViewApplications, onApply }: JobCardProps) {
+export function JobCard({
+  job,
+  onViewDetails,
+  onViewApplications,
+  onApply,
+  statusBadge,
+  hideDefaultButtons = false,
+  footerSlot,
+  highlighted = false,
+  banner,
+  thirdMetric,
+}: JobCardProps) {
   const { user, session } = useAuth();
   const [appsModalVisible, setAppsModalVisible] = useState(false);
   const [applyConfirmationVisible, setApplyConfirmationVisible] = useState(false);
@@ -57,8 +82,16 @@ export function JobCard({ job, onViewDetails, onViewApplications, onApply }: Job
   const hasApplied = Boolean(hasActiveApplication || (appliedLocally && !job.myApplication));
   const remainingWorkers = Math.max(0, job.remainingWorkers ?? (job.workers - (job.acceptedCount || 0)));
 
+  const language = useLanguageStore((s) => s.language);
   const payInRupees = job.payPaise / 100;
-  const payDisplay = `₹${payInRupees.toLocaleString("en-IN", { maximumFractionDigits: 2 })} / ${job.payUnit.toLowerCase()}`;
+  const payDisplay = job.v2?.compensation
+    ? formatCompensationLabel(job.v2.compensation, language)
+    : job.payPaise <= 100
+      ? "Negotiable"
+      : `₹${payInRupees.toLocaleString("en-IN", { maximumFractionDigits: 2 })} / ${job.payUnit.toLowerCase()}`;
+  const demoBadgeText = job.v2?.demo?.offered
+    ? formatDemoSummary(job.v2.demo, language)
+    : null;
 
   const startDate = new Date(job.startsAt * 1000);
   const dateDisplay = startDate.toLocaleDateString([], {
@@ -116,8 +149,21 @@ export function JobCard({ job, onViewDetails, onViewApplications, onApply }: Job
     }
   };
 
+  const statusBadgeColors = statusBadge
+    ? {
+        accepted: { bg: "#ECFDF5", text: "#047857" },
+        in_progress: { bg: "#EFF6FF", text: "#1D4ED8" },
+        completion: { bg: "#FEF3C7", text: "#B45309" },
+        pending: { bg: "#FEF3C7", text: "#B45309" },
+        rejected: { bg: "#FEF2F2", text: "#DC2626" },
+        cancelled: { bg: "#F1F5F9", text: "#64748B" },
+        completed: { bg: "#ECFDF5", text: "#047857" },
+      }[statusBadge.tone]
+    : null;
+
   return (
-    <View style={styles.card}>
+    <View style={[styles.card, highlighted && { borderColor: "#087653", borderWidth: 1.5 }]}>
+      {banner}
       <View style={styles.providerRow}>
         <Pressable
           style={styles.providerProfilePressable}
@@ -153,7 +199,22 @@ export function JobCard({ job, onViewDetails, onViewApplications, onApply }: Job
 
       <View style={styles.halfDivider} />
 
-      <Text style={styles.title} numberOfLines={2}>{formatJobTitle(job.title)}</Text>
+      <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
+        <Text style={[styles.title, { flex: 1 }]} numberOfLines={2}>{formatJobTitle(job.title)}</Text>
+        {statusBadge && statusBadgeColors ? (
+          <View style={{ backgroundColor: statusBadgeColors.bg, paddingHorizontal: 9, paddingVertical: 4, borderRadius: 8, flexShrink: 0 }}>
+            <Text style={{ color: statusBadgeColors.text, fontSize: 11, fontWeight: "700" }}>{statusBadge.label}</Text>
+          </View>
+        ) : null}
+      </View>
+
+      {demoBadgeText ? (
+        <View style={{ marginBottom: 6 }}>
+          <Text style={{ fontSize: 12.5, fontWeight: "600", color: "#15803D" }} numberOfLines={1}>
+            {demoBadgeText}
+          </Text>
+        </View>
+      ) : null}
 
       <View style={styles.locationRow}>
         <View style={styles.locationIcon}>
@@ -181,86 +242,96 @@ export function JobCard({ job, onViewDetails, onViewApplications, onApply }: Job
         </View>
         <View style={styles.infoDivider} />
         <View style={styles.infoCell}>
-          <Text style={styles.infoLabel} numberOfLines={1} adjustsFontSizeToFit>MEMBERS NEEDED</Text>
-          <View style={styles.memberValueRow}>
-            <Ionicons name="people-outline" size={15} color="#176B58" />
-            <Text style={styles.infoValue} numberOfLines={1} adjustsFontSizeToFit>
-              {remainingWorkers} {remainingWorkers === 1 ? "spot" : "spots"} left
-            </Text>
+          <Text style={styles.infoLabel} numberOfLines={1} adjustsFontSizeToFit>
+            {thirdMetric ? thirdMetric.label : "MEMBERS NEEDED"}
+          </Text>
+          {thirdMetric ? (
+            <Text style={styles.infoValue} numberOfLines={1}>{thirdMetric.value}</Text>
+          ) : (
+            <View style={styles.memberValueRow}>
+              <Ionicons name="people-outline" size={15} color="#176B58" />
+              <Text style={styles.infoValue} numberOfLines={1} adjustsFontSizeToFit>
+                {remainingWorkers} {remainingWorkers === 1 ? "spot" : "spots"} left
+              </Text>
+            </View>
+          )}
+        </View>
+      </View>
+
+      {!hideDefaultButtons ? (
+        <View style={styles.buttonRow}>
+          <View style={{ flex: 1 }}>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => onViewDetails(job)}
+              style={({ pressed }) => ({
+                opacity: pressed ? 0.7 : 1,
+              })}
+            >
+              <View style={styles.secondaryButton}>
+                <Text style={styles.secondaryButtonText} numberOfLines={1}>View job details</Text>
+                <Ionicons name="arrow-forward" size={15} color="#176B58" />
+              </View>
+            </Pressable>
+          </View>
+
+          <View style={{ flex: 1 }}>
+            <Pressable
+              accessibilityRole="button"
+              onPress={handlePrimaryPress}
+              disabled={!isOwner && (hasApplied || isApplying)}
+              style={({ pressed }) => ({
+                opacity: pressed && !hasApplied ? 0.7 : 1,
+              })}
+            >
+              <View
+                style={[
+                  styles.primaryButton,
+                  isOwner && styles.ownerButton,
+                  !isOwner && hasApplied && styles.appliedButton,
+                ]}
+              >
+                {isApplying ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <>
+                    <Ionicons
+                      name={
+                        isOwner
+                          ? "people-outline"
+                          : hasApplied
+                          ? "checkmark-circle"
+                          : "paper-plane-outline"
+                      }
+                      size={15}
+                      color={!isOwner && hasApplied ? colors.green : "#FFFFFF"}
+                      style={{ marginRight: 4 }}
+                    />
+                    <Text
+                      style={[
+                        styles.primaryButtonText,
+                        !isOwner && hasApplied && styles.appliedButtonText,
+                      ]}
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                    >
+                      {isOwner
+                        ? job.applicantCount && job.applicantCount > 0
+                          ? `Applications (${job.applicantCount})`
+                          : "View Applications"
+                        : hasApplied
+                        ? "Applied"
+                        : "Apply"}
+                    </Text>
+                  </>
+                )}
+              </View>
+            </Pressable>
           </View>
         </View>
-      </View>
+      ) : null}
 
-      <View style={styles.buttonRow}>
-        <View style={{ flex: 1 }}>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => onViewDetails(job)}
-            style={({ pressed }) => ({
-              opacity: pressed ? 0.7 : 1,
-            })}
-          >
-            <View style={styles.secondaryButton}>
-              <Text style={styles.secondaryButtonText} numberOfLines={1}>View job details</Text>
-              <Ionicons name="arrow-forward" size={15} color="#176B58" />
-            </View>
-          </Pressable>
-        </View>
-
-        <View style={{ flex: 1 }}>
-          <Pressable
-            accessibilityRole="button"
-            onPress={handlePrimaryPress}
-            disabled={!isOwner && (hasApplied || isApplying)}
-            style={({ pressed }) => ({
-              opacity: pressed && !hasApplied ? 0.7 : 1,
-            })}
-          >
-            <View
-              style={[
-                styles.primaryButton,
-                isOwner && styles.ownerButton,
-                !isOwner && hasApplied && styles.appliedButton,
-              ]}
-            >
-              {isApplying ? (
-                <ActivityIndicator size="small" color="#FFFFFF" />
-              ) : (
-                <>
-                  <Ionicons
-                    name={
-                      isOwner
-                        ? "people-outline"
-                        : hasApplied
-                        ? "checkmark-circle"
-                        : "paper-plane-outline"
-                    }
-                    size={15}
-                    color={!isOwner && hasApplied ? colors.green : "#FFFFFF"}
-                    style={{ marginRight: 4 }}
-                  />
-                  <Text
-                    style={[
-                      styles.primaryButtonText,
-                      !isOwner && hasApplied && styles.appliedButtonText,
-                    ]}
-                    numberOfLines={1}
-                    adjustsFontSizeToFit
-                  >
-                    {isOwner
-                      ? job.applicantCount && job.applicantCount > 0
-                        ? `Applications (${job.applicantCount})`
-                        : "View Applications"
-                      : hasApplied
-                      ? "Applied"
-                      : "Apply"}
-                  </Text>
-                </>
-              )}
-            </View>
-          </Pressable>
-        </View>
-      </View>
+      {footerSlot}
 
       <JobApplicationsModal
         visible={appsModalVisible}
