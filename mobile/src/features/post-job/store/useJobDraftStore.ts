@@ -30,6 +30,7 @@ import { secureStorage } from "../../../store/secureStorage";
 const DRAFT_KEY_PREFIX = "bulao_post_job_v2_draft_";
 const RECENT_KEY_PREFIX = "bulao_post_job_v2_recent_";
 let saveDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let draftOperationEpoch = 0;
 
 function generateSubmissionKey(): string {
   const rand = Math.random().toString(36).slice(2, 10);
@@ -170,6 +171,7 @@ export const useJobDraftStore = create<PostJobStoreState>((set, get) => ({
   setActiveUser: async (userId) => {
     const prevUserId = get().activeUserId;
     if (prevUserId === userId) return;
+    const opEpoch = ++draftOperationEpoch;
 
     if (saveDebounceTimer) {
       clearTimeout(saveDebounceTimer);
@@ -179,6 +181,7 @@ export const useJobDraftStore = create<PostJobStoreState>((set, get) => ({
     // Isolate drafts across user sessions
     if (prevUserId && get().hasUnsavedChanges && get().mode === "create") {
       await get().saveDraftNow();
+      if (opEpoch !== draftOperationEpoch) return;
     }
 
     set({
@@ -205,7 +208,7 @@ export const useJobDraftStore = create<PostJobStoreState>((set, get) => ({
     if (userId) {
       try {
         const recentRaw = await secureStorage.getItem(getRecentStorageKey(userId));
-        if (get().activeUserId !== userId) return;
+        if (get().activeUserId !== userId || opEpoch !== draftOperationEpoch) return;
         if (recentRaw) {
           const parsedRecent = JSON.parse(recentRaw);
           if (Array.isArray(parsedRecent)) {
@@ -218,7 +221,7 @@ export const useJobDraftStore = create<PostJobStoreState>((set, get) => ({
       } catch {
         // Ignore storage read issue
       }
-      if (get().activeUserId !== userId) return;
+      if (get().activeUserId !== userId || opEpoch !== draftOperationEpoch) return;
       await get().restoreSavedDraft(userId);
     }
   },
@@ -420,9 +423,10 @@ export const useJobDraftStore = create<PostJobStoreState>((set, get) => ({
 
   restoreSavedDraft: async (userId) => {
     if (!userId) return false;
+    const opEpoch = ++draftOperationEpoch;
     try {
       const raw = await secureStorage.getItem(getDraftStorageKey(userId));
-      if (get().activeUserId !== userId) return false;
+      if (get().activeUserId !== userId || opEpoch !== draftOperationEpoch) return false;
       if (!raw) return false;
       const parsed = JSON.parse(raw) as PersistedDraftEnvelope;
       if (parsed?.version !== 2 || !parsed.draft) return false;
@@ -455,6 +459,7 @@ export const useJobDraftStore = create<PostJobStoreState>((set, get) => ({
   },
 
   setSubcategory: (subcategoryId) => {
+    draftOperationEpoch += 1;
     const prevSelected = get().selectedSubcategoryId;
     const prevSub = get().draft.subcategoryId;
     const nextDraft = switchJobDraftCategory(get().draft, subcategoryId);
@@ -648,6 +653,7 @@ export const useJobDraftStore = create<PostJobStoreState>((set, get) => ({
   },
 
   setCustomText: (patch) => {
+    draftOperationEpoch += 1;
     set((s) => ({
       draft: normalizeJobDraftV2({ ...s.draft, ...patch }),
       hasUnsavedChanges: true,

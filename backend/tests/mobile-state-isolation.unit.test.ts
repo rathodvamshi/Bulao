@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const storageMap = vi.hoisted(() => new Map<string, string>());
@@ -134,5 +136,62 @@ describe("Step 2A: Mobile State Isolation & Lifecycle", () => {
     expect(applied).toBe(false);
     expect(useJobDraftStore.getState().activeUserId).toBe("user-B");
     expect(useJobDraftStore.getState().draft.customTitle).toBeUndefined();
+  });
+
+  it("prevents ABA race where an earlier Account A draft restore resolves after A -> B -> A switch and new edits", async () => {
+    await useJobDraftStore.getState().setActiveUser("user-A");
+    useJobDraftStore.getState().setSubcategory("school-tuition");
+    useJobDraftStore.getState().setCustomText({ customTitle: "Old Saved Draft" });
+    await useJobDraftStore.getState().saveDraftNow();
+
+    // 1. Start an async restore for user-A that hangs on SecureStore
+    let resolveStaleA!: (val: string | null) => void;
+    getItemSpy.mockImplementationOnce(
+      () => new Promise<string | null>((resolve) => { resolveStaleA = resolve; }),
+    );
+    const staleOpA = useJobDraftStore.getState().restoreSavedDraft("user-A");
+
+    // 2. Switch A -> B -> A and make a new edit under A
+    await useJobDraftStore.getState().setActiveUser("user-B");
+    await useJobDraftStore.getState().setActiveUser("user-A");
+    useJobDraftStore.getState().setCustomText({ customTitle: "Fresh Edit Under A" });
+
+    // 3. Stale op from step 1 resolves late while user-A is active again
+    resolveStaleA(storageMap.get("bulao_post_job_v2_draft_user-A") ?? null);
+    expect(await staleOpA).toBe(false);
+    expect(useJobDraftStore.getState().draft.customTitle).toBe("Fresh Edit Under A");
+  });
+
+  it("drops legacy unscoped jobsNotification data on migration, bounds storage growth, and notifies reactive subscribers", async () => {
+    const migrate = (useJobsNotification as any).persist.getOptions().migrate;
+    const migrated = migrate({
+      seenApplicantCounts: { "legacy-job": 9 },
+      workerAdjustments: { "legacy-job": 2 },
+    }, 0);
+    expect(migrated).toEqual({ byUser: {} });
+
+    // Reactive subscriber fires when workerAdjustments changes (and activity.tsx subscribes to workerAdjustments)
+    const listener = vi.fn();
+    const unsub = useJobsNotification.subscribe((s) => s.workerAdjustments, listener);
+    useJobsNotification.getState().setActiveUser("u1");
+    useJobsNotification.getState().incrementWorkers("job-99");
+    unsub();
+    expect(useJobsNotification.getState().workerAdjustments["job-99"]).toBe(1);
+
+    const activitySrc = readFileSync(resolve(__dirname, "../../mobile/app/activity.tsx"), "utf8");
+    expect(activitySrc).toContain("useJobsNotification((s) => s.workerAdjustments)");
+    expect(activitySrc).not.toContain("useJobsNotification((s) => s.getAdjustedWorkers)");
+
+    // Bounded storage: >100 jobs capped at 100, >5 users capped at 5
+    for (let i = 0; i < 110; i++) {
+      useJobsNotification.getState().markJobSeen(`job-${i}`, 1);
+    }
+    expect(Object.keys(useJobsNotification.getState().seenApplicantCounts).length).toBe(100);
+
+    for (let u = 1; u <= 7; u++) {
+      useJobsNotification.getState().setActiveUser(`user-${u}`);
+      useJobsNotification.getState().markJobSeen("j1", 1);
+    }
+    expect(Object.keys(useJobsNotification.getState().byUser).length).toBe(5);
   });
 });

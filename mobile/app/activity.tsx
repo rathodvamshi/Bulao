@@ -405,7 +405,12 @@ export default function ActivityScreen() {
     });
   }, [completionInteractionId, feedbackInteractionQuery.data]);
 
-  const getAdjustedWorkers = useJobsNotification((s) => s.getAdjustedWorkers);
+  const workerAdjustments = useJobsNotification((s) => s.workerAdjustments);
+  const getAdjustedWorkers = useCallback(
+    (jobId: string, baseWorkers: number = 1) =>
+      Math.max(1, (baseWorkers || 1) + (workerAdjustments[jobId] || 0)),
+    [workerAdjustments],
+  );
 
   const showToast = useCallback(
     (msg: string) => {

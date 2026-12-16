@@ -17,6 +17,34 @@ const EMPTY_USER_STATE: UserNotificationState = {
   workerAdjustments: {},
 };
 
+const MAX_JOBS_PER_USER = 100;
+const MAX_PERSISTED_USERS = 5;
+
+function capRecord(rec: Record<string, number>, max: number): Record<string, number> {
+  const keys = Object.keys(rec);
+  if (keys.length <= max) return rec;
+  const trimmed: Record<string, number> = {};
+  for (const k of keys.slice(keys.length - max)) {
+    trimmed[k] = rec[k]!;
+  }
+  return trimmed;
+}
+
+function capByUser(
+  byUser: Record<string, UserNotificationState>,
+  activeUserId: string,
+  nextState: UserNotificationState,
+): Record<string, UserNotificationState> {
+  const next: Record<string, UserNotificationState> = { ...byUser, [activeUserId]: nextState };
+  const userIds = Object.keys(next);
+  if (userIds.length <= MAX_PERSISTED_USERS) return next;
+  const trimmed: Record<string, UserNotificationState> = {};
+  for (const id of userIds.slice(userIds.length - MAX_PERSISTED_USERS)) {
+    trimmed[id] = next[id]!;
+  }
+  return trimmed;
+}
+
 interface JobsNotificationState {
   activeUserId: string | null;
   seenApplicantCounts: Record<string, number>; // jobId -> applicantCount when last seen
@@ -50,23 +78,20 @@ export const useJobsNotification = create<JobsNotificationState>()(
         });
       },
 
-      markJobSeen: (jobId: string, currentApplicantCount: number) => {
+      markJobSeen: (jobId, currentApplicantCount) => {
         const state = get();
         const prev = state.seenApplicantCounts[jobId] || 0;
         const next = Math.max(prev, currentApplicantCount);
         if (next === prev) return;
-        const nextCounts = { ...state.seenApplicantCounts, [jobId]: next };
+        const nextCounts = capRecord({ ...state.seenApplicantCounts, [jobId]: next }, MAX_JOBS_PER_USER);
         set({
           seenApplicantCounts: nextCounts,
           ...(state.activeUserId
             ? {
-                byUser: {
-                  ...state.byUser,
-                  [state.activeUserId]: {
-                    seenApplicantCounts: nextCounts,
-                    workerAdjustments: state.workerAdjustments,
-                  },
-                },
+                byUser: capByUser(state.byUser, state.activeUserId, {
+                  seenApplicantCounts: nextCounts,
+                  workerAdjustments: state.workerAdjustments,
+                }),
               }
             : {}),
         });
@@ -85,23 +110,21 @@ export const useJobsNotification = create<JobsNotificationState>()(
           }
         });
         if (!changed) return;
+        const cappedCounts = capRecord(nextCounts, MAX_JOBS_PER_USER);
         set({
-          seenApplicantCounts: nextCounts,
+          seenApplicantCounts: cappedCounts,
           ...(state.activeUserId
             ? {
-                byUser: {
-                  ...state.byUser,
-                  [state.activeUserId]: {
-                    seenApplicantCounts: nextCounts,
-                    workerAdjustments: state.workerAdjustments,
-                  },
-                },
+                byUser: capByUser(state.byUser, state.activeUserId, {
+                  seenApplicantCounts: cappedCounts,
+                  workerAdjustments: state.workerAdjustments,
+                }),
               }
             : {}),
         });
       },
 
-      isJobUnseen: (jobId: string, currentApplicantCount: number) => {
+      isJobUnseen: (jobId, currentApplicantCount) => {
         if (!currentApplicantCount || currentApplicantCount <= 0) return false;
         const seenCount = get().seenApplicantCounts[jobId] || 0;
         return currentApplicantCount > seenCount;
@@ -118,30 +141,30 @@ export const useJobsNotification = create<JobsNotificationState>()(
         });
       },
 
-      getAdjustedWorkers: (jobId: string, baseWorkers: number = 1) => {
+      getAdjustedWorkers: (jobId, baseWorkers = 1) => {
         const added = get().workerAdjustments[jobId] || 0;
         return Math.max(1, (baseWorkers || 1) + added);
       },
 
-      incrementWorkers: (jobId: string) => {
+      incrementWorkers: (jobId) => {
         const state = get();
         const currentAdded = state.workerAdjustments[jobId] || 0;
         const nextAdded = currentAdded + 1;
-        const nextAdjustments = {
-          ...state.workerAdjustments,
-          [jobId]: nextAdded,
-        };
+        const nextAdjustments = capRecord(
+          {
+            ...state.workerAdjustments,
+            [jobId]: nextAdded,
+          },
+          MAX_JOBS_PER_USER,
+        );
         set({
           workerAdjustments: nextAdjustments,
           ...(state.activeUserId
             ? {
-                byUser: {
-                  ...state.byUser,
-                  [state.activeUserId]: {
-                    seenApplicantCounts: state.seenApplicantCounts,
-                    workerAdjustments: nextAdjustments,
-                  },
-                },
+                byUser: capByUser(state.byUser, state.activeUserId, {
+                  seenApplicantCounts: state.seenApplicantCounts,
+                  workerAdjustments: nextAdjustments,
+                }),
               }
             : {}),
         });
@@ -150,8 +173,15 @@ export const useJobsNotification = create<JobsNotificationState>()(
     }),
     {
       name: "bulao-jobs-notification-store",
+      version: 2,
       storage: createJSONStorage(() => secureStorage),
-      // Persist only account-scoped entries so active memory never leaks across accounts on restart.
+      // Drop legacy v0/v1 unscoped top-level data so it can never leak into another account.
+      migrate: (persistedState: any) => ({
+        byUser:
+          persistedState && typeof persistedState === "object" && persistedState.byUser && typeof persistedState.byUser === "object"
+            ? persistedState.byUser
+            : {},
+      }),
       partialize: (state) => ({ byUser: state.byUser }),
     }
   )
