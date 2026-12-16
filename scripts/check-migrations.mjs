@@ -17,7 +17,7 @@ if (files.length === 0) {
 }
 
 const PRE_0027_STAGING_BASELINE = fs.readFileSync(
-  path.join(migrationsDir, "baseline_pre_0027.sql"),
+  path.join(root, "backend/scripts/baseline_pre_0027.sql"),
   "utf8",
 );
 

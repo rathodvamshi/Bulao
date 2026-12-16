@@ -10,7 +10,7 @@ This verifies all 44 migrations (`0000`–`0039`) apply cleanly and confirms all
 ## 2. Historical Baseline Note (`0000`–`0026` → `0027`)
 In staging D1, `interactions` received 5 lifecycle columns (`cancelled_by`, `cancellation_reason`, `cancelled_at`, `accepted_at`, `rejected_at`) prior to `0027_permanent_job_history_and_snapshots.sql`.
 - **Never mutate or reorder applied migrations (`0000`–`0038`)**.
-- When provisioning a **brand-new empty D1 database**, check `wrangler d1 migrations list DB --remote --env <env>` first; if `0027` has not been applied and `interactions` lacks those 5 columns, apply [baseline_pre_0027.sql](file:///c:/Users/vamsh/OneDrive/Documents/ChatGPT/New%20project/backend/migrations/baseline_pre_0027.sql) before running `0027`–`0039`.
+- When provisioning a **brand-new empty D1 database**, check `wrangler d1 migrations list DB --remote --env <env>` first; if `0027` has not been applied and `interactions` lacks those 5 columns, apply [baseline_pre_0027.sql](file:///c:/Users/vamsh/OneDrive/Documents/ChatGPT/New%20project/backend/scripts/baseline_pre_0027.sql) before running `0027`–`0039`.
 
 ## 3. Existing Staging / Production Upgrades
 1. Inspect pending migrations:
