@@ -26,15 +26,10 @@ import { refreshSession } from "../src/auth/authService";
 const client = new QueryClient({
   defaultOptions: {
     queries: {
-      // A backend 5xx usually signals a server/schema problem; replaying the same
-      // request immediately only creates duplicate failures. Keep one retry for
-      // network and rate-limit errors, where another attempt can help.
-      retry: (failureCount, error) => {
-        const status = (error as { status?: number }).status;
-        if (status !== undefined && status >= 400 && status !== 408 && status !== 429) return false;
-        if (status !== undefined && status >= 500) return false;
-        return failureCount < 1;
-      },
+      // Retry ownership lives exclusively in mobile/src/api/client.ts (bounded GET retries
+      // with Retry-After and jittered backoff). Disabling React Query retries prevents
+      // retry multiplication across layers.
+      retry: false,
       // Keep recently visited screens warm across tab/route switches so returning
       // never replays loading skeletons; stale entries refresh quietly in background.
       staleTime: 2 * 60_000,

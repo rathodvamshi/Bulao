@@ -60,3 +60,10 @@ The authorized database-free validation is complete: 77 tests passed, 0 failed, 
   - **Auth Epoch Coverage**: Verified `authEpochRef` in `AuthContext.tsx`, token-match guard in `mobile/app/_layout.tsx`, and `token === getAuthToken?.()` 401 guard in `mobile/src/api/client.ts`.
   - **Persisted State Retention**: Added `version: 2` migration in `mobile/src/store/jobsNotification.ts` dropping unscoped legacy keys and capping retention (`MAX_JOBS_PER_USER = 100`, `MAX_PERSISTED_USERS = 5`).
 - **Verified**: `pnpm typecheck`, `pnpm safeguards:check`, and `pnpm --filter @bulao/backend test` (27 files / 248 tests, including 6 tests in `backend/tests/mobile-state-isolation.unit.test.ts`).
+
+## Step 2B — API Client & Network Request Optimization — 2026-12-16
+- **Fixed / Optimized**:
+  - `mobile/src/api/network.ts`: Forwarded external `AbortSignal` into `fetchWithTimeout`, separated `RequestTimeoutError` from `RequestAbortedError`, and ensured timer + listener cleanup in `finally`.
+  - `mobile/src/api/client.ts`: Scoped GET deduplication keys by `base` URL, `token`, `path`, and custom headers; added identity-checked in-flight cleanup; added reference-counted consumer cancellation so one consumer aborting does not cancel other active consumers; centralized bounded GET retry policy (`DEFAULT_GET_RETRIES = 1`, `MAX_GET_RETRIES = 2`, honoring `Retry-After` headers and jittered backoff, zero retries for mutations/permanent errors/cancellations); added single-flight 401 logout guard (`lastHandledExpiredToken`); normalized `__DEV__` network diagnostics (stripping query values/IDs, tracking `actualAttempts`, `retriedRequests`, `cancelledRequests`, `timeoutRequests`, `currentInFlight`, `peakInFlight`).
+  - `mobile/app/_layout.tsx`, `mobile/src/components/service/CreateServiceWizard.tsx`, `mobile/app/service-profile.tsx`: Removed duplicate/competing React Query `retry` overrides so `client.ts` is the single authoritative retry owner.
+- **Verified**: `pnpm typecheck`, `pnpm safeguards:check`, and `pnpm --filter @bulao/backend test` (28 files / 258 tests, including 10 new behavioral tests in `backend/tests/api-client-networking.unit.test.ts`).

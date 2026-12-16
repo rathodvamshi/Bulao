@@ -163,7 +163,6 @@ export function CreateServiceWizard() {
     },
     staleTime: CACHE_TIERS.static.staleTime,
     gcTime: CACHE_TIERS.static.gcTime,
-    retry: 2,
   });
 
   const editQuery = useQuery({

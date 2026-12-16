@@ -1,5 +1,10 @@
 import { apiBaseUrl } from "./config";
-import { fetchWithTimeout } from "./network";
+import { fetchWithTimeout, RequestAbortedError, RequestTimeoutError } from "./network";
+
+const DEFAULT_TIMEOUT_MS = 20_000;
+const DEFAULT_GET_RETRIES = 1;
+const MAX_GET_RETRIES = 2;
+const MAX_RETRY_DELAY_MS = 5_000;
 
 export class ApiError extends Error {
   constructor(
@@ -11,38 +16,94 @@ export class ApiError extends Error {
   ) {
     super(message);
   }
+
+  get isTimeout(): boolean {
+    return this.code === "REQUEST_TIMEOUT";
+  }
+
+  get isCancelled(): boolean {
+    return this.code === "REQUEST_CANCELLED";
+  }
+
+  get isNetworkError(): boolean {
+    return this.code === "NETWORK_ERROR";
+  }
 }
+
+export type ApiRequestOptions = {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  retries?: number;
+  headers?: Record<string, string>;
+};
 
 // Global auth context getter - will be set by AuthProvider
 let getAuthToken: (() => string | null) | null = null;
 let handleAuthExpired: (() => void) | null = null;
+let lastHandledExpiredToken: string | null = null;
 
 export function setAuthTokenGetter(getter: () => string | null) {
   getAuthToken = getter;
+  lastHandledExpiredToken = null;
 }
 
 export function setAuthExpiredHandler(handler: () => void) {
   handleAuthExpired = handler;
+  lastHandledExpiredToken = null;
 }
 
+type InFlightEntry = {
+  promise: Promise<unknown>;
+  controller: AbortController;
+  consumers: Set<symbol>;
+};
+
 // In-flight deduplication map for concurrent GET requests
-const inFlightGets = new Map<string, Promise<any>>();
+const inFlightGets = new Map<string, InFlightEntry>();
+
+export function getInFlightRequestCount(): number {
+  return inFlightGets.size;
+}
 
 export type NetworkDiagnosticEntry = {
   method: string;
   path: string;
   status: number;
+  category: "2xx" | "4xx" | "5xx" | "network" | "timeout" | "cancelled";
   durationMs: number;
   responseBytes: number;
   deduped: boolean;
+  retried: boolean;
   timestamp: number;
 };
 
 const devNetworkLog: NetworkDiagnosticEntry[] = [];
+let currentInFlightAttempts = 0;
+let peakInFlightAttempts = 0;
+
+function normalizeDiagnosticPath(path: string): string {
+  const [pathname = "", query] = path.split("?");
+  const normalizedPath = pathname
+    .replace(/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?=\/|$)/gi, "/:id")
+    .replace(/\/\d+(?=\/|$)/g, "/:id");
+  if (!query) return normalizedPath;
+  const paramKeys = Array.from(
+    new Set(
+      query
+        .split("&")
+        .map((pair) => pair.split("=")[0]?.trim())
+        .filter(Boolean),
+    ),
+  ).sort();
+  return paramKeys.length > 0 ? `${normalizedPath}?${paramKeys.join("&")}` : normalizedPath;
+}
 
 function recordDevNetworkMetric(entry: NetworkDiagnosticEntry) {
   if (typeof __DEV__ !== "undefined" && __DEV__) {
-    devNetworkLog.push(entry);
+    devNetworkLog.push({
+      ...entry,
+      path: normalizeDiagnosticPath(entry.path),
+    });
     if (devNetworkLog.length > 250) devNetworkLog.shift();
   }
 }
@@ -51,37 +112,155 @@ export function getNetworkDiagnosticsSummary() {
   if (typeof __DEV__ === "undefined" || !__DEV__) {
     return null;
   }
-  const byEndpoint: Record<string, { count: number; deduped: number; failures: number; totalMs: number; totalBytes: number }> = {};
+  const byEndpoint: Record<
+    string,
+    { count: number; attempts: number; deduped: number; retries: number; failures: number; totalMs: number; totalBytes: number }
+  > = {};
+  const statusCategories: Record<NetworkDiagnosticEntry["category"], number> = {
+    "2xx": 0,
+    "4xx": 0,
+    "5xx": 0,
+    network: 0,
+    timeout: 0,
+    cancelled: 0,
+  };
+
+  let actualAttempts = 0;
+  let dedupedRequests = 0;
+  let retriedRequests = 0;
+  let cancelledRequests = 0;
+  let timeoutRequests = 0;
+  let failedRequests = 0;
+
   for (const item of devNetworkLog) {
-    const key = `${item.method} ${item.path.split("?")[0]}`;
-    const bucket = (byEndpoint[key] ??= { count: 0, deduped: 0, failures: 0, totalMs: 0, totalBytes: 0 });
+    const key = `${item.method} ${item.path}`;
+    const bucket = (byEndpoint[key] ??= {
+      count: 0,
+      attempts: 0,
+      deduped: 0,
+      retries: 0,
+      failures: 0,
+      totalMs: 0,
+      totalBytes: 0,
+    });
     bucket.count += 1;
-    if (item.deduped) bucket.deduped += 1;
-    if (item.status >= 400 || item.status === 0) bucket.failures += 1;
+    if (item.deduped) {
+      bucket.deduped += 1;
+      dedupedRequests += 1;
+    } else {
+      bucket.attempts += 1;
+      actualAttempts += 1;
+    }
+    if (item.retried) {
+      bucket.retries += 1;
+      retriedRequests += 1;
+    }
+    if (item.category === "cancelled") cancelledRequests += 1;
+    if (item.category === "timeout") timeoutRequests += 1;
+    statusCategories[item.category] += 1;
+
+    if (item.category !== "2xx" && !item.deduped) {
+      bucket.failures += 1;
+      failedRequests += 1;
+    }
     bucket.totalMs += item.durationMs;
     bucket.totalBytes += item.responseBytes;
   }
+
   return {
-    totalRequests: devNetworkLog.length,
-    dedupedRequests: devNetworkLog.filter((e) => e.deduped).length,
-    failedRequests: devNetworkLog.filter((e) => e.status >= 400 || e.status === 0).length,
+    totalRequests: devNetworkLog.filter((e) => !e.retried).length,
+    actualAttempts,
+    dedupedRequests,
+    retriedRequests,
+    cancelledRequests,
+    timeoutRequests,
+    failedRequests,
+    currentInFlight: currentInFlightAttempts,
+    peakInFlight: peakInFlightAttempts,
+    statusCategories,
     byEndpoint,
   };
 }
 
 export function resetNetworkDiagnostics() {
   devNetworkLog.length = 0;
+  currentInFlightAttempts = 0;
+  peakInFlightAttempts = 0;
 }
 
-async function executeApi<T>(
+function parseRetryAfterSeconds(headerValue: string | null): number | undefined {
+  if (!headerValue) return undefined;
+  const trimmed = headerValue.trim();
+  const numeric = Number(trimmed);
+  if (Number.isFinite(numeric) && numeric >= 0) {
+    return numeric;
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (Number.isFinite(parsedDate)) {
+    return Math.max(0, Math.ceil((parsedDate - Date.now()) / 1000));
+  }
+  return undefined;
+}
+
+function isRetryableGetFailure(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  if (error.isCancelled) return false;
+  if (error.isNetworkError || error.isTimeout) return true;
+  if (error.status === 408 || error.status === 429) return true;
+  if (error.status === 502 || error.status === 503 || error.status === 504) return true;
+  if (error.code === "SERVICE_UNAVAILABLE" && (error.status === undefined || error.status >= 502)) {
+    return true;
+  }
+  return false;
+}
+
+function computeRetryDelayMs(error: ApiError, attempt: number): number {
+  if (typeof error.retryAfter === "number" && Number.isFinite(error.retryAfter) && error.retryAfter > 0) {
+    return Math.min(error.retryAfter * 1000, MAX_RETRY_DELAY_MS);
+  }
+  const baseDelay = Math.min(1_000, 200 * 2 ** attempt);
+  const jitter = Math.floor(Math.random() * 100);
+  return baseDelay + jitter;
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new ApiError("Request was cancelled.", "REQUEST_CANCELLED"));
+  }
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new ApiError("Request was cancelled.", "REQUEST_CANCELLED"));
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+async function executeSingleAttempt<T>(
   base: string,
   path: string,
   body: unknown,
   reqMethod: string,
   token: string | null,
+  options: ApiRequestOptions | undefined,
+  retried: boolean,
 ): Promise<T> {
   const startedAt = Date.now();
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   let response: Response;
+
+  currentInFlightAttempts += 1;
+  if (currentInFlightAttempts > peakInFlightAttempts) {
+    peakInFlightAttempts = currentInFlightAttempts;
+  }
+
   try {
     response = await fetchWithTimeout(
       `${base}${path}`,
@@ -89,30 +268,71 @@ async function executeApi<T>(
         method: reqMethod,
         headers: {
           "Content-Type": "application/json",
+          ...(options?.headers ?? {}),
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: body ? JSON.stringify(body) : undefined,
         cache: "no-store",
         redirect: "error",
       },
-      20000,
+      timeoutMs,
+      options?.signal,
     );
   } catch (error) {
+    currentInFlightAttempts = Math.max(0, currentInFlightAttempts - 1);
+    if (error instanceof RequestAbortedError) {
+      recordDevNetworkMetric({
+        method: reqMethod,
+        path,
+        status: 0,
+        category: "cancelled",
+        durationMs: Date.now() - startedAt,
+        responseBytes: 0,
+        deduped: false,
+        retried,
+        timestamp: startedAt,
+      });
+      throw new ApiError("Request was cancelled.", "REQUEST_CANCELLED");
+    }
+    if (error instanceof RequestTimeoutError) {
+      recordDevNetworkMetric({
+        method: reqMethod,
+        path,
+        status: 408,
+        category: "timeout",
+        durationMs: Date.now() - startedAt,
+        responseBytes: 0,
+        deduped: false,
+        retried,
+        timestamp: startedAt,
+      });
+      throw new ApiError(
+        "The request took too long. Please check your connection and try again.",
+        "REQUEST_TIMEOUT",
+        undefined,
+        undefined,
+        408,
+      );
+    }
     recordDevNetworkMetric({
       method: reqMethod,
       path,
       status: 0,
+      category: "network",
       durationMs: Date.now() - startedAt,
       responseBytes: 0,
       deduped: false,
+      retried,
       timestamp: startedAt,
     });
     console.error(`[API Network Error] ${reqMethod} ${path}:`, error);
     throw new ApiError("Check your connection and try again.", "NETWORK_ERROR");
   }
 
+  currentInFlightAttempts = Math.max(0, currentInFlightAttempts - 1);
+
   let rawText = "";
-  let result;
+  let result: any;
   try {
     if (typeof response.text === "function") {
       rawText = await response.text();
@@ -122,56 +342,71 @@ async function executeApi<T>(
       rawText = JSON.stringify(result);
     }
   } catch {
+    const category = response.status >= 500 ? "5xx" : response.status >= 400 ? "4xx" : "5xx";
     recordDevNetworkMetric({
       method: reqMethod,
       path,
       status: response.status,
+      category,
       durationMs: Date.now() - startedAt,
       responseBytes: rawText.length,
       deduped: false,
+      retried,
       timestamp: startedAt,
     });
     console.error(`[API Invalid JSON] ${reqMethod} ${path} ${response.status}`);
+    const retryAfter = parseRetryAfterSeconds(response.headers?.get?.("Retry-After") ?? null);
     throw new ApiError(
       "The service is temporarily unavailable. Please try again.",
       "SERVICE_UNAVAILABLE",
+      retryAfter,
+      undefined,
+      response.status,
     );
   }
 
+  const category = response.status >= 500 ? "5xx" : response.status >= 400 ? "4xx" : "2xx";
   recordDevNetworkMetric({
     method: reqMethod,
     path,
     status: response.status,
+    category,
     durationMs: Date.now() - startedAt,
     responseBytes: rawText.length,
     deduped: false,
+    retried,
     timestamp: startedAt,
   });
 
   if (!response.ok || !result.success) {
-    const requestId = result?.requestId ?? response.headers.get("X-Request-Id") ?? undefined;
+    const requestId = result?.requestId ?? response.headers?.get?.("X-Request-Id") ?? undefined;
+    const retryAfter =
+      result?.error?.retryAfter ??
+      parseRetryAfterSeconds(response.headers?.get?.("Retry-After") ?? null);
     console.warn(
       `[API Error ${response.status}] ${reqMethod} ${path}${requestId ? ` [request ${requestId}]` : ""}:`,
       result?.error?.message ?? "Failed",
     );
 
-    // Handle 401 - session expired
+    // Handle 401 - session expired (single-flight per expired token)
     // IMPORTANT: Only trigger logout if this is NOT an auth verification endpoint
     if (
       response.status === 401 &&
       token &&
       token === getAuthToken?.() &&
+      token !== lastHandledExpiredToken &&
       handleAuthExpired &&
       !path.includes("/auth/verify") &&
       !path.includes("/auth/logout")
     ) {
+      lastHandledExpiredToken = token;
       console.log("[API Auth Expired] Triggering logout handler");
       handleAuthExpired();
     }
     throw new ApiError(
-      result.error?.message ?? "Something went wrong. Please try again.",
-      result.error?.code ?? "UNKNOWN",
-      result.error?.retryAfter,
+      result?.error?.message ?? "Something went wrong. Please try again.",
+      result?.error?.code ?? "UNKNOWN",
+      retryAfter,
       requestId,
       response.status,
     );
@@ -181,37 +416,158 @@ async function executeApi<T>(
   return result.data as T;
 }
 
+async function executeApi<T>(
+  base: string,
+  path: string,
+  body: unknown,
+  reqMethod: string,
+  token: string | null,
+  options?: ApiRequestOptions,
+): Promise<T> {
+  const maxRetries =
+    reqMethod === "GET"
+      ? Math.max(0, Math.min(options?.retries ?? DEFAULT_GET_RETRIES, MAX_GET_RETRIES))
+      : 0;
+
+  let attempt = 0;
+  while (true) {
+    try {
+      return await executeSingleAttempt<T>(base, path, body, reqMethod, token, options, attempt > 0);
+    } catch (error) {
+      if (attempt >= maxRetries || !isRetryableGetFailure(error)) {
+        throw error;
+      }
+      const delayMs = computeRetryDelayMs(error as ApiError, attempt);
+      attempt += 1;
+      await sleepWithSignal(delayMs, options?.signal);
+    }
+  }
+}
+
+function buildGetDedupeKey(
+  base: string,
+  path: string,
+  token: string | null,
+  headers?: Record<string, string>,
+): string {
+  const headerPart = headers
+    ? Object.keys(headers)
+        .sort()
+        .map((k) => `${k.toLowerCase()}=${headers[k]}`)
+        .join("&")
+    : "";
+  return `${base}:${token || "anon"}:${path}${headerPart ? `:${headerPart}` : ""}`;
+}
+
+function attachConsumerToInFlight<T>(
+  dedupeKey: string,
+  entry: InFlightEntry,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(new ApiError("Request was cancelled.", "REQUEST_CANCELLED"));
+  }
+
+  const consumerId = Symbol("api-consumer");
+  entry.consumers.add(consumerId);
+
+  if (!signal) {
+    return (entry.promise as Promise<T>).finally(() => {
+      entry.consumers.delete(consumerId);
+    });
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      entry.consumers.delete(consumerId);
+      if (entry.consumers.size === 0) {
+        if (inFlightGets.get(dedupeKey) === entry) {
+          inFlightGets.delete(dedupeKey);
+        }
+        entry.controller.abort();
+      }
+      reject(new ApiError("Request was cancelled.", "REQUEST_CANCELLED"));
+    };
+
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    (entry.promise as Promise<T>).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        entry.consumers.delete(consumerId);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        entry.consumers.delete(consumerId);
+        reject(err);
+      },
+    );
+  });
+}
+
 export async function api<T>(
   path: string,
   body?: unknown,
   method?: string,
   tokenOverride?: string | null,
+  options?: ApiRequestOptions,
 ): Promise<T> {
+  if (options?.signal?.aborted) {
+    throw new ApiError("Request was cancelled.", "REQUEST_CANCELLED");
+  }
+
   const base = apiBaseUrl();
   const token = tokenOverride !== undefined ? tokenOverride : (getAuthToken?.() || null);
   const reqMethod = method ?? (body ? "POST" : "GET");
 
   if (reqMethod === "GET") {
-    const dedupeKey = `${token || "anon"}:${path}`;
+    const dedupeKey = buildGetDedupeKey(base, path, token, options?.headers);
     const pending = inFlightGets.get(dedupeKey);
     if (pending) {
       recordDevNetworkMetric({
         method: reqMethod,
         path,
         status: 200,
+        category: "2xx",
         durationMs: 0,
         responseBytes: 0,
         deduped: true,
+        retried: false,
         timestamp: Date.now(),
       });
-      return pending as Promise<T>;
+      return attachConsumerToInFlight<T>(dedupeKey, pending, options?.signal);
     }
-    const promise = executeApi<T>(base, path, body, reqMethod, token).finally(() => {
-      inFlightGets.delete(dedupeKey);
+
+    const sharedController = new AbortController();
+    const entry: InFlightEntry = {
+      promise: Promise.resolve(),
+      controller: sharedController,
+      consumers: new Set<symbol>(),
+    };
+
+    const sharedOptions: ApiRequestOptions = {
+      ...options,
+      signal: sharedController.signal,
+    };
+
+    entry.promise = executeApi<T>(base, path, body, reqMethod, token, sharedOptions).finally(() => {
+      if (inFlightGets.get(dedupeKey) === entry) {
+        inFlightGets.delete(dedupeKey);
+      }
     });
-    inFlightGets.set(dedupeKey, promise);
-    return promise;
+
+    inFlightGets.set(dedupeKey, entry);
+    return attachConsumerToInFlight<T>(dedupeKey, entry, options?.signal);
   }
 
-  return executeApi<T>(base, path, body, reqMethod, token);
+  return executeApi<T>(base, path, body, reqMethod, token, options);
 }

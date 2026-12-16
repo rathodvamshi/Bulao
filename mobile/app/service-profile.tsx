@@ -60,9 +60,6 @@ export default function ServiceProfileScreen() {
     staleTime: CACHE_TIERS.user.staleTime,
     gcTime: CACHE_TIERS.user.gcTime,
     queryFn: () => api<ServiceItem[]>("/services/mine"),
-    retry: (failureCount, error) =>
-      error instanceof ApiError && (error.status ?? 0) >= 500 && failureCount < 1,
-    retryDelay: 800,
   });
 
   const stats = useQuery({
