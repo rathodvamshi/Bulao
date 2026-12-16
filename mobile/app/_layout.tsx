@@ -20,6 +20,7 @@ import { refreshAppAssets } from "../src/api/assets";
 import { SplashScreen } from "../src/components/SplashScreen";
 import { PushNotificationsManager } from "../src/notifications/PushNotificationsManager";
 import { isValidLocation, useLocation } from "../src/store/location";
+import { useJobsNotification } from "../src/store/jobsNotification";
 import { refreshSession } from "../src/auth/authService";
 
 const client = new QueryClient({
@@ -63,6 +64,7 @@ function AppContent() {
     if (!entryHydrated || auth.status === "bootstrapping") return;
     const owner = auth.status === "authenticated" ? auth.user?.id ?? null : null;
     if (useLocation.getState().activeUserId !== owner) useLocation.getState().setActiveUser(owner);
+    if (useJobsNotification.getState().activeUserId !== owner) useJobsNotification.getState().setActiveUser(owner);
   }, [entryHydrated, auth.status, auth.user?.id]);
   const [showStartupSplash, setShowStartupSplash] = useState(true);
   const isAuthRoute = segments[0] === "auth";

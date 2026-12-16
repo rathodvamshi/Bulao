@@ -40,3 +40,17 @@ The local authentication revision includes the confirmed MSG91 template adapter,
 ## Validation checkpoint — 2026-09-07
 
 The authorized database-free validation is complete: 77 tests passed, 0 failed, three TypeScript checks passed, Worker bundle and Expo web export passed. Malformed provider response handling and final-attempt interruption lockout were fixed and regression-tested. See [validation report](auth-validation.md). No deployment, production changes, database calls, live credentials, or SMS were used in this validation turn. Secret configuration and approved staging provisioning/integration remain next.
+
+## Discovery & Staging Checkpoint — 2026-12-16
+- **Automated Verification**: `node scripts/check-migrations.mjs` (44/44 migrations), `pnpm typecheck` (`packages/domain`, `backend`, `mobile`), `node scripts/check-location-implementation.mjs`, and `pnpm --filter @bulao/backend test` (26 files / 242 tests) all pass.
+- **Staging Deployment**: `bulao-api-staging` deployed (`https://bulao-api-staging.codecheck369.workers.dev`); D1 `bulao-dev` has `0000`–`0039_job_posting_v2.sql` applied and D1 Time Travel active.
+- **Architecture Inventory**:
+  - **Mobile (`mobile/app/`)**: 37 Expo Router screens across Auth/Startup, Seeker, Provider (including Job Posting V2), Service Provider/Customer, Location/Maps, Notifications, Profiles, and Settings/Safety.
+  - **Backend (`backend/src/`)**: 72+ Hono endpoints across Auth, Users/Locations, Profiles, Jobs (V1+V2), Services & Marketplace, Interactions, Notifications/Push, Trust/Reviews, Images/Stories/Assets, and Admin/Health/Webhooks.
+  - **Database (`backend/src/db/schema.ts`)**: 33 D1 tables across Identity/Auth, Core Marketplace, Job Posting V2, Service Marketplace, Notifications/Push, Locations/Cache, and Trust/Feedback.
+  - **External Integrations**: Cloudflare Workers/D1/Queues (and dormant `AuthCoordinator` DO), MSG91 (OTP SMS + Widget + Webhook), Cloudinary (signed images), Expo Push API, OpenStreetMap Nominatim (proxied + 1,000ms atomic rolling limiter), CARTO Basemaps + Leaflet.
+- **Next**: Feature-by-feature optimization program (starting with Step 2 upon user approval). Real-device Android/iOS E2E, live mobile network profiling, and external dashboard quota sign-off remain pending.
+
+## Step 2A — Shared Mobile State & Account Isolation — 2026-12-16
+- **Fixed**: Scoped `useJobsNotification` (`byUser` + `setActiveUser`) with no-op write guards; added `authEpochRef` + cold-start `useJobDraftStore.setActiveUser` in `AuthContext.tsx`; added stale-async guard in `useJobDraftStore.restoreSavedDraft`; unified store sync in `mobile/app/_layout.tsx`; replaced broad Zustand subscriptions in `mobile/app/jobs/[id].tsx` and `mobile/app/activity.tsx`.
+- **Verified**: `pnpm typecheck`, `pnpm safeguards:check`, and `pnpm --filter @bulao/backend test` (27 files / 246 tests, including 4 new tests in `tests/mobile-state-isolation.unit.test.ts`).

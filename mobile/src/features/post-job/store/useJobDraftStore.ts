@@ -205,6 +205,7 @@ export const useJobDraftStore = create<PostJobStoreState>((set, get) => ({
     if (userId) {
       try {
         const recentRaw = await secureStorage.getItem(getRecentStorageKey(userId));
+        if (get().activeUserId !== userId) return;
         if (recentRaw) {
           const parsedRecent = JSON.parse(recentRaw);
           if (Array.isArray(parsedRecent)) {
@@ -217,6 +218,7 @@ export const useJobDraftStore = create<PostJobStoreState>((set, get) => ({
       } catch {
         // Ignore storage read issue
       }
+      if (get().activeUserId !== userId) return;
       await get().restoreSavedDraft(userId);
     }
   },
@@ -420,6 +422,7 @@ export const useJobDraftStore = create<PostJobStoreState>((set, get) => ({
     if (!userId) return false;
     try {
       const raw = await secureStorage.getItem(getDraftStorageKey(userId));
+      if (get().activeUserId !== userId) return false;
       if (!raw) return false;
       const parsed = JSON.parse(raw) as PersistedDraftEnvelope;
       if (parsed?.version !== 2 || !parsed.draft) return false;

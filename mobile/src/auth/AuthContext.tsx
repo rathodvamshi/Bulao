@@ -62,10 +62,11 @@ export function AuthProvider({ children }: AuthProviderProps) {
   const [session, setSession] = useState<SessionData | null>(null);
   const [error, setError] = useState<Error | null>(null);
 
-  // Prevent multiple simultaneous bootstrap attempts
+  // Prevent multiple simultaneous bootstrap attempts and stale async overwrites
   const bootstrapInProgress = useRef(false);
   const logoutInProgress = useRef<string | null>(null);
   const sessionTokenRef = useRef<string | null>(null);
+  const authEpochRef = useRef(0);
 
   /**
    * Bootstrap authentication on mount
@@ -77,13 +78,16 @@ export function AuthProvider({ children }: AuthProviderProps) {
     }
 
     bootstrapInProgress.current = true;
+    const epoch = authEpochRef.current;
     setStatus('bootstrapping');
     setError(null);
 
     try {
       const result = await authService.bootstrapAuth();
+      if (epoch !== authEpochRef.current) return;
 
       if (result.status === 'authenticated') {
+        void useJobDraftStore.getState().setActiveUser(result.user.id);
         sessionTokenRef.current = result.session.token;
         setAuthTokenGetter(() => result.session.token);
         setUser(result.user);
@@ -112,6 +116,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
         }
       }
     } catch (error) {
+      if (epoch !== authEpochRef.current) return;
       console.error('Bootstrap error:', error);
       setError(error instanceof Error ? error : new Error('Bootstrap failed'));
       setStatus('unauthenticated');
@@ -133,6 +138,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
    */
   const login = useCallback((user: UserData, session: SessionData) => {
     console.log('Auth context: Login');
+    authEpochRef.current += 1;
     void useJobDraftStore.getState().setActiveUser(user.id);
     // Publish the token before navigating or mounting protected queries.
     sessionTokenRef.current = session.token;
@@ -157,6 +163,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     const currentToken = sessionTokenRef.current;
     if (currentToken && logoutInProgress.current === currentToken) return;
     if (currentToken) logoutInProgress.current = currentToken;
+    authEpochRef.current += 1;
     console.log('Auth context: Logout');
     void useJobDraftStore.getState().setActiveUser(null);
     // Detach this installation before revoking its bearer session. UI state is

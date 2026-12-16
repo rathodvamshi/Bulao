@@ -341,7 +341,6 @@ export default function JobDetailScreen() {
   const token = authSession?.token || null;
   const currentUserId = authUser?.id || authSession?.userId || null;
   const client = useQueryClient();
-  const postJobStore = useJobDraftStore();
   const appLanguage = useLanguageStore((s) => s.language);
   const [selectedAssignmentKey, setSelectedAssignmentKey] = useState<string | null>(null);
 
@@ -550,13 +549,13 @@ export default function JobDetailScreen() {
 
   const handleEditJob = () => {
     if (!job) return;
-    postJobStore.initForEdit(job as unknown as Record<string, unknown>, appLanguage);
+    useJobDraftStore.getState().initForEdit(job as unknown as Record<string, unknown>, appLanguage);
     router.push("/post-work");
   };
 
   const handleRepostJob = () => {
     if (!job || !isOwner) return;
-    postJobStore.initForRepost(job as unknown as Record<string, unknown>, appLanguage);
+    useJobDraftStore.getState().initForRepost(job as unknown as Record<string, unknown>, appLanguage);
     router.push("/post-work?stage=1");
   };
 

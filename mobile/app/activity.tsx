@@ -405,7 +405,7 @@ export default function ActivityScreen() {
     });
   }, [completionInteractionId, feedbackInteractionQuery.data]);
 
-  const { getAdjustedWorkers } = useJobsNotification();
+  const getAdjustedWorkers = useJobsNotification((s) => s.getAdjustedWorkers);
 
   const showToast = useCallback(
     (msg: string) => {
