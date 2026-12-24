@@ -3,8 +3,10 @@ import { AppFontsContext, appFonts } from "../src/components/AppText";
 import "../global.css";
 import { Stack, useRootNavigationState, useSegments } from "expo-router";
 import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { Component, useContext, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from "react";
+import { clearJobApplicationPipelineState } from "../src/api/jobApplications";
+import { Component, useCallback, useContext, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from "react";
 import { AppState, View, Text, TouchableOpacity, ActivityIndicator } from "react-native";
+import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { LoginFontContext } from "../src/features/auth/LoginText";
 
@@ -17,11 +19,15 @@ import { LocationSheet } from "../src/components/LocationSheet";
 import { markStartupMilestone } from "../src/utils/startupMetrics";
 import { installGlobalCrashHandler, reportCrash } from "../src/utils/telemetry";
 import { refreshAppAssets } from "../src/api/assets";
-import { SplashScreen } from "../src/components/SplashScreen";
+import { SplashScreen, StartupSplashContext } from "../src/components/SplashScreen";
 import { PushNotificationsManager } from "../src/notifications/PushNotificationsManager";
 import { isValidLocation, useLocation } from "../src/store/location";
 import { useJobsNotification } from "../src/store/jobsNotification";
 import { refreshSession } from "../src/auth/authService";
+import {
+  isFirstRouteReady,
+  startForegroundSessionMonitor,
+} from "../src/auth/startupController";
 
 const client = new QueryClient({
   defaultOptions: {
@@ -62,22 +68,35 @@ function AppContent() {
     if (useJobsNotification.getState().activeUserId !== owner) useJobsNotification.getState().setActiveUser(owner);
   }, [entryHydrated, auth.status, auth.user?.id]);
   const [showStartupSplash, setShowStartupSplash] = useState(true);
+  const [splashExiting, setSplashExiting] = useState(false);
+  const splashHolding = showStartupSplash && !splashExiting;
   const isAuthRoute = segments[0] === "auth";
-  const firstRouteReady =
-    navigationState?.key != null &&
-    segments.length > 0 &&
-    segments[0] !== "index" &&
-    (auth.status !== "bootstrapping" || Boolean(auth.error)) &&
-    fontsLoaded;
+  const firstRouteReady = isFirstRouteReady({
+    navigationReady: navigationState?.key != null,
+    fontsLoaded,
+    segments,
+    authStatus: auth.status,
+    hasAuthError: Boolean(auth.error),
+  });
   const authRef = useRef(auth);
 
   useEffect(() => {
+    let appStateSub: { remove: () => void } | null = null;
     focusManager.setEventListener((handleFocus) => {
+      appStateSub?.remove();
       const subscription = AppState.addEventListener("change", (state) => {
         handleFocus(state === "active");
       });
-      return () => subscription.remove();
+      appStateSub = subscription;
+      return () => {
+        subscription.remove();
+        if (appStateSub === subscription) appStateSub = null;
+      };
     });
+    return () => {
+      appStateSub?.remove();
+      appStateSub = null;
+    };
   }, []);
   
   // Keep ref up to date
@@ -86,45 +105,37 @@ function AppContent() {
   }, [auth]);
 
   // The API rejects revoked tokens immediately. This heartbeat also signs an
-  // idle device out shortly after another device replaces its session.
+  // idle device out shortly after another device replaces its session, without
+  // duplicating the initial bootstrap or OTP-login verification check.
   useEffect(() => {
     const token = auth.status === "authenticated" ? auth.session?.token : null;
     if (!token) return;
 
-    let mounted = true;
-    let checking = false;
-    const validateCurrentSession = async () => {
-      if (!mounted || checking || AppState.currentState !== "active") return;
-      checking = true;
-      try {
-        const result = await refreshSession(token);
-        if (!mounted || result.valid) return;
-        const code = result.error?.code;
-        if (code !== "AUTH_REQUIRED" && code !== "SESSION_INVALID" && code !== "SESSION_EXPIRED") return;
+    return startForegroundSessionMonitor({
+      token,
+      validate: (currentToken, opts) => refreshSession(currentToken, opts),
+      isAppActive: () => AppState.currentState === "active",
+      subscribeAppState: (listener) => {
+        const sub = AppState.addEventListener("change", listener);
+        return () => sub.remove();
+      },
+      onSessionRevoked: (revokedToken) => {
         const currentAuth = authRef.current;
-        if (currentAuth.status === "authenticated" && currentAuth.session?.token === token) {
+        if (
+          currentAuth.status === "authenticated" &&
+          currentAuth.session?.token === revokedToken
+        ) {
           void currentAuth.logout();
         }
-      } finally {
-        checking = false;
-      }
-    };
-
-    void validateCurrentSession();
-    const interval = setInterval(() => void validateCurrentSession(), 600_000);
-    const appStateSubscription = AppState.addEventListener("change", (state) => {
-      if (state === "active") void validateCurrentSession();
+      },
     });
-    return () => {
-      mounted = false;
-      clearInterval(interval);
-      appStateSubscription.remove();
-    };
   }, [auth.status, auth.session?.token]);
 
   useEffect(() => {
-    if (auth.status !== "bootstrapping") markStartupMilestone("auth-bootstrap-complete");
-  }, [auth.status]);
+    if (auth.status !== "bootstrapping" || Boolean(auth.error)) {
+      markStartupMilestone("auth-bootstrap-complete");
+    }
+  }, [auth.status, auth.error]);
 
   // Setup handlers ONCE on mount
   useEffect(() => {
@@ -134,27 +145,31 @@ function AppContent() {
     });
   }, []);
 
+  // Fallback guard (primary synchronous cancel+clear runs in AuthProvider.onSessionTransition)
   const lastUserIdRef = useRef<string | null>(auth.user?.id || null);
   useEffect(() => {
     const currentUserId = auth.user?.id || null;
-    if (lastUserIdRef.current && lastUserIdRef.current !== currentUserId) {
-      console.log('User changed from', lastUserIdRef.current, 'to', currentUserId, '- clearing QueryClient cache');
+    if (lastUserIdRef.current !== currentUserId) {
+      clearJobApplicationPipelineState();
+    }
+    if (lastUserIdRef.current && lastUserIdRef.current !== currentUserId && client.getQueryCache().getAll().length > 0) {
       void client.cancelQueries();
       client.clear();
     }
     lastUserIdRef.current = currentUserId;
   }, [auth.user?.id]);
 
-  useEffect(() => {
-    if (auth.status === 'unauthenticated') {
-      useLocation.getState().setActiveUser(null);
-      void client.cancelQueries();
-      client.clear();
-    }
-  }, [auth.status]);
+  const segmentList = segments as string[];
+  const topSegment = segmentList[0];
+  const secondSegment = segmentList[1];
+  const isDarkStatusBarRoute =
+    topSegment === "find-work" ||
+    (topSegment === "jobs" && Boolean(secondSegment) && secondSegment !== "new");
 
   return (
-    <View style={{ flex: 1 }}>
+    <StartupSplashContext.Provider value={splashHolding}>
+    <View style={{ flex: 1, backgroundColor: "#FAF8F2" }}>
+      <StatusBar hidden={false} style={isDarkStatusBarRoute ? "light" : "dark"} />
       <PushNotificationsManager />
       <View style={{ flex: 1 }}>
         <Stack
@@ -166,13 +181,24 @@ function AppContent() {
             fullScreenGestureEnabled: true,
           }}
         >
-          {/* Root bootstrap and recovery flows stay reachable before the app gate. */}
+          {/* Root bootstrap, auth, and public organization profile stay reachable outside the main-app gate. */}
           <Stack.Screen name="index" options={{ animation: "none" }} />
-          <Stack.Screen name="auth" options={{ presentation: "modal", animation: "slide_from_bottom", animationDuration: 280 }} />
+          <Stack.Screen name="auth" options={{ animation: "fade", animationDuration: 220, gestureEnabled: false }} />
+          <Stack.Screen
+            name="organization/[id]"
+            options={{
+              animation: "slide_from_right",
+              animationDuration: 260,
+              gestureEnabled: true,
+              fullScreenGestureEnabled: true,
+            }}
+          />
           <Stack.Protected guard={auth.status === "authenticated" && !canEnterApp}>
           <Stack.Screen name="location-onboarding" options={{ animation: "none", gestureEnabled: false, fullScreenGestureEnabled: false }} />
           </Stack.Protected>
+          <Stack.Protected guard={auth.status === "authenticated"}>
           <Stack.Screen name="location-search" options={{ presentation: "modal", animation: "slide_from_bottom", animationDuration: 240, gestureEnabled: false }} />
+          </Stack.Protected>
 
           <Stack.Protected guard={canEnterApp}>
           <Stack.Screen name="work-area" />
@@ -277,6 +303,15 @@ function AppContent() {
           <Stack.Screen name="services/offer" />
           <Stack.Screen name="services/request" />
           <Stack.Screen name="review" />
+          <Stack.Screen
+            name="organization/manage"
+            options={{
+              animation: "slide_from_right",
+              animationDuration: 260,
+              gestureEnabled: true,
+              fullScreenGestureEnabled: true,
+            }}
+          />
           </Stack.Protected>
         </Stack>
       </View>
@@ -284,6 +319,9 @@ function AppContent() {
       {showStartupSplash && (
         <SplashScreen
           isReady={firstRouteReady}
+          onExitStart={() => {
+            setSplashExiting(true);
+          }}
           onComplete={() => {
             markStartupMilestone("first-screen-visible");
             setShowStartupSplash(false);
@@ -291,6 +329,7 @@ function AppContent() {
         />
       )}
     </View>
+    </StartupSplashContext.Provider>
   );
 }
 
@@ -346,6 +385,10 @@ class RootErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState
 export default function Layout() {
   const [fontsLoaded, fontError] = useFonts(appFonts);
   const fontsReady = fontsLoaded || fontError != null;
+  const handleSessionTransition = useCallback(() => {
+    void client.cancelQueries();
+    client.clear();
+  }, []);
   useEffect(() => {
     installGlobalCrashHandler();
     markStartupMilestone("root-mounted");
@@ -357,7 +400,7 @@ export default function Layout() {
         <GestureHandlerRootView style={{ flex: 1 }}>
           <AppFontsContext.Provider value={fontsReady}>
           <LoginFontContext.Provider value={fontsReady}>
-            <AuthProvider>
+            <AuthProvider onSessionTransition={handleSessionTransition}>
               <QueryClientProvider client={client}>
                 <AppContent />
               </QueryClientProvider>

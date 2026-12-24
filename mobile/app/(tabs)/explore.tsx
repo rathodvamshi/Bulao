@@ -17,10 +17,12 @@ import Ionicons from "@expo/vector-icons/Ionicons";
 import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Skeleton } from "../../src/components/SkeletonLoader";
 import { api } from "../../src/api/client";
+import { useAuth } from "../../src/auth";
 import {
   CACHE_TIERS,
   normalizeLocationKey,
   queryKeys,
+  queryScopeId,
   shouldShowSkeleton,
 } from "../../src/api/queryConfig";
 import type { Catalog, Job, Professional } from "../../src/api/types";
@@ -49,6 +51,8 @@ const RADIUS_OPTIONS = [10, 25, 50, 100, 500] as const;
 export default function Explore() {
   const params = useLocalSearchParams<{ kind?: string }>();
   const kind = params.kind === "service" ? "service" : "job";
+  const auth = useAuth();
+  const scopeId = queryScopeId(auth.user?.id || auth.session?.userId, auth.session?.token);
   const location = useLocation((x) => x.location);
   const setLocationSheetVisible = useLocation((x) => x.setLocationSheetVisible);
 
@@ -69,7 +73,7 @@ export default function Explore() {
   const locKey = normalizeLocationKey({ latitude: userLat, longitude: userLng });
 
   const list = useInfiniteQuery({
-    queryKey: queryKeys.exploreNearby(kind, locKey, radius, category),
+    queryKey: queryKeys.exploreNearby(kind, locKey, radius, category, scopeId),
     enabled: true,
     staleTime: CACHE_TIERS.feed.staleTime,
     gcTime: CACHE_TIERS.feed.gcTime,

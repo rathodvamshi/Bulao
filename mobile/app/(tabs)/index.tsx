@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { StyleSheet, View, RefreshControl, Platform, Vibration } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import Ionicons from '@expo/vector-icons/Ionicons';
@@ -8,11 +8,13 @@ import { Screen, colors } from '../../src/components/ui';
 import { t } from '../../src/i18n/en';
 import { useAuth } from '../../src/auth';
 import {
+  normalizeLocationKey,
   prefetchCategories,
   prefetchFindWork,
   prefetchProviderHome,
   prefetchServiceSearch,
 } from '../../src/api/queryConfig';
+import { shouldPrewarmHome } from '../../src/auth/startupController';
 import { useLocation } from '../../src/store/location';
 import { BulaoWordmark } from '../../src/components/BulaoWordmark';
 import { AppPressable } from '../../src/components/AppPressable';
@@ -52,8 +54,10 @@ export default function Home() {
   const userId = user?.id || session?.userId || null;
   const token = session?.token || null;
   const location = useLocation((state) => state.location);
+  const confirmedUserId = useLocation((state) => state.confirmedUserId);
   const areaName = location?.area?.split(',').map((part) => part.trim()).find(Boolean) || '';
   const [refreshing, setRefreshing] = useState(false);
+  const lastPrewarmKeyRef = useRef<string | null>(null);
 
   const warmDestination = useCallback(
     (title: (typeof actions)[number]['title']) => {
@@ -69,14 +73,22 @@ export default function Home() {
   );
 
   useEffect(() => {
-    // Non-blocking background pre-warming of story collections and static catalogs
+    if (!shouldPrewarmHome({ userId, confirmedUserId, location })) {
+      return;
+    }
+    const prewarmKey = `${userId}:${normalizeLocationKey(location)}`;
+    if (lastPrewarmKeyRef.current === prewarmKey) {
+      return;
+    }
+    // Non-blocking background pre-warming after launch location onboarding completes
     const timer = setTimeout(() => {
+      lastPrewarmKeyRef.current = prewarmKey;
       void warmStoryManifests();
       prefetchCategories(queryClient);
       prefetchFindWork(queryClient, { userId, token, location });
     }, 350);
     return () => clearTimeout(timer);
-  }, [location, queryClient, token, userId]);
+  }, [confirmedUserId, location, queryClient, token, userId]);
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);

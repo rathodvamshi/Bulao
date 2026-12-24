@@ -13,6 +13,29 @@ const pushDeviceSchema = z.object({
   platform: z.literal("android"),
 }).strict();
 
+const pushStatusSchema = z.object({
+  installationId: z.string().regex(/^[0-9a-f-]{36}$/i),
+  token: z.string().min(30).max(256).regex(/^(ExponentPushToken|ExpoPushToken)\[[^\]]+\]$/).optional(),
+}).strict();
+
+async function isInstallationDisabledByDeviceNotRegistered(
+  db: AppEnv["Bindings"]["DB"],
+  installationId: string,
+  sinceOrAt: number,
+): Promise<boolean> {
+  try {
+    const hit = await db.prepare(
+      `SELECT 1 AS hit FROM push_deliveries
+        WHERE installation_id=? AND state='disabled' AND last_error_code='DeviceNotRegistered'
+          AND updated_at>=?
+        LIMIT 1`,
+    ).bind(installationId, sinceOrAt).first<{ hit: number }>();
+    return Boolean(hit);
+  } catch {
+    return false;
+  }
+}
+
 notificationRoutes.post("/devices/register", async (c) => {
   const parsed = pushDeviceSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) throw new ApiError("INVALID_PUSH_DEVICE", 400, "This Android device could not be registered for notifications.");
@@ -40,7 +63,7 @@ notificationRoutes.post("/devices/register", async (c) => {
       throw new ApiError("PUSH_DEVICE_LIMIT", 429, "A maximum of 10 Android devices can receive notifications for this account.");
     throw error;
   }
-  return ok(c, { registered: true });
+  return ok(c, { registered: true, active: true });
 });
 
 notificationRoutes.post("/devices/unregister", async (c) => {
@@ -51,6 +74,33 @@ notificationRoutes.post("/devices/unregister", async (c) => {
     "UPDATE push_devices SET active=0,updated_at=? WHERE installation_id=? AND user_id=?",
   ).bind(Math.floor(Date.now() / 1000), body.installationId, c.get("userId")).run();
   return ok(c, { registered: false });
+});
+
+notificationRoutes.post("/devices/status", async (c) => {
+  const parsed = pushStatusSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) {
+    throw new ApiError("INVALID_PUSH_DEVICE", 400, "Invalid Android device installation status request.");
+  }
+  const { installationId, token } = parsed.data;
+  const row = await c.env.DB.prepare(
+    "SELECT active, expo_push_token, updated_at FROM push_devices WHERE installation_id=? AND user_id=? LIMIT 1",
+  )
+    .bind(installationId, c.get("userId"))
+    .first<{ active: number; expo_push_token: string; updated_at: number }>();
+  const isActive = Boolean(row && Number(row.active) === 1);
+  const tokenMatches = row && token ? row.expo_push_token === token : undefined;
+  const invalidToken = Boolean(
+    row &&
+    !isActive &&
+    (!token || row.expo_push_token === token) &&
+    await isInstallationDisabledByDeviceNotRegistered(c.env.DB, installationId, row.updated_at),
+  );
+  return ok(c, {
+    registered: isActive,
+    active: isActive,
+    ...(token ? { tokenMatches } : {}),
+    ...(invalidToken ? { invalidToken: true, reason: "DEVICE_NOT_REGISTERED" } : {}),
+  });
 });
 
 function requirePushAdmin(c: Context<AppEnv>) {

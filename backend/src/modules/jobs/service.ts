@@ -249,6 +249,108 @@ async function persistV2JobMetadataColumns(
   }
 }
 
+async function attachJobOrganization(
+  db: D1Database,
+  ownerId: string,
+  jobId: string,
+  organizationIdRaw: unknown,
+  jobStatus: string,
+  jobTitle: string,
+): Promise<void> {
+  // Explicit null means post as personal identity
+  if (organizationIdRaw === null) return;
+  const orgId = typeof organizationIdRaw === "string" ? organizationIdRaw.trim() : "";
+  try {
+    const org = orgId
+      ? await db
+          .prepare(
+            `SELECT id, name
+             FROM organizations
+             WHERE id = ? AND owner_user_id = ? AND status = 'active' AND deleted_at IS NULL AND uses_jobs = 1
+             LIMIT 1`,
+          )
+          .bind(orgId, ownerId)
+          .first<{ id: string; name: string }>()
+      : await db
+          .prepare(
+            `SELECT id, name
+             FROM organizations
+             WHERE owner_user_id = ? AND status = 'active' AND deleted_at IS NULL AND uses_jobs = 1
+             LIMIT 1`,
+          )
+          .bind(ownerId)
+          .first<{ id: string; name: string }>();
+    if (orgId && !org) {
+      throw new ApiError("INVALID_ORGANIZATION", 400, "Selected organization is not active.");
+    }
+    if (!org) return;
+    const ts = now();
+    await db
+      .prepare("UPDATE jobs SET organization_id = ?, posted_as_name = ? WHERE id = ?")
+      .bind(org.id, org.name, jobId)
+      .run();
+
+    if (jobStatus === "PUBLISHED") {
+      await db
+        .prepare("UPDATE organizations SET active_jobs_count = active_jobs_count + 1, updated_at = ? WHERE id = ?")
+        .bind(ts, org.id)
+        .run();
+
+      const followers = await db
+        .prepare("SELECT user_id FROM organization_followers WHERE organization_id = ? LIMIT 200")
+        .bind(org.id)
+        .all<{ user_id: string }>();
+      const followerRows = followers.results || [];
+      if (followerRows.length > 0) {
+        const expiresAt = ts + 7 * 86400;
+        const payloadJson = JSON.stringify({
+          organizationId: org.id,
+          organizationName: org.name,
+          jobTitle,
+        });
+        const stmts = followerRows.map((f) =>
+          db
+            .prepare(
+              `INSERT OR IGNORE INTO job_notification_outbox (id, job_id, event_type, recipient_user_id, payload_json, status, created_at, expires_at)
+               VALUES (?, ?, 'ORG_JOB_POSTED', ?, ?, 'PENDING', ?, ?)`,
+            )
+            .bind(
+              `outbox_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`,
+              jobId,
+              f.user_id,
+              payloadJson,
+              ts,
+              expiresAt,
+            ),
+        );
+        await db.batch(stmts);
+      }
+    }
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    // Graceful no-op on pre-0040 unit test schemas
+  }
+}
+
+async function decrementOrgActiveJobs(db: D1Database, jobId: string): Promise<void> {
+  try {
+    const row = await db
+      .prepare("SELECT organization_id FROM jobs WHERE id = ? LIMIT 1")
+      .bind(jobId)
+      .first<{ organization_id: string | null }>();
+    if (row?.organization_id) {
+      await db
+        .prepare(
+          "UPDATE organizations SET active_jobs_count = MAX(0, active_jobs_count - 1), updated_at = ? WHERE id = ?",
+        )
+        .bind(now(), row.organization_id)
+        .run();
+    }
+  } catch {
+    // Graceful no-op on pre-0040 unit test schemas
+  }
+}
+
 export async function createJobWorkflow(
   env: Env,
   ownerId: string,
@@ -402,6 +504,15 @@ export async function createJobWorkflow(
       schemaVersion: 2,
     };
 
+    await attachJobOrganization(
+      env.DB,
+      ownerId,
+      finalId,
+      rawBody?.organizationId,
+      moderationDecision.jobStatus,
+      parsedV1.title,
+    );
+
     await storeJobIdempotency(env.DB, {
       ownerId,
       submissionKey: parsedV1.submissionKey,
@@ -550,6 +661,15 @@ export async function createJobWorkflow(
     v2: projectJobV2ForViewer(normalized, { isOwner: true, isAcceptedWorker: true }),
   };
 
+  await attachJobOrganization(
+    env.DB,
+    ownerId,
+    finalId,
+    rawBody?.organizationId,
+    moderationDecision.jobStatus,
+    projectedCols.title,
+  );
+
   await storeJobIdempotency(env.DB, {
     ownerId,
     submissionKey: effectiveSubmissionKey,
@@ -663,7 +783,8 @@ export async function updateJobWorkflow(
   const row = await env.DB
     .prepare(
       `SELECT j.*,
-              (SELECT COUNT(*) FROM interactions i WHERE i.job_id = j.id AND i.kind = 'job' AND i.status IN ('ACCEPTED','IN_PROGRESS','COMPLETED')) AS reservedCount
+              (SELECT COUNT(*) FROM interactions i WHERE i.job_id = j.id AND i.kind = 'job' AND i.status IN ('ACCEPTED','IN_PROGRESS','COMPLETED')) AS reservedCount,
+              (SELECT COUNT(*) FROM interactions i WHERE i.job_id = j.id AND i.kind = 'job' AND i.status = 'COMPLETED') AS completedCount
        FROM jobs j
        WHERE j.id = ?`,
     )
@@ -679,6 +800,7 @@ export async function updateJobWorkflow(
   }
 
   const reservedCount = asCount(row.reservedCount);
+  const completedCount = asCount(row.completedCount);
   const prevDraft = hydrateJobDraftV2FromStorage(row, "en");
   const isV2 = rawBody?.schemaVersion === 2;
 
@@ -773,12 +895,27 @@ export async function updateJobWorkflow(
     details: projectedCols.details,
   });
 
-  const nextStatus =
-    modDecision.jobStatus === "PENDING_REVIEW"
-      ? "PENDING_REVIEW"
-      : String(row.status) === "PENDING_REVIEW"
-        ? "PUBLISHED"
-        : String(row.status);
+  const prevStatus = String(row.status);
+  const targetWorkers = Math.max(1, Number(projectedCols.workers || 1));
+  const withinWindow =
+    projectedCols.duration === "ongoing" ||
+    (projectedCols.endsAt != null && projectedCols.endsAt >= now() - 7 * 86400) ||
+    projectedCols.startsAt >= now() - 30 * 86400;
+
+  let nextStatus: string;
+  if (modDecision.jobStatus === "PENDING_REVIEW") {
+    nextStatus = "PENDING_REVIEW";
+  } else if (prevStatus === "PAUSED") {
+    nextStatus = "PAUSED";
+  } else if (completedCount >= targetWorkers) {
+    nextStatus = "COMPLETED";
+  } else if (reservedCount >= targetWorkers) {
+    nextStatus = "FILLED";
+  } else if (withinWindow) {
+    nextStatus = "PUBLISHED";
+  } else {
+    nextStatus = "EXPIRED";
+  }
 
   const db = drizzle(env.DB);
   const ts = now();
@@ -931,6 +1068,10 @@ export async function closeJobWorkflow(
     // Graceful pre-0039 fallback
   }
 
+  if (String(row.status).toUpperCase() === "PUBLISHED") {
+    await decrementOrgActiveJobs(db, jobId);
+  }
+
   await db
     .prepare(
       `UPDATE interactions
@@ -950,40 +1091,90 @@ export async function applyToJobV2Workflow(
   rawBody: unknown,
 ) {
   const input: ApplyJobV2Input = applyJobV2Schema.parse(rawBody ?? {});
-  const job = await db
-    .prepare(
-      `SELECT id, owner_id AS ownerId, category_id AS categoryId, role_id AS roleId,
-              title, workers, pay_paise AS payPaise, pay_unit AS payUnit,
-              COALESCE(duration, 'one') AS duration, starts_at AS startsAt, ends_at AS endsAt, status
-       FROM jobs WHERE id = ?`,
-    )
-    .bind(jobId)
-    .first<{
-      id: string;
-      ownerId: string;
-      categoryId: string;
-      roleId: string;
-      title: string;
-      workers: number;
-      payPaise: number;
-      payUnit: string;
-      duration: string;
-      startsAt: number;
-      endsAt: number | null;
-      status: string;
-    }>();
+  type ApplyJobMetaRow = {
+    id: string;
+    ownerId: string;
+    categoryId: string;
+    roleId: string;
+    title: string;
+    workers: number;
+    payPaise: number;
+    payUnit: string;
+    duration: string;
+    startsAt: number;
+    endsAt: number | null;
+    status: string;
+    moderationStatus?: string | null;
+    canonicalPayload?: string | null;
+    roleName?: string | null;
+    acceptedCount?: number | null;
+    isBlocked?: number | boolean | null;
+    workerSuspended?: number | null;
+    ownerSuspended?: number | null;
+  };
+
+  let job: ApplyJobMetaRow | null = null;
+  try {
+    job = await db
+      .prepare(
+        `SELECT j.id, j.owner_id AS ownerId, j.category_id AS categoryId, j.role_id AS roleId,
+                j.title, j.workers, j.pay_paise AS payPaise, j.pay_unit AS payUnit,
+                COALESCE(j.duration, 'one') AS duration, j.starts_at AS startsAt, j.ends_at AS endsAt, j.status,
+                j.moderation_status AS moderationStatus, j.canonical_payload AS canonicalPayload,
+                COALESCE(r.name, 'Worker') AS roleName,
+                (SELECT COUNT(*) FROM interactions i WHERE i.job_id = j.id AND i.kind = 'job' AND i.status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED')) AS acceptedCount,
+                EXISTS(SELECT 1 FROM blocks b WHERE (b.user_id = j.owner_id AND b.target_id = ?) OR (b.user_id = ? AND b.target_id = j.owner_id)) AS isBlocked,
+                (SELECT suspended FROM users u WHERE u.id = ?) AS workerSuspended,
+                (SELECT suspended FROM users u WHERE u.id = j.owner_id) AS ownerSuspended
+         FROM jobs j
+         LEFT JOIN roles r ON r.id = j.role_id
+         WHERE j.id = ?`,
+      )
+      .bind(workerId, workerId, workerId, jobId)
+      .first<ApplyJobMetaRow>();
+  } catch (metaErr) {
+    if (!String(metaErr).includes("no such column")) {
+      throw metaErr;
+    }
+    job = await db
+      .prepare(
+        `SELECT j.id, j.owner_id AS ownerId, j.category_id AS categoryId, j.role_id AS roleId,
+                j.title, j.workers, j.pay_paise AS payPaise, j.pay_unit AS payUnit,
+                COALESCE(j.duration, 'one') AS duration, j.starts_at AS startsAt, j.ends_at AS endsAt, j.status,
+                COALESCE(r.name, 'Worker') AS roleName,
+                (SELECT COUNT(*) FROM interactions i WHERE i.job_id = j.id AND i.kind = 'job' AND i.status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED')) AS acceptedCount,
+                EXISTS(SELECT 1 FROM blocks b WHERE (b.user_id = j.owner_id AND b.target_id = ?) OR (b.user_id = ? AND b.target_id = j.owner_id)) AS isBlocked,
+                (SELECT suspended FROM users u WHERE u.id = ?) AS workerSuspended,
+                (SELECT suspended FROM users u WHERE u.id = j.owner_id) AS ownerSuspended
+         FROM jobs j
+         LEFT JOIN roles r ON r.id = j.role_id
+         WHERE j.id = ?`,
+      )
+      .bind(workerId, workerId, workerId, jobId)
+      .first<ApplyJobMetaRow>();
+  }
 
   if (!job) {
     throw new ApiError("JOB_NOT_FOUND", 404, "This job is no longer available.");
   }
 
-  const modStatusRow = await db
-    .prepare("SELECT moderation_status AS moderationStatus, canonical_payload AS canonicalPayload FROM jobs WHERE id = ?")
-    .bind(jobId)
-    .first<{ moderationStatus?: string | null; canonicalPayload?: string | null }>()
-    .catch(() => null);
+  if (job.ownerId === workerId) {
+    throw new ApiError(
+      "SELF_APPLICATION",
+      400,
+      "Security Violation: You are the creator of this job posting and cannot apply to it.",
+    );
+  }
 
-  const isModerationApproved = (modStatusRow?.moderationStatus ?? "approved") === "approved";
+  if (
+    Boolean(job.isBlocked) ||
+    Number(job.workerSuspended || 0) === 1 ||
+    Number(job.ownerSuspended || 0) === 1
+  ) {
+    throw new ApiError("INTERACTION_UNAVAILABLE", 403, "This interaction is unavailable.");
+  }
+
+  const isModerationApproved = (job.moderationStatus ?? "approved") === "approved";
   const isExpired = !(
     job.duration === "ongoing" ||
     (job.endsAt != null && job.endsAt >= now() - 7 * 86400) ||
@@ -993,15 +1184,12 @@ export async function applyToJobV2Workflow(
   if (job.status !== "PUBLISHED" || !isModerationApproved || isExpired) {
     throw new ApiError("JOB_NOT_AVAILABLE", 409, "This job is no longer accepting applications.");
   }
-  if (job.ownerId === workerId) {
-    throw new ApiError(
-      "SELF_APPLICATION",
-      400,
-      "Security Violation: You are the creator of this job posting and cannot apply to it.",
-    );
+
+  if (Number(job.acceptedCount || 0) >= Math.max(1, Number(job.workers || 1))) {
+    throw new ApiError("JOB_NOT_AVAILABLE", 409, "This job has already filled all available openings.");
   }
 
-  // Validate assignment selection if multi-assignment V2 job
+  // Validate assignment selection if multi-assignment V2 job — never silently substitute a filled or unintended slot.
   const assignments = await fetchJobAssignments(db, jobId);
   let chosenAssignmentKey: string | null = null;
   if (assignments.length > 0) {
@@ -1016,18 +1204,38 @@ export async function applyToJobV2Workflow(
       }
       chosenAssignmentKey = target.assignmentKey;
     } else {
-      const firstOpen = assignments.find((a) => a.remainingTutors > 0) ?? assignments[0];
-      chosenAssignmentKey = firstOpen?.assignmentKey ?? null;
+      const openAssignments = assignments.filter((a) => a.remainingTutors > 0);
+      if (openAssignments.length === 0) {
+        throw new ApiError("ASSIGNMENT_FILLED", 409, "All role openings on this job are already filled.");
+      }
+      if (openAssignments.length > 1) {
+        throw new ApiError(
+          "ASSIGNMENT_REQUIRED",
+          422,
+          "Please choose which role opening you want to apply for.",
+        );
+      }
+      chosenAssignmentKey = openAssignments[0]!.assignmentKey;
     }
+  }
+
+  // Create initial demo row cleanly when the job includes a demo policy
+  const hydrated = hydrateJobDraftV2FromStorage({
+    canonical_payload: job.canonicalPayload ?? null,
+    category_id: job.categoryId,
+    role_id: job.roleId,
+  });
+  if (hydrated.demo.offered && input.acknowledgedDemoTerms !== true) {
+    throw new ApiError(
+      "DEMO_ACKNOWLEDGEMENT_REQUIRED",
+      422,
+      "Please acknowledge the demo class terms before applying.",
+    );
   }
 
   const id = crypto.randomUUID();
   const ts = now();
-  const roleRow = await db
-    .prepare("SELECT name FROM roles WHERE id=?")
-    .bind(job.roleId)
-    .first<{ name: string }>();
-  const roleName = roleRow?.name || "Worker";
+  const roleName = job.roleName?.trim() || "Worker";
   const titleSnapshot = job.title || roleName;
   const detailsText = input.message?.trim().slice(0, 500) || "";
 
@@ -1070,8 +1278,11 @@ export async function applyToJobV2Workflow(
     }
   } catch (error) {
     const message = String(error instanceof Error ? error.message : error);
+    if (message.includes("BLOCKED") || message.includes("SUSPENDED")) {
+      throw new ApiError("INTERACTION_UNAVAILABLE", 403, "This interaction is unavailable.");
+    }
     if (message.includes("JOB_UNAVAILABLE")) {
-      throw new ApiError("JOB_UNAVAILABLE", 409, "This job is no longer accepting applications.");
+      throw new ApiError("JOB_NOT_AVAILABLE", 409, "This job is no longer accepting applications.");
     }
     throw error;
   }
@@ -1080,12 +1291,6 @@ export async function applyToJobV2Workflow(
     throw new ApiError("APPLICATION_EXISTS", 409, "You've already applied to this job.");
   }
 
-  // Create initial demo row cleanly when the job includes a demo policy
-  const hydrated = hydrateJobDraftV2FromStorage({
-    canonical_payload: modStatusRow?.canonicalPayload ?? null,
-    category_id: job.categoryId,
-    role_id: job.roleId,
-  });
   if (hydrated.demo.offered) {
     try {
       await db
@@ -1118,7 +1323,13 @@ export async function applyToJobV2Workflow(
     }
   }
 
-  return { id, assignmentKey: chosenAssignmentKey, demoOffered: hydrated.demo.offered };
+  return {
+    id,
+    status: "PENDING",
+    jobId: job.id,
+    assignmentKey: chosenAssignmentKey,
+    demoOffered: hydrated.demo.offered,
+  };
 }
 
 export async function manageJobDemoWorkflow(

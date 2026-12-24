@@ -15,9 +15,9 @@ import {
   Linking,
   Keyboard,
   } from "react-native";
-import { useState, useMemo, useEffect, useRef } from "react";
+import { useState, useMemo, useEffect, useRef, useCallback } from "react";
 import Ionicons from "@expo/vector-icons/Ionicons";
-import { router, useLocalSearchParams } from "expo-router";
+import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
@@ -40,6 +40,7 @@ import {
 } from "../src/components/service/searchCategories";
 import { ServiceCategoryRail } from "../src/components/service/ServiceCategoryRail";
 import { useRotatingSearchHint } from "../src/components/service/useRotatingSearchHint";
+import { createSingleNavigationController } from "../src/utils/interactionFlowGuards";
 
 interface ServiceSearchResult {
   id: string;
@@ -205,6 +206,48 @@ export default function ServiceSearchScreen() {
   const [selectedService, setSelectedService] = useState<ServiceSearchResult | null>(null);
   const [confirmModalVisible, setConfirmModalVisible] = useState(false);
   const [submittingRequest, setSubmittingRequest] = useState(false);
+  const submitLockRef = useRef(false);
+  const lazyLoadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const redirectNavRef = useRef(createSingleNavigationController());
+  const mountedRef = useRef(true);
+  const isFocusedRef = useRef(true);
+  const confirmModalOpenRef = useRef(false);
+  const bookingSessionRef = useRef(0);
+  const currentScopeRef = useRef<string | null>(session?.token ? scopeId : null);
+  currentScopeRef.current = session?.token ? scopeId : null;
+
+  const cancelBookingFlow = useCallback(() => {
+    confirmModalOpenRef.current = false;
+    bookingSessionRef.current += 1;
+    redirectNavRef.current.cancel();
+  }, []);
+
+  useEffect(() => {
+    cancelBookingFlow();
+  }, [scopeId, session?.token, cancelBookingFlow]);
+
+  useFocusEffect(
+    useCallback(() => {
+      isFocusedRef.current = true;
+      return () => {
+        isFocusedRef.current = false;
+        cancelBookingFlow();
+      };
+    }, [cancelBookingFlow]),
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      isFocusedRef.current = false;
+      cancelBookingFlow();
+      if (lazyLoadTimerRef.current) {
+        clearTimeout(lazyLoadTimerRef.current);
+        lazyLoadTimerRef.current = null;
+      }
+    };
+  }, [cancelBookingFlow]);
 
   const toggleSave = (id: string) => {
     setSavedIds((prev) =>
@@ -409,36 +452,57 @@ export default function ServiceSearchScreen() {
   const handleLoadMore = () => {
     if (hasMoreResults && !isLazyLoading) {
       setIsLazyLoading(true);
-      setTimeout(() => {
+      if (lazyLoadTimerRef.current) clearTimeout(lazyLoadTimerRef.current);
+      lazyLoadTimerRef.current = setTimeout(() => {
+        lazyLoadTimerRef.current = null;
         setVisibleCount((previous) => previous + INITIAL_PAGE_SIZE);
         setIsLazyLoading(false);
       }, 400);
     }
   };
 
+  const closeConfirmationModal = useCallback(() => {
+    confirmModalOpenRef.current = false;
+    bookingSessionRef.current += 1;
+    redirectNavRef.current.cancel();
+    setConfirmModalVisible(false);
+  }, []);
+
   const openConfirmation = (serviceItem: ServiceSearchResult) => {
     if (serviceItem.providerId && serviceItem.providerId === session?.userId) {
       Alert.alert("Your own service", "You cannot submit a booking request to your own service.");
       return;
     }
+    redirectNavRef.current.cancel();
+    confirmModalOpenRef.current = true;
     setSelectedService(serviceItem);
     setConfirmModalVisible(true);
   };
 
   const handleConfirmRequest = async () => {
-    if (!selectedService) return;
+    if (!selectedService || submitLockRef.current || submittingRequest) return;
     if (!session?.token) {
-      setConfirmModalVisible(false);
+      closeConfirmationModal();
       router.push("/auth");
       return;
     }
 
-    setSubmittingRequest(true);
     if (!location) {
       Alert.alert("Choose a location", "Select your service location before sending a request.");
-      setSubmittingRequest(false);
       return;
     }
+
+    submitLockRef.current = true;
+    setSubmittingRequest(true);
+    const requestSeq = ++bookingSessionRef.current;
+    const expectedScope = currentScopeRef.current;
+    const isBookingStillActive = () =>
+      mountedRef.current &&
+      isFocusedRef.current &&
+      confirmModalOpenRef.current &&
+      bookingSessionRef.current === requestSeq &&
+      currentScopeRef.current === expectedScope;
+
     const requestPayload = {
       serviceId: selectedService.id,
       details: `Booking request for ${selectedService.title}`,
@@ -450,24 +514,34 @@ export default function ServiceSearchScreen() {
 
     try {
       await serviceApi.request(selectedService.id, location, requestPayload.details, requestPayload.scheduledAt);
+      if (!isBookingStillActive()) return;
 
+      confirmModalOpenRef.current = false;
       setConfirmModalVisible(false);
-      setSubmittingRequest(false);
+      redirectNavRef.current.beginSession(expectedScope);
       Alert.alert(
         "Request Submitted! 🎉",
         `Your request for ${selectedService.title} has been sent to ${selectedService.providerName}. Redirecting to your Requests tab...`,
         [
           {
             text: "View Requests",
-            onPress: () => router.push("/service-requests"),
+            onPress: () => {
+              if (!mountedRef.current || !isFocusedRef.current) return;
+              redirectNavRef.current.navigateNow(
+                () => currentScopeRef.current,
+                () => router.push("/service-requests"),
+              );
+            },
           },
         ],
       );
-      setTimeout(() => {
-        router.push("/service-requests");
-      }, 1500);
+      redirectNavRef.current.scheduleRedirect(
+        1500,
+        () => (mountedRef.current && isFocusedRef.current ? currentScopeRef.current : null),
+        () => router.push("/service-requests"),
+      );
     } catch (err: any) {
-      setSubmittingRequest(false);
+      if (!isBookingStillActive()) return;
       const code = err instanceof ApiError ? err.code : "";
       const messageByCode: Record<string, string> = {
         INVALID_LOCATION: "Choose a valid service location before booking.",
@@ -481,6 +555,9 @@ export default function ServiceSearchScreen() {
         "Booking Error",
         messageByCode[code] || err.message || "Couldn't send request. Please try again.",
       );
+    } finally {
+      submitLockRef.current = false;
+      if (mountedRef.current) setSubmittingRequest(false);
     }
   };
 
@@ -528,7 +605,7 @@ export default function ServiceSearchScreen() {
         <View style={styles.searchContainer}>
           <View style={styles.inputWrapper}>
             <Pressable
-              onPress={() => router.back()}
+              onPress={() => (router.canGoBack() ? router.back() : router.replace("/find-service"))}
               style={styles.backBtn}
               accessibilityRole="button"
               accessibilityLabel="Go back"
@@ -1013,12 +1090,12 @@ export default function ServiceSearchScreen() {
         visible={confirmModalVisible}
         transparent
         animationType="fade"
-        onRequestClose={() => setConfirmModalVisible(false)}
+        onRequestClose={closeConfirmationModal}
       >
         <View style={styles.modalOverlay}>
           <Pressable
             style={styles.modalBackdropPress}
-            onPress={() => setConfirmModalVisible(false)}
+            onPress={closeConfirmationModal}
           />
 
           <View style={styles.confirmModalBox}>
@@ -1047,7 +1124,7 @@ export default function ServiceSearchScreen() {
             <View style={styles.confirmActionRow}>
               <Pressable
                 disabled={submittingRequest}
-                onPress={() => setConfirmModalVisible(false)}
+                onPress={closeConfirmationModal}
                 style={styles.cancelModalBtn}
               >
                 <Text style={styles.cancelModalBtnText}>Cancel</Text>

@@ -77,6 +77,8 @@ export function SeekerProfileView({
           authorName: r.author,
           authorId: r.authorId,
           authorPhotoUrl: r.authorPhotoUrl,
+          authorOrgId: r.authorOrgId,
+          authorIdentity: r.authorIdentity,
           createdAt: typeof r.createdAt === "number" ? r.createdAt : undefined,
           jobTitle: r.jobTitle,
         }))}

@@ -4,7 +4,7 @@ export const AUTH_POLICY = Object.freeze({
   otpDigits: 4,
   otpLifetime: 300,
   resendCooldown: 60,
-  resendCooldowns: [30, 45, 60] as readonly number[],
+  resendCooldowns: [60] as readonly number[],
   // Strict rolling OTP limits (Spec Section 7)
   phoneMax15m: 3,
   phoneWindow15m: 900,
@@ -41,7 +41,7 @@ export const installationIdSchema = z.string().trim().min(16).max(128).regex(/^[
 
 export function progressiveResendCooldown(resendCount: number): number {
   const idx = Math.max(0, Math.min(resendCount, AUTH_POLICY.resendCooldowns.length - 1));
-  return AUTH_POLICY.resendCooldowns[idx] ?? 60;
+  return AUTH_POLICY.resendCooldowns[idx] ?? AUTH_POLICY.resendCooldown;
 }
 
 export const phoneSchema = z.string().max(32).transform((value) => {

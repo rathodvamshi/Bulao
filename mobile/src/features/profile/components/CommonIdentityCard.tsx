@@ -1,6 +1,6 @@
 import { uploadImage } from '../../../api/uploadImage';
 import { AppImage as Image } from '../../../components/AppImage';
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import {
   View,
   Text,
@@ -18,12 +18,25 @@ import Ionicons from "@expo/vector-icons/Ionicons";
 import * as ImagePicker from "expo-image-picker";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../../api/client";
+import { organizationApi } from "../../../api/organizationApi";
+import {
+  invalidateOrganizationQueries,
+  queryKeys,
+  queryScopeId,
+} from "../../../api/queryConfig";
 import { colors } from "../../../components/ui";
 import { useLocation } from "../../../store/location";
 import { useAuth } from "../../../auth";
-import { sendPhoneChangeOtp, verifyPhoneChangeOtp } from "../../auth/otp";
+import { DEFAULT_OTP_RESEND_AFTER_SECONDS, sendPhoneChangeOtp, verifyPhoneChangeOtp } from "../../auth/otp";
 import { loginError, OTP_LENGTH } from "../../auth/loginTheme";
 import { newRequestIdempotencyKey } from "../../../utils/installationId";
+import {
+  buildPersonalProfilePatch,
+  formatIdentityArea,
+  updateScopedBusinessCaches,
+  updateScopedPersonalCaches,
+  type BusinessIdentityTarget,
+} from "../identityHelpers";
 import type { CommonProfileData } from "../types";
 
 export function formatPhoneNumber(phone?: string) {
@@ -55,13 +68,25 @@ function formatMemberSince(createdAt?: number) {
 export function CommonIdentityCard({
   profile,
   compact = false,
+  businessOrg = null,
+  onEditBusiness,
 }: {
   profile: CommonProfileData;
   compact?: boolean;
+  businessOrg?: BusinessIdentityTarget | null;
+  onEditBusiness?: (orgId: string) => void;
 }) {
   const client = useQueryClient();
-  const location = useLocation((x) => x.location);
   const auth = useAuth();
+  const token = auth.session?.token || null;
+  const userId = auth.user?.id || auth.session?.userId || null;
+  const scopeId = queryScopeId(userId, token);
+
+  const authIdentityRef = useRef({ userId, scopeId, token });
+  authIdentityRef.current = { userId, scopeId, token };
+  const activeBusinessIdRef = useRef<string | null>(businessOrg?.id ?? null);
+  activeBusinessIdRef.current = businessOrg?.id ?? null;
+  const uploadLockRef = useRef(false);
 
   const activePhone = profile.phone || auth.user?.phone || "";
 
@@ -97,9 +122,16 @@ export function CommonIdentityCard({
 
   const resendSeconds = Math.max(0, Math.ceil((resendAt - clock) / 1000));
 
-  const displayArea = location?.area || profile.area || "Indiranagar, Bangalore";
+  const isBusinessIdentity = Boolean(businessOrg);
+  const displayName = (isBusinessIdentity ? businessOrg!.name : profile.name) || "Add Your Name";
+  const displayPhotoUrl = isBusinessIdentity
+    ? businessOrg!.logoUrl ?? null
+    : profile.photoUrl ?? null;
+  const displayArea = formatIdentityArea(
+    isBusinessIdentity ? businessOrg!.area : profile.area,
+  );
 
-  const initials = (profile.name || "U")
+  const initials = (displayName || "U")
     .trim()
     .split(" ")
     .filter(Boolean)
@@ -108,57 +140,135 @@ export function CommonIdentityCard({
     .toUpperCase()
     .slice(0, 2) || "U";
 
-  // Upload Avatar
+  // Upload Avatar (Personal) or Business Logo (when explicitly viewing a Business)
   const uploadAvatar = useMutation({
     mutationFn: async () => {
-      const picked = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ["images"],
-        allowsEditing: true,
-        aspect: [1, 1],
-        quality: 0.8,
-      });
-      if (picked.canceled) return null;
-      const photo = picked.assets[0];
-      if (!photo) return null;
+      if (uploadLockRef.current) return null;
+      uploadLockRef.current = true;
+      const expected = { ...authIdentityRef.current };
+      const expectedOrgId = activeBusinessIdRef.current;
 
-      return uploadImage(photo, "profile");
-    },
-    onSuccess: (uploaded) => {
-      if (!uploaded) return;
-      const nextPhotoUrl = uploaded.thumbnailUrl || uploaded.mediumUrl || uploaded.fullUrl;
-      if (nextPhotoUrl) {
-        client.setQueriesData<CommonProfileData>({ queryKey: ["me"] }, (old) =>
-          old ? { ...old, photoUrl: nextPhotoUrl } : old,
-        );
-        client.setQueriesData<Record<string, unknown>>({ queryKey: ["profiles"] }, (old) =>
-          old && typeof old === "object" ? { ...old, photoUrl: nextPhotoUrl } : old,
-        );
+      try {
+        const picked = await ImagePicker.launchImageLibraryAsync({
+          mediaTypes: ["images"],
+          allowsEditing: true,
+          aspect: [1, 1],
+          quality: 0.8,
+        });
+        if (picked.canceled) return null;
+        const photo = picked.assets[0];
+        if (!photo) return null;
+
+        if (
+          authIdentityRef.current.userId !== expected.userId ||
+          activeBusinessIdRef.current !== expectedOrgId
+        ) {
+          return null;
+        }
+
+        if (expectedOrgId) {
+          if (!expected.token) throw new Error("Please sign in first.");
+          const uploaded = await uploadImage(photo, "organization_logo", {
+            expectedToken: expected.token,
+            expectedUserId: expected.userId,
+            isTargetValid: () =>
+              authIdentityRef.current.userId === expected.userId &&
+              authIdentityRef.current.token === expected.token &&
+              activeBusinessIdRef.current === expectedOrgId,
+          });
+          if (
+            authIdentityRef.current.userId !== expected.userId ||
+            authIdentityRef.current.token !== expected.token ||
+            activeBusinessIdRef.current !== expectedOrgId
+          ) {
+            return null;
+          }
+          const nextLogoUrl = uploaded.mediumUrl || uploaded.fullUrl || uploaded.thumbnailUrl;
+          const updatedOrg = await organizationApi.update(expected.token, expectedOrgId, {
+            logoUrl: nextLogoUrl,
+          });
+          return {
+            kind: "business" as const,
+            expected,
+            expectedOrgId,
+            updatedOrg,
+          };
+        }
+
+        if (!expected.token) throw new Error("Please sign in first.");
+        const uploaded = await uploadImage(photo, "profile", {
+          expectedToken: expected.token,
+          expectedUserId: expected.userId,
+          isTargetValid: () =>
+            authIdentityRef.current.userId === expected.userId &&
+            authIdentityRef.current.token === expected.token &&
+            activeBusinessIdRef.current === null,
+        });
+        if (
+          authIdentityRef.current.userId !== expected.userId ||
+          authIdentityRef.current.token !== expected.token ||
+          activeBusinessIdRef.current !== null
+        ) {
+          return null;
+        }
+        return {
+          kind: "personal" as const,
+          expected,
+          uploaded,
+        };
+      } finally {
+        uploadLockRef.current = false;
       }
-      void client.invalidateQueries({ queryKey: ["me"] });
-      void client.invalidateQueries({ queryKey: ["profiles"] });
+    },
+    onSuccess: (result) => {
+      if (!result) return;
+      if (authIdentityRef.current.userId !== result.expected.userId) return;
+
+      if (result.kind === "business") {
+        updateScopedBusinessCaches(client, result.expected.scopeId, result.updatedOrg);
+        void invalidateOrganizationQueries(
+          client,
+          result.expected.scopeId,
+          result.expectedOrgId,
+        );
+        return;
+      }
+
+      const nextPhotoUrl =
+        result.uploaded.thumbnailUrl || result.uploaded.mediumUrl || result.uploaded.fullUrl;
+      if (nextPhotoUrl) {
+        updateScopedPersonalCaches(client, result.expected.scopeId, {
+          photoUrl: nextPhotoUrl,
+        });
+      }
+      void client.invalidateQueries({ queryKey: queryKeys.me(result.expected.scopeId) });
+      void client.invalidateQueries({ queryKey: ["profiles", result.expected.scopeId] });
     },
     onError: (err: any) => {
-      Alert.alert("Photo Upload Failed", err?.message || "Could not upload your profile picture. Please try again.");
+      Alert.alert("Photo Upload Failed", err?.message || "Could not upload your photo. Please try again.");
     },
   });
 
-  // Save Name & Profile Details
+  // Save Personal Name ONLY (never persists display defaults, browsing location, or business fields)
   const saveName = useMutation({
     mutationFn: async () => {
-      if (nameInput.trim() !== profile.name) {
-        await api(
-          "/users/me",
-          {
-            name: nameInput.trim(),
-            area: displayArea,
-          },
-          "PATCH",
-        );
-      }
+      if (activeBusinessIdRef.current !== null) return null;
+      const expected = { ...authIdentityRef.current };
+      const patch = buildPersonalProfilePatch(profile.name, nameInput);
+      if (!patch) return { expected, patch: null };
+      await api("/users/me", patch, "PATCH", expected.token);
+      return { expected, patch };
     },
-    onSuccess: () => {
+    onSuccess: (result) => {
       setIsEditModalVisible(false);
-      void client.invalidateQueries({ queryKey: ["me"] });
+      if (!result || !result.patch) return;
+      if (authIdentityRef.current.userId !== result.expected.userId) return;
+      updateScopedPersonalCaches(client, result.expected.scopeId, {
+        name: result.patch.name,
+      });
+      auth.updateUser({ name: result.patch.name });
+      void client.invalidateQueries({ queryKey: queryKeys.me(result.expected.scopeId) });
+      void client.invalidateQueries({ queryKey: ["profiles", result.expected.scopeId] });
     },
     onError: (err: any) => {
       setOtpError(err?.message || "Failed to save profile changes.");
@@ -183,7 +293,7 @@ export function CommonIdentityCard({
         throw new Error("We couldn't confirm your OTP was sent. Please try again.");
       }
       setRequestId(res.requestId);
-      setResendAt(Date.now() + (res.resendAfter || 30) * 1000);
+      setResendAt(Date.now() + (res.resendAfter || DEFAULT_OTP_RESEND_AFTER_SECONDS) * 1000);
       setOtpStep("otp_sent");
       setOtpSuccess(`OTP sent to +91 ${cleaned}`);
     } catch (err: any) {
@@ -205,19 +315,25 @@ export function CommonIdentityCard({
       return;
     }
 
+    const expected = { ...authIdentityRef.current };
     try {
       setIsVerifyingOtp(true);
       const res = await verifyPhoneChangeOtp(cleanedPhone, requestId, cleanedOtp);
+      if (authIdentityRef.current.userId !== expected.userId) return;
       const updatedPhone = res.phone || `+91${cleanedPhone}`;
       setCurrentPhone(updatedPhone);
       auth.updateUser({ phone: updatedPhone });
+      updateScopedPersonalCaches(client, expected.scopeId, {
+        phone: updatedPhone,
+        phoneVerified: 1,
+      });
       setIsChangingPhone(false);
       setNewPhoneInput("");
       setOtpStep("idle");
       setOtpCode("");
       setResendAt(0);
       setOtpSuccess("Mobile number updated successfully!");
-      void client.invalidateQueries({ queryKey: ["me"] });
+      void client.invalidateQueries({ queryKey: queryKeys.me(expected.scopeId) });
     } catch (err: any) {
       setOtpError(loginError(err));
     } finally {
@@ -232,16 +348,16 @@ export function CommonIdentityCard({
         {/* Avatar with Camera Button */}
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Change profile photo"
+          accessibilityLabel={isBusinessIdentity ? "Change business logo" : "Change profile photo"}
           disabled={uploadAvatar.isPending}
           onPress={() => uploadAvatar.mutate()}
           style={styles.avatarWrap}
         >
-          {profile.photoUrl ? (
+          {displayPhotoUrl ? (
             <Image
-              source={{ uri: profile.photoUrl }}
+              source={{ uri: displayPhotoUrl }}
               style={[styles.avatar, compact && { width: 52, height: 52, borderRadius: 26, backgroundColor: "#034E3B" }]}
-              accessibilityLabel={profile.name}
+              accessibilityLabel={displayName}
             />
           ) : (
             <View style={[styles.avatarFallback, compact && { width: 52, height: 52, borderRadius: 26, backgroundColor: "#034E3B" }]}>
@@ -251,7 +367,7 @@ export function CommonIdentityCard({
 
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Change profile photo"
+            accessibilityLabel={isBusinessIdentity ? "Change business logo" : "Change profile photo"}
             style={styles.cameraBtn}
             disabled={uploadAvatar.isPending}
             onPress={() => uploadAvatar.mutate()}
@@ -268,7 +384,7 @@ export function CommonIdentityCard({
         <View style={styles.detailsCol}>
           <View style={styles.nameRow}>
             <Text style={[styles.nameText, compact && { fontFamily: Platform.OS === "android" ? "sans-serif" : "System", fontSize: 16, flexShrink: 1 }]} numberOfLines={1}>
-              {profile.name || "Add Your Name"}
+              {displayName}
             </Text>
             {Boolean(profile.phoneVerified) && <View style={[styles.verifiedShield, compact && { backgroundColor: "#034E3B" }]}>
               <Ionicons name="shield-checkmark" size={12} color={compact ? "white" : "#9FE0BF"} />
@@ -292,8 +408,14 @@ export function CommonIdentityCard({
           {/* Location Picker Row */}
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Change location"
-            onPress={() => useLocation.getState().setLocationSheetVisible(true)}
+            accessibilityLabel={isBusinessIdentity ? "Edit business location" : "Change location"}
+            onPress={() => {
+              if (isBusinessIdentity && businessOrg && onEditBusiness) {
+                onEditBusiness(businessOrg.id);
+                return;
+              }
+              useLocation.getState().setLocationSheetVisible(true);
+            }}
             style={[styles.locationPill, compact && { backgroundColor: "#034E3B" }]}
           >
             <Ionicons name="location" size={12} color={compact ? "white" : "#B7D8C8"} />
@@ -307,8 +429,12 @@ export function CommonIdentityCard({
         {/* ── Edit Option at Top-Right Corner ── */}
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Edit profile details"
+          accessibilityLabel={isBusinessIdentity ? "Edit business profile" : "Edit profile details"}
           onPress={() => {
+            if (isBusinessIdentity && businessOrg && onEditBusiness) {
+              onEditBusiness(businessOrg.id);
+              return;
+            }
             setNameInput(profile.name || "");
             setCurrentPhone(activePhone || currentPhone || profile.phone || "");
             setIsChangingPhone(false);

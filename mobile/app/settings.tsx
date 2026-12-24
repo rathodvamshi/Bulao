@@ -3,7 +3,7 @@ import { ActivityIndicator, Alert, AppState, KeyboardAvoidingView, Linking, Moda
 import { router } from "expo-router";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import Constants from "expo-constants";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation } from "@tanstack/react-query";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useAuth } from "../src/auth";
 import { colors } from "../src/components/ui";
@@ -19,7 +19,7 @@ type InfoSheet = "about" | "roles" | "terms" | null;
 export default function SettingsScreen() {
   const auth = useAuth();
   const insets = useSafeAreaInsets();
-  const client = useQueryClient();
+  const userId = auth.user?.id ?? null;
   const [showSignOut, setShowSignOut] = useState(false);
   const [infoSheet, setInfoSheet] = useState<InfoSheet>(null);
   const [expandedRole, setExpandedRole] = useState<"seeker" | "provider" | "service" | null>(null);
@@ -34,18 +34,16 @@ export default function SettingsScreen() {
 
   useEffect(() => {
     let mounted = true;
-    void getAndroidPushEnabled().then((enabled) => { if (mounted) setNotificationsEnabled(enabled); });
+    void getAndroidPushEnabled(userId).then((enabled) => { if (mounted) setNotificationsEnabled(enabled); });
     const subscription = AppState.addEventListener("change", (state) => {
-      if (state === "active") void getAndroidPushEnabled().then((enabled) => { if (mounted) setNotificationsEnabled(enabled); });
+      if (state === "active") void getAndroidPushEnabled(userId).then((enabled) => { if (mounted) setNotificationsEnabled(enabled); });
     });
     return () => { mounted = false; subscription.remove(); };
-  }, []);
+  }, [userId]);
 
   const logoutMutation = useMutation({
-    mutationFn: async () => {
-      await auth.logout();
-      client.clear();
-    },
+    mutationFn: () => auth.logout(),
+    onSuccess: () => setShowSignOut(false),
     onError: () => setShowSignOut(false),
   });
   const reportMutation = useMutation({
@@ -59,7 +57,7 @@ export default function SettingsScreen() {
     setNotificationLoading(true);
     try {
       if (enabled) {
-        const result = await enableAndroidPush();
+        const result = await enableAndroidPush(userId);
         if (result.status !== "enabled") {
           if (result.status === "denied") Alert.alert("Notifications are off", "Allow notifications in your phone settings, then try again.", [{ text: "Cancel", style: "cancel" }, { text: "Open settings", onPress: () => void Linking.openSettings() }]);
           else if (result.status === "expo_go") Alert.alert("App build required", "Push notifications work in the installed Bulao app, not Expo Go.");
@@ -69,7 +67,7 @@ export default function SettingsScreen() {
         }
         setNotificationsEnabled(true);
       } else {
-        await disableAndroidPush();
+        await disableAndroidPush(userId);
         setNotificationsEnabled(false);
       }
     } catch {
@@ -100,7 +98,7 @@ export default function SettingsScreen() {
   return (
     <View style={styles.screen}>
       <View style={[styles.header, { paddingTop: insets.top + 8 }]}>
-        <Pressable accessibilityRole="button" accessibilityLabel="Back" onPress={() => router.back()} style={styles.backButton}><Ionicons name="arrow-back" size={20} color={colors.ink} /></Pressable>
+        <Pressable accessibilityRole="button" accessibilityLabel="Back" onPress={() => (router.canGoBack() ? router.back() : router.replace("/(tabs)"))} style={styles.backButton}><Ionicons name="arrow-back" size={20} color={colors.ink} /></Pressable>
         <Text style={styles.headerTitle}>Settings</Text>
         <View style={styles.headerSpacer} />
       </View>

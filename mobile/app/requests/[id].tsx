@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import * as SecureStore from "expo-secure-store";
+import { toSafeSecureStoreKeySegment } from "../../src/store/secureStorageKey";
 import {
   View,
   Text,
@@ -21,9 +22,17 @@ import Ionicons from "@expo/vector-icons/Ionicons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
 import { api } from "../../src/api/client";
+import { classifyJobLookupFailure } from "../../src/features/provider/activityNotification";
+import { shouldQueryServiceProfileFallback } from "../../src/utils/interactionFlowGuards";
 import { useAuth } from "../../src/auth";
 import { formatDirectPhone } from "@bulao/domain";
 import { invalidateServiceQueries } from "../../src/api/serviceApi";
+import {
+  applyOptimisticServiceRequestCaches,
+  executeServiceRequestAction,
+  invalidateScopedServiceRequestCaches,
+  rollbackServiceRequestCaches,
+} from "../../src/api/serviceRequests";
 import {
   CACHE_TIERS,
   queryKeys,
@@ -141,11 +150,21 @@ function getBadgeMeta(status: string) {
 }
 
 export default function ConnectionDetail() {
-  const { id } = useLocalSearchParams<{ id: string }>();
+  const { id, kind, fallbackTarget } = useLocalSearchParams<{
+    id: string;
+    kind?: string;
+    fallbackTarget?: string;
+  }>();
   const insets = useSafeAreaInsets();
   const { session, user } = useAuth();
-  const scopeId = queryScopeId(user?.id || session?.userId, session?.token);
+  const token = session?.token || null;
+  const userId = user?.id || session?.userId || null;
+  const scopeId = queryScopeId(userId, token);
   const queryClient = useQueryClient();
+  const scopeIdentityRef = useRef({ scopeId, token, userId, id });
+  scopeIdentityRef.current = { scopeId, token, userId, id };
+  const actionLockRef = useRef(false);
+  const reviewLockRef = useRef(false);
   const [reviewSheetVisible, setReviewSheetVisible] = useState(false);
   const [reviewPromptSkipped, setReviewPromptSkipped] = useState(false);
   const [reviewPromptChecked, setReviewPromptChecked] = useState(false);
@@ -163,14 +182,19 @@ export default function ConnectionDetail() {
 
   const serviceFallbackQuery = useQuery({
     queryKey: ["service-profile-fallback", id, scopeId],
-    enabled: Boolean(
-      id &&
-        session?.token &&
-        (detailsQuery.isError || (!detailsQuery.isPending && !detailsQuery.data)),
-    ),
+    enabled: shouldQueryServiceProfileFallback({
+      id,
+      kind,
+      fallbackTarget,
+      hasToken: Boolean(session?.token),
+      detailsIsError: detailsQuery.isError,
+      detailsError: detailsQuery.error,
+      detailsIsPending: detailsQuery.isPending,
+      detailsData: detailsQuery.data,
+    }),
     staleTime: CACHE_TIERS.detail.staleTime,
     gcTime: CACHE_TIERS.detail.gcTime,
-    queryFn: () => api<any>(`/services/${id}`),
+    queryFn: ({ signal }) => api<any>(`/services/${id}`, undefined, "GET", undefined, { signal }),
     retry: false,
   });
 
@@ -183,31 +207,96 @@ export default function ConnectionDetail() {
 
   const actionMutation = useMutation({
     mutationFn: async ({ action, reason }: { action: string; reason?: string }) => {
-      return api(`/applications/${id}/action`, { action, reason });
+      if (actionLockRef.current) return null;
+      actionLockRef.current = true;
+      const expected = { ...scopeIdentityRef.current };
+      try {
+        return await executeServiceRequestAction({
+          id,
+          action,
+          reason,
+          token: expected.token,
+          scopeId: expected.scopeId,
+        });
+      } finally {
+        actionLockRef.current = false;
+      }
     },
-    onSuccess: async () => {
+    onMutate: async ({ action, reason }) => {
+      const expectedScopeId = scopeIdentityRef.current.scopeId;
+      if (detailsQuery.data?.kind !== "service") {
+        return { expectedScopeId, snapshot: null };
+      }
+      const snapshot = applyOptimisticServiceRequestCaches(
+        queryClient,
+        expectedScopeId,
+        {
+          id,
+          action,
+          reason,
+          isProvider: Boolean(detailsQuery.data?.isOwner),
+          serviceId: detailsQuery.data?.serviceId,
+        },
+      );
+      return { expectedScopeId, snapshot };
+    },
+    onSuccess: async (res) => {
+      if (!res) return;
+      const expectedScopeId = scopeIdentityRef.current.scopeId;
       await detailsQuery.refetch();
-      await invalidateServiceQueries(queryClient);
-      await queryClient.invalidateQueries({ queryKey: ["activity"] });
-      await queryClient.invalidateQueries({ queryKey: ["activity-interactions"] });
-      await queryClient.invalidateQueries({ queryKey: ["connection", id] });
+      await invalidateScopedServiceRequestCaches(queryClient, expectedScopeId, {
+        serviceId: detailsQuery.data?.serviceId,
+        connectionId: id,
+      });
+      await invalidateServiceQueries(queryClient, expectedScopeId);
     },
-    onError: (err: any) => {
+    onError: (err: any, _variables, context) => {
+      if (
+        context?.snapshot &&
+        scopeIdentityRef.current.scopeId === context.expectedScopeId
+      ) {
+        rollbackServiceRequestCaches(
+          queryClient,
+          context.expectedScopeId,
+          context.snapshot.previousItem,
+          context.snapshot.affectedListingKeys,
+          {
+            mutationSeq: context.snapshot.mutationSeq,
+            previousDetail: context.snapshot.previousDetail,
+            recordId: id,
+          },
+        );
+      }
       Alert.alert("Action Failed", err?.message || "Could not complete this action. Please retry.");
     },
   });
 
   const reviewMutation = useMutation({
-    mutationFn: () => api("/reviews", { interactionId: id, stars: reviewStars, body: reviewBody.trim() }),
-    onSuccess: async () => {
+    mutationFn: async () => {
+      if (reviewLockRef.current || !reviewStars) return null;
+      reviewLockRef.current = true;
+      const expected = { ...scopeIdentityRef.current };
+      try {
+        const res = await api("/reviews", { interactionId: id, stars: reviewStars, body: reviewBody.trim() });
+        return { res, expected };
+      } finally {
+        reviewLockRef.current = false;
+      }
+    },
+    onSuccess: async (payload) => {
+      if (!payload) return;
+      if (scopeIdentityRef.current.scopeId !== payload.expected.scopeId) return;
       setReviewPromptSkipped(true);
       setReviewSheetVisible(false);
-      if (id && Platform.OS !== "web") await SecureStore.setItemAsync(`job_review_skipped_${id}`, "1").catch(() => undefined);
+      if (id && Platform.OS !== "web") {
+        await SecureStore.setItemAsync(`job_review_skipped_${toSafeSecureStoreKeySegment(id)}`, "1").catch(() => undefined);
+      }
       await detailsQuery.refetch();
-      await invalidateServiceQueries(queryClient);
-      await queryClient.invalidateQueries({ queryKey: ["activity"] });
-      await queryClient.invalidateQueries({ queryKey: ["activity-interactions"] });
-      await queryClient.invalidateQueries({ queryKey: ["connection", id] });
+      await invalidateScopedServiceRequestCaches(queryClient, payload.expected.scopeId, {
+        serviceId: detailsQuery.data?.serviceId,
+        connectionId: id,
+      });
+      await invalidateServiceQueries(queryClient, payload.expected.scopeId);
     },
   });
 
@@ -216,7 +305,10 @@ export default function ConnectionDetail() {
       api(`/applications/${id}/offline-payment`, { action }),
     onSuccess: async () => {
       await detailsQuery.refetch();
-      await queryClient.invalidateQueries({ queryKey: ["activity-interactions"] });
+      await invalidateScopedServiceRequestCaches(queryClient, scopeId, {
+        serviceId: detailsQuery.data?.serviceId,
+        connectionId: id,
+      });
     },
     onError: (err: any) => {
       void detailsQuery.refetch();
@@ -265,7 +357,7 @@ export default function ConnectionDetail() {
       setReviewPromptChecked(true);
       return;
     }
-    SecureStore.getItemAsync(`job_review_skipped_${id}`)
+    SecureStore.getItemAsync(`job_review_skipped_${toSafeSecureStoreKeySegment(id)}`)
       .then((value) => {
         if (!current) return;
         setReviewPromptSkipped(value === "1");
@@ -300,7 +392,7 @@ export default function ConnectionDetail() {
     setReviewPromptSkipped(true);
     setReviewStars(0);
     setReviewBody("");
-    if (id && Platform.OS !== "web") void SecureStore.setItemAsync(`job_review_skipped_${id}`, "1").catch(() => undefined);
+    if (id && Platform.OS !== "web") void SecureStore.setItemAsync(`job_review_skipped_${toSafeSecureStoreKeySegment(id)}`, "1").catch(() => undefined);
   };
 
   const openReviewPrompt = () => {
@@ -331,7 +423,10 @@ export default function ConnectionDetail() {
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Go back"
-            onPress={() => router.back()}
+            onPress={() => {
+              if (router.canGoBack()) router.back();
+              else router.replace(item?.kind === "service" || kind === "service" ? "/service-requests" : "/find-work");
+            }}
             style={styles.backButton}
           >
             <Ionicons name="chevron-back" size={24} color={dash.ink} />
@@ -419,12 +514,30 @@ export default function ConnectionDetail() {
               </Pressable>
             </View>
           </View>
-        ) : detailsQuery.isError || !item ? (
+        ) : detailsQuery.isError || !item ? (() => {
+          const rawFailure = detailsQuery.isError
+            ? classifyJobLookupFailure(detailsQuery.error)
+            : { kind: "deleted" as const, message: "This request was deleted or is no longer available." };
+          const failure =
+            kind === "service" && rawFailure?.kind === "unauthorized"
+              ? { ...rawFailure, message: "You don't have access to this service request." }
+              : kind === "service" && rawFailure?.kind === "deleted"
+                ? { ...rawFailure, message: "This service request was deleted or is no longer available." }
+                : rawFailure;
+          const errorTitle =
+            failure?.kind === "network"
+              ? "Connection Error"
+              : failure?.kind === "unauthorized"
+                ? "Access Restricted"
+                : failure?.kind === "server"
+                  ? "Could Not Load Request"
+                  : "Job or Request Unavailable";
+          return (
           <View style={styles.errorCard}>
-            <Ionicons name="alert-circle-outline" size={48} color="#B91C1C" />
-            <Text style={styles.errorTitle}>Job or Request Unavailable</Text>
+            <Ionicons name={failure?.kind === "network" ? "cloud-offline-outline" : "alert-circle-outline"} size={48} color="#B91C1C" />
+            <Text style={styles.errorTitle}>{errorTitle}</Text>
             <Text style={styles.errorSub}>
-              {detailsQuery.error?.message || "This job was deleted or is no longer available."}
+              {failure?.message || "This job or request was deleted or is no longer available."}
             </Text>
             <View style={{ flexDirection: "row", gap: 10, marginTop: 16 }}>
               <Pressable
@@ -441,7 +554,8 @@ export default function ConnectionDetail() {
               </Pressable>
             </View>
           </View>
-        ) : (
+          );
+        })() : (
           <>
             {/* Status Card */}
             <View style={styles.mainCard}>
@@ -988,7 +1102,11 @@ export default function ConnectionDetail() {
 
             <Pressable
               disabled={reviewStars === 0 || reviewMutation.isPending}
-              onPress={() => reviewMutation.mutate()}
+              onPress={() => {
+                if (!reviewLockRef.current && !reviewMutation.isPending) {
+                  reviewMutation.mutate();
+                }
+              }}
               style={[styles.reviewSubmitButton, (reviewStars === 0 || reviewMutation.isPending) && styles.reviewSubmitDisabled]}
               accessibilityRole="button"
             >

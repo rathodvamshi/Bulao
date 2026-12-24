@@ -125,7 +125,7 @@ export function ServiceRequestCard({
     }
     router.push({
       pathname: "/requests/[id]",
-      params: { id: request.id },
+      params: { id: request.id, kind: "service" },
     });
   };
 

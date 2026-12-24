@@ -24,6 +24,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { AppPressable } from "./AppPressable";
 import { api } from "../api/client";
 import { invalidateJobLifecycleQueries } from "../api/jobLifecycleCache";
+import { resolveCompletionSheetTransition } from "../utils/interactionFlowGuards";
 
 export type CompletionInteraction = {
   id: string;
@@ -137,9 +138,21 @@ export function JobCompletionConfirmationSheet({
 
   const closingRef = useRef(false);
   const isBusyRef = useRef(false);
-  const isConfirmingRef = useRef(false);
-  const isSubmittingReviewRef = useRef(false);
+  const actionLockRef = useRef<"confirm" | "reject" | "review" | null>(null);
+  const reviewNavLockRef = useRef(false);
+  const activeInteractionIdRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   isBusyRef.current = isBusy || isSubmittingReview;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      activeInteractionIdRef.current = null;
+    };
+  }, []);
 
   // Accessibility reduced motion check
   const [reduceMotion, setReduceMotion] = useState(false);
@@ -159,12 +172,19 @@ export function JobCompletionConfirmationSheet({
       if (closingRef.current || isBusyRef.current) return;
       closingRef.current = true;
 
+      const finishClose = () => {
+        closingRef.current = false;
+        activeInteractionIdRef.current = null;
+        if (mountedRef.current) {
+          setMounted(false);
+        }
+        onComplete?.();
+      };
+
       if (reduceMotion) {
         translateY.setValue(sheetHeight);
         backdropOpacity.setValue(0);
-        closingRef.current = false;
-        setMounted(false);
-        onComplete?.();
+        finishClose();
         return;
       }
 
@@ -182,21 +202,32 @@ export function JobCompletionConfirmationSheet({
           useNativeDriver: true,
         }),
       ]).start(({ finished }) => {
-        if (!finished) return;
-        closingRef.current = false;
-        setMounted(false);
-        onComplete?.();
+        if (!finished) {
+          closingRef.current = false;
+          return;
+        }
+        finishClose();
       });
     },
     [backdropOpacity, reduceMotion, sheetHeight, translateY]
   );
 
-  // Reset & Entrance Animation
+  // Initialize state ONLY when opening a distinct interaction; preserve user input on rerenders
+  const interactionId = interaction?.id ?? null;
+  const interactionStatus = interaction?.status ?? null;
   useEffect(() => {
-    if (visible && interaction) {
+    const transition = resolveCompletionSheetTransition({
+      visible,
+      interactionId,
+      interactionStatus,
+      activeInteractionId: activeInteractionIdRef.current,
+    });
+
+    if (transition.action === "initialize") {
       closingRef.current = false;
-      const initialStep: SheetStep = interaction.status === "COMPLETED" ? "rating" : "prompt";
-      setStep(initialStep);
+      reviewNavLockRef.current = false;
+      activeInteractionIdRef.current = transition.nextActiveInteractionId;
+      setStep(transition.initialStep);
       setIsBusy(false);
       setErrorMessage(null);
       setStars(0);
@@ -234,9 +265,21 @@ export function JobCompletionConfirmationSheet({
         ]).start();
       }
     } else if (!visible && mounted && !closingRef.current) {
-      animateOut(onClose);
+      animateOut(() => onCloseRef.current());
     }
-  }, [visible, interaction, mounted, animateOut, onClose, reduceMotion, sheetHeight, backdropOpacity, stepOpacity, successScale, translateY]);
+  }, [
+    visible,
+    interactionId,
+    interactionStatus,
+    mounted,
+    animateOut,
+    reduceMotion,
+    sheetHeight,
+    backdropOpacity,
+    stepOpacity,
+    successScale,
+    translateY,
+  ]);
 
   // Android Back Handler
   useEffect(() => {
@@ -253,12 +296,12 @@ export function JobCompletionConfirmationSheet({
         transitionToStep("success");
         return true;
       }
-      animateOut(onClose);
+      animateOut(() => onCloseRef.current());
       return true;
     });
 
     return () => backHandler.remove();
-  }, [mounted, visible, step, animateOut, onClose]);
+  }, [mounted, visible, step, animateOut]);
 
   // Smooth step transition helper
   const transitionToStep = (nextStep: SheetStep) => {
@@ -323,7 +366,7 @@ export function JobCompletionConfirmationSheet({
         onPanResponderRelease: (_, gestureState) => {
           if (isBusyRef.current) return;
           if (gestureState.dy > 120 || gestureState.vy > 0.6) {
-            animateOut(onClose);
+            animateOut(() => onCloseRef.current());
           } else {
             Animated.spring(translateY, {
               toValue: 0,
@@ -334,13 +377,13 @@ export function JobCompletionConfirmationSheet({
           }
         },
       }),
-    [animateOut, onClose, translateY]
+    [animateOut, translateY]
   );
 
   // Final completion confirmation handler -> leads into Rating step!
   const handleFinalConfirm = async () => {
-    if (!interaction || isConfirmingRef.current || isBusy) return;
-    isConfirmingRef.current = true;
+    if (!interaction || actionLockRef.current !== null || isBusy || isSubmittingReview) return;
+    actionLockRef.current = "confirm";
     setIsBusy(true);
     setErrorMessage(null);
 
@@ -350,6 +393,7 @@ export function JobCompletionConfirmationSheet({
 
     try {
       const result = await onConfirm(interaction);
+      if (!mountedRef.current) return;
       if (Platform.OS === "android") {
         Vibration.vibrate(25);
       }
@@ -364,17 +408,20 @@ export function JobCompletionConfirmationSheet({
         transitionToStep("success");
       }
     } catch (err: any) {
-      setErrorMessage(
-        err instanceof Error ? err.message : "Couldn't confirm completion. Please check your connection and try again."
-      );
+      if (mountedRef.current) {
+        setErrorMessage(
+          err instanceof Error ? err.message : "Couldn't confirm completion. Please check your connection and try again."
+        );
+      }
     } finally {
-      setIsBusy(false);
-      isConfirmingRef.current = false;
+      actionLockRef.current = null;
+      if (mountedRef.current) setIsBusy(false);
     }
   };
 
   const handleRejectCompletion = async () => {
-    if (!interaction || isBusy) return;
+    if (!interaction || actionLockRef.current !== null || isBusy || isSubmittingReview) return;
+    actionLockRef.current = "reject";
     setIsBusy(true);
     setErrorMessage(null);
     try {
@@ -388,11 +435,15 @@ export function JobCompletionConfirmationSheet({
         queryClient.invalidateQueries({ queryKey: ["provider-completion-activity"] }),
         queryClient.invalidateQueries({ queryKey: ["seeker-completion-activity"] }),
       ]);
-      onClose();
+      activeInteractionIdRef.current = null;
+      if (mountedRef.current) onCloseRef.current();
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Couldn't report that the work is incomplete. Please try again.");
+      if (mountedRef.current) {
+        setErrorMessage(err instanceof Error ? err.message : "Couldn't report that the work is incomplete. Please try again.");
+      }
     } finally {
-      setIsBusy(false);
+      actionLockRef.current = null;
+      if (mountedRef.current) setIsBusy(false);
     }
   };
 
@@ -407,8 +458,8 @@ export function JobCompletionConfirmationSheet({
 
   // Submit Rating & Feedback handler
   const handleReviewSubmit = async () => {
-    if (!interaction || stars === 0 || isSubmittingReviewRef.current || isSubmittingReview) return;
-    isSubmittingReviewRef.current = true;
+    if (!interaction || stars === 0 || actionLockRef.current !== null || isBusy || isSubmittingReview) return;
+    actionLockRef.current = "review";
     setIsSubmittingReview(true);
     setReviewError(null);
 
@@ -436,30 +487,34 @@ export function JobCompletionConfirmationSheet({
         queryClient.invalidateQueries({ queryKey: ["seeker-completion-activity"] }),
       ]);
 
+      if (!mountedRef.current) return;
       if (Platform.OS === "android") {
         Vibration.vibrate([0, 30, 60, 30]);
       }
       setReviewSubmitted(true);
       transitionToStep("success");
     } catch (err: any) {
-      setReviewError(
-        err instanceof Error ? err.message : "Couldn't save your rating. Please try again."
-      );
+      if (mountedRef.current) {
+        setReviewError(
+          err instanceof Error ? err.message : "Couldn't save your rating. Please try again."
+        );
+      }
     } finally {
-      setIsSubmittingReview(false);
-      isSubmittingReviewRef.current = false;
+      actionLockRef.current = null;
+      if (mountedRef.current) setIsSubmittingReview(false);
     }
   };
 
   const handleDismiss = () => {
-    animateOut(onClose);
+    animateOut(() => onCloseRef.current());
   };
 
   const handleReview = () => {
-    if (!interaction) return;
+    if (!interaction || reviewNavLockRef.current || isBusyRef.current) return;
+    reviewNavLockRef.current = true;
     animateOut(() => {
       onReviewJob?.(interaction);
-      onClose();
+      onCloseRef.current();
     });
   };
 
@@ -479,7 +534,7 @@ export function JobCompletionConfirmationSheet({
       animationType="none"
       statusBarTranslucent
       onRequestClose={() => {
-        if (!isBusyRef.current) animateOut(onClose);
+        if (!isBusyRef.current) animateOut(() => onCloseRef.current());
       }}
     >
       <KeyboardAvoidingView

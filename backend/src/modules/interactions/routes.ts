@@ -20,6 +20,88 @@ type Interaction = {
   worker_confirmed_at: number | null;
   kind: string;
 };
+const COMPLETED_AT_EXPR =
+  "MAX(COALESCE(i.worker_confirmed_at, i.created_at), COALESCE(i.owner_confirmed_at, i.created_at))";
+
+type PaginationCursor = {
+  ts: number;
+  id: string;
+};
+
+function parsePaginationCursor(raw?: string | null): PaginationCursor | null {
+  if (!raw) return null;
+  const match = raw.trim().match(/^(-?\d+):(.+)$/);
+  if (!match) return null;
+  const ts = Number(match[1]);
+  const id = match[2];
+  if (!Number.isSafeInteger(ts) || !id) return null;
+  return { ts, id };
+}
+
+function encodePaginationCursor(ts: unknown, id: unknown): string | null {
+  const num = Number(ts);
+  if (!Number.isFinite(num) || typeof id !== "string" || !id) return null;
+  return `${Math.trunc(num)}:${id}`;
+}
+
+function buildStatusFilterClause(filterGroup?: string | null, exactStatus?: string | null): {
+  clause: string;
+  params: string[];
+  isCompletedSort: boolean;
+} {
+  if (filterGroup === "all") {
+    return {
+      clause: " AND i.status IN ('PENDING', 'ACCEPTED', 'IN_PROGRESS')",
+      params: [],
+      isCompletedSort: false,
+    };
+  }
+  if (filterGroup === "PENDING") {
+    return { clause: " AND i.status = 'PENDING'", params: [], isCompletedSort: false };
+  }
+  if (filterGroup === "ACCEPTED") {
+    return {
+      clause: " AND i.status IN ('ACCEPTED', 'IN_PROGRESS')",
+      params: [],
+      isCompletedSort: false,
+    };
+  }
+  if (filterGroup === "COMPLETED" || filterGroup === "history") {
+    return { clause: " AND i.status = 'COMPLETED'", params: [], isCompletedSort: true };
+  }
+  if (filterGroup === "CANCELLED") {
+    return {
+      clause:
+        " AND i.status IN ('CANCELLED', 'CANCELLED_BY_SEEKER', 'CANCELLED_BY_PROVIDER', 'WITHDRAWN', 'REJECTED')",
+      params: [],
+      isCompletedSort: false,
+    };
+  }
+  if (exactStatus === "history" || exactStatus === "COMPLETED") {
+    return { clause: " AND i.status = 'COMPLETED'", params: [], isCompletedSort: true };
+  }
+  if (exactStatus) {
+    return { clause: " AND i.status = ?", params: [exactStatus], isCompletedSort: false };
+  }
+  return { clause: "", params: [], isCompletedSort: false };
+}
+
+function normalizeCountsRow(row?: {
+  allActive?: number | null;
+  pending?: number | null;
+  accepted?: number | null;
+  completed?: number | null;
+  cancelled?: number | null;
+}) {
+  return {
+    all: Number(row?.allActive || 0),
+    PENDING: Number(row?.pending || 0),
+    ACCEPTED: Number(row?.accepted || 0),
+    COMPLETED: Number(row?.completed || 0),
+    CANCELLED: Number(row?.cancelled || 0),
+  };
+}
+
 export const interactions = new Hono<AppEnv>();
 interactions.use("*", requireAuth);
 
@@ -27,9 +109,53 @@ interactions.get("/history", async (c) => {
   const uid = c.get("userId");
   const role = z.enum(["seeker", "provider"]).catch("seeker").parse(c.req.query("role") || "seeker");
   const limit = Math.min(Math.max(Number(c.req.query("limit") || 15), 1), 50);
-  const offset = Math.max(Number(c.req.query("offset") || 0), 0);
+  const cursor = parsePaginationCursor(c.req.query("cursor"));
+  const offset = cursor ? 0 : Math.max(Number(c.req.query("offset") || 0), 0);
+  const includeCounts = c.req.query("includeCounts") === "1";
 
   const userCondition = role === "seeker" ? "i.worker_id = ?" : "i.owner_id = ?";
+  const baseCompletedWhere = `
+    WHERE ${userCondition} AND i.kind = 'job' AND i.status = 'COMPLETED'
+      AND NOT EXISTS (SELECT 1 FROM user_hidden_interaction_history h WHERE h.user_id=? AND h.interaction_id=i.id)
+      AND i.owner_id != i.worker_id
+      AND (j.id IS NULL OR j.owner_id = i.owner_id)
+  `;
+  const cursorClause = cursor
+    ? ` AND (${COMPLETED_AT_EXPR} < ? OR (${COMPLETED_AT_EXPR} = ? AND i.id < ?))`
+    : "";
+  const rowParams: unknown[] = [uid, uid, uid, uid, uid, uid, uid, uid];
+  if (cursor) {
+    rowParams.push(cursor.ts, cursor.ts, cursor.id);
+  }
+  rowParams.push(limit + 1);
+  if (!cursor) {
+    rowParams.push(offset);
+  }
+
+  const countSql = includeCounts
+    ? `
+      SELECT
+        SUM(CASE WHEN i.status = 'COMPLETED' THEN 1 ELSE 0 END) AS count,
+        SUM(CASE WHEN i.status IN ('PENDING', 'ACCEPTED', 'IN_PROGRESS') THEN 1 ELSE 0 END) AS allActive,
+        SUM(CASE WHEN i.status = 'PENDING' THEN 1 ELSE 0 END) AS pending,
+        SUM(CASE WHEN i.status IN ('ACCEPTED', 'IN_PROGRESS') THEN 1 ELSE 0 END) AS accepted,
+        SUM(CASE WHEN i.status = 'COMPLETED' THEN 1 ELSE 0 END) AS completed,
+        SUM(CASE WHEN i.status IN ('CANCELLED', 'CANCELLED_BY_SEEKER', 'CANCELLED_BY_PROVIDER', 'WITHDRAWN', 'REJECTED') THEN 1 ELSE 0 END) AS cancelled
+      FROM interactions i
+      LEFT JOIN jobs j ON j.id = i.job_id
+      WHERE ${userCondition} AND i.kind = 'job'
+        AND NOT EXISTS (SELECT 1 FROM user_hidden_interaction_history h WHERE h.user_id=? AND h.interaction_id=i.id)
+        AND i.owner_id != i.worker_id
+        AND i.job_id IS NOT NULL AND j.id IS NOT NULL AND j.owner_id = i.owner_id
+        AND (i.status = 'COMPLETED' OR i.accepted_at IS NOT NULL OR j.status != 'DELETED')
+    `
+    : `
+      SELECT COUNT(*) as count
+      FROM interactions i
+      LEFT JOIN jobs j ON j.id = i.job_id
+      ${baseCompletedWhere}
+    `;
+
   const [rows, totalRes] = await Promise.all([
     c.env.DB.prepare(`
       SELECT
@@ -45,7 +171,7 @@ interactions.get("/history", async (c) => {
         i.completion_rejected_at AS completionRejectedAt,
         i.completion_rejected_by AS completionRejectedBy,
         i.completion_rejection_reason AS completionRejectionReason,
-        MAX(COALESCE(i.worker_confirmed_at, i.created_at), COALESCE(i.owner_confirmed_at, i.created_at)) AS completedAt,
+        ${COMPLETED_AT_EXPR} AS completedAt,
         i.created_at AS createdAt,
         i.accepted_at AS acceptedAt,
         COALESCE(NULLIF(j.title, ''), r.name, 'Work Opportunity') AS title,
@@ -55,6 +181,9 @@ interactions.get("/history", async (c) => {
         COALESCE(i.pay_unit_snapshot, j.pay_unit) AS payUnit,
         COALESCE(i.area, j.area) AS area,
         j.starts_at AS startsAt,
+        NULLIF(TRIM(j.hours), '') AS hours,
+        NULLIF(TRIM(j.start_time), '') AS startTime,
+        NULLIF(TRIM(j.end_time), '') AS endTime,
         u.id AS otherId,
         u.name AS otherName,
         u.photo_url AS otherPhotoUrl,
@@ -68,30 +197,32 @@ interactions.get("/history", async (c) => {
       LEFT JOIN roles r ON r.id = j.role_id
       LEFT JOIN categories c ON c.id = j.category_id
       JOIN users u ON u.id = CASE WHEN i.owner_id = ? THEN i.worker_id ELSE i.owner_id END
-      WHERE ${userCondition} AND i.kind = 'job' AND i.status = 'COMPLETED'
-        AND NOT EXISTS (SELECT 1 FROM user_hidden_interaction_history h WHERE h.user_id=? AND h.interaction_id=i.id)
-      ORDER BY MAX(COALESCE(i.worker_confirmed_at, i.created_at), COALESCE(i.owner_confirmed_at, i.created_at)) DESC, i.id DESC
-      LIMIT ? OFFSET ?
-    `).bind(uid, uid, uid, uid, uid, uid, uid, uid, limit, offset).all(),
-    c.env.DB.prepare(`
-      SELECT COUNT(*) as count FROM interactions i
-      WHERE ${userCondition} AND i.kind = 'job' AND i.status = 'COMPLETED'
-        AND NOT EXISTS (SELECT 1 FROM user_hidden_interaction_history h WHERE h.user_id=? AND h.interaction_id=i.id)
-    `).bind(uid, uid).first<{ count: number }>(),
+      ${baseCompletedWhere}
+      ${cursorClause}
+      ORDER BY ${COMPLETED_AT_EXPR} DESC, i.id DESC
+      LIMIT ?${cursor ? "" : " OFFSET ?"}
+    `).bind(...rowParams).all(),
+    c.env.DB.prepare(countSql).bind(uid, uid).first<any>(),
   ]);
 
-  const total = Number(totalRes?.count || 0);
-  const items = (rows.results || []).map((row: any) => ({
+  const rawResults = rows.results || [];
+  const hasMore = rawResults.length > limit;
+  const items = rawResults.slice(0, limit).map((row: any) => ({
     ...row,
     otherPhone: null,
   }));
+  const total = Number(totalRes?.count || 0);
+  const lastItem = items[items.length - 1] as any;
+  const nextCursor = hasMore && lastItem ? encodePaginationCursor(lastItem.completedAt, lastItem.id) : null;
 
   return ok(c, {
     items,
     total,
-    hasMore: offset + items.length < total,
+    hasMore,
+    nextCursor,
     limit,
     offset,
+    ...(includeCounts ? { counts: normalizeCountsRow(totalRes) } : {}),
   });
 });
 
@@ -100,10 +231,17 @@ interactions.get("/", async (c) => {
   const kind = c.req.query("kind") || "job";
   const role = c.req.query("role"); // "seeker" | "provider" | undefined
   const statusFilter = c.req.query("status"); // optional status filter
+  const filterGroup = c.req.query("filter"); // optional UI filter group: all | PENDING | ACCEPTED | COMPLETED | CANCELLED
   const serviceId = c.req.query("serviceId");
   const jobId = c.req.query("jobId");
-  const limit = Math.min(Math.max(Number(c.req.query("limit") || 50), 1), 100);
-  const offset = Math.max(Number(c.req.query("offset") || 0), 0);
+  const paginated = c.req.query("paginated") === "1" || c.req.query("paginated") === "true";
+  const maxLimit = paginated ? 50 : 100;
+  const defaultLimit = paginated ? 15 : 50;
+  const limit = Math.min(Math.max(Number(c.req.query("limit") || defaultLimit), 1), maxLimit);
+  const cursor = parsePaginationCursor(c.req.query("cursor"));
+  const offset = cursor ? 0 : Math.max(Number(c.req.query("offset") || 0), 0);
+  const includeCounts = paginated && c.req.query("includeCounts") === "1";
+  const targetId = c.req.query("targetId")?.trim() || undefined;
 
   if (serviceId && role === "provider") {
     const sp = await c.env.DB.prepare(
@@ -121,18 +259,18 @@ interactions.get("/", async (c) => {
   }
 
   let userCondition = "(i.owner_id = ? OR i.worker_id = ?)";
-  const params: any[] = [];
+  const userParams: string[] = [];
   if (role === "seeker") {
     userCondition = "i.worker_id = ?";
-    params.push(uid);
+    userParams.push(uid);
   } else if (role === "provider") {
     userCondition = "i.owner_id = ?";
-    params.push(uid);
+    userParams.push(uid);
   } else {
-    params.push(uid, uid);
+    userParams.push(uid, uid);
   }
 
-  let sql = `
+  const selectColumnsSql = `
     SELECT 
       i.id,
       i.kind,
@@ -146,7 +284,7 @@ interactions.get("/", async (c) => {
       i.completion_rejected_at AS completionRejectedAt,
       i.completion_rejected_by AS completionRejectedBy,
       i.completion_rejection_reason AS completionRejectionReason,
-      MAX(COALESCE(i.worker_confirmed_at, i.created_at), COALESCE(i.owner_confirmed_at, i.created_at)) AS completedAt,
+      ${COMPLETED_AT_EXPR} AS completedAt,
       i.created_at AS createdAt,
       i.accepted_at AS acceptedAt,
       i.rejected_at AS rejectedAt,
@@ -162,8 +300,9 @@ interactions.get("/", async (c) => {
       CASE WHEN i.kind='service' THEN s.pricing_model ELSE j.pay_unit END AS payUnit,
       COALESCE(i.area,j.area) AS area,
       j.starts_at AS startsAt,
-      COALESCE(j.start_time, '09:00') AS startTime,
-      COALESCE(j.end_time, '17:00') AS endTime,
+      NULLIF(TRIM(j.hours), '') AS hours,
+      NULLIF(TRIM(j.start_time), '') AS startTime,
+      NULLIF(TRIM(j.end_time), '') AS endTime,
       u.id AS otherId,
       u.name AS otherName,
       CASE WHEN i.status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED') AND u.suspended=0 AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.user_id=i.owner_id AND b.target_id=i.worker_id) OR (b.user_id=i.worker_id AND b.target_id=i.owner_id)) THEN u.phone ELSE NULL END AS otherPhone,
@@ -175,6 +314,9 @@ interactions.get("/", async (c) => {
       (SELECT body FROM reviews WHERE interaction_id=i.id AND author_id=?) AS myFeedback,
       (SELECT stars FROM reviews WHERE interaction_id=i.id AND target_id=?) AS receivedRating,
       (SELECT body FROM reviews WHERE interaction_id=i.id AND target_id=?) AS receivedFeedback
+  `;
+
+  const fromWhereBaseSql = `
     FROM interactions i
     LEFT JOIN jobs j ON j.id = i.job_id
     LEFT JOIN roles r ON r.id = j.role_id
@@ -192,42 +334,112 @@ interactions.get("/", async (c) => {
       )
   `;
 
-  // Five review lookups and one participant join precede the user filter values.
-  params.unshift(uid, uid, uid, uid, uid, uid);
-  params.push(kind);
-  params.push(uid);
-
+  const scopedBaseParams: unknown[] = [...userParams, kind, uid];
+  let scopeClauses = "";
   if (serviceId) {
-    sql += " AND i.service_id = ?";
-    params.push(serviceId);
+    scopeClauses += " AND i.service_id = ?";
+    scopedBaseParams.push(serviceId);
   }
   if (jobId) {
-    sql += " AND i.job_id = ?";
-    params.push(jobId);
+    scopeClauses += " AND i.job_id = ?";
+    scopedBaseParams.push(jobId);
   }
 
-  if (statusFilter === "history" || statusFilter === "COMPLETED") {
-    sql += " AND i.status = 'COMPLETED'";
-  } else if (statusFilter) {
-    sql += " AND i.status = ?";
-    params.push(statusFilter);
+  const filterInfo = buildStatusFilterClause(filterGroup, statusFilter);
+  const sortExpr = filterInfo.isCompletedSort ? COMPLETED_AT_EXPR : "i.created_at";
+  let filterAndCursorClauses = filterInfo.clause;
+  const listParams: unknown[] = [uid, uid, uid, uid, uid, uid, ...scopedBaseParams, ...filterInfo.params];
+
+  if (cursor) {
+    filterAndCursorClauses += ` AND (${sortExpr} < ? OR (${sortExpr} = ? AND i.id < ?))`;
+    listParams.push(cursor.ts, cursor.ts, cursor.id);
   }
 
-  if (statusFilter === "history" || statusFilter === "COMPLETED") {
-    sql += " ORDER BY MAX(COALESCE(i.worker_confirmed_at, i.created_at), COALESCE(i.owner_confirmed_at, i.created_at)) DESC, i.id DESC";
-  } else {
-    sql += " ORDER BY i.created_at DESC, i.id DESC";
+  const fetchLimit = paginated ? limit + 1 : limit;
+  const orderPrefix =
+    kind === "job" && !filterInfo.isCompletedSort && !filterGroup
+      ? "CASE WHEN i.status IN ('PENDING','ACCEPTED','IN_PROGRESS','COMPLETED') THEN 0 ELSE 1 END ASC, "
+      : "";
+  const listSql = `
+    ${selectColumnsSql}
+    ${fromWhereBaseSql}
+    ${scopeClauses}
+    ${filterAndCursorClauses}
+    ORDER BY ${orderPrefix}${sortExpr} DESC, i.id DESC
+    LIMIT ?${cursor ? "" : " OFFSET ?"}
+  `;
+  listParams.push(fetchLimit);
+  if (!cursor) {
+    listParams.push(offset);
   }
 
-  sql += " LIMIT ? OFFSET ?";
-  params.push(limit, offset);
+  const countsPromise = includeCounts
+    ? c.env.DB.prepare(`
+        SELECT
+          SUM(CASE WHEN i.status IN ('PENDING', 'ACCEPTED', 'IN_PROGRESS') THEN 1 ELSE 0 END) AS allActive,
+          SUM(CASE WHEN i.status = 'PENDING' THEN 1 ELSE 0 END) AS pending,
+          SUM(CASE WHEN i.status IN ('ACCEPTED', 'IN_PROGRESS') THEN 1 ELSE 0 END) AS accepted,
+          SUM(CASE WHEN i.status = 'COMPLETED' THEN 1 ELSE 0 END) AS completed,
+          SUM(CASE WHEN i.status IN ('CANCELLED', 'CANCELLED_BY_SEEKER', 'CANCELLED_BY_PROVIDER', 'WITHDRAWN', 'REJECTED') THEN 1 ELSE 0 END) AS cancelled
+        ${fromWhereBaseSql}
+        ${scopeClauses}
+      `)
+        .bind(uid, ...scopedBaseParams)
+        .first<any>()
+    : Promise.resolve(null);
 
-  const rows = await c.env.DB.prepare(sql).bind(...params).all();
-  const results = dedupeLatestJobApplications((rows.results || []).map((row: any) => ({
+  const [rows, countsRow] = await Promise.all([
+    c.env.DB.prepare(listSql).bind(...listParams).all(),
+    countsPromise,
+  ]);
+
+  const mapRow = (row: any) => ({
     ...row,
     otherPhone: row.otherPhone ? formatDirectPhone(row.otherPhone) : null,
-  })));
-  return ok(c, results);
+  });
+
+  const rawRows = (rows.results || []).map(mapRow);
+  const hasMore = paginated && rawRows.length > limit;
+  const slicedRows = paginated ? rawRows.slice(0, limit) : rawRows;
+  const results = dedupeLatestJobApplications(slicedRows);
+
+  if (!paginated) {
+    return ok(c, results);
+  }
+
+  let targetItem: any = null;
+  if (targetId) {
+    targetItem = results.find((item: any) => item.id === targetId) ?? null;
+    if (!targetItem) {
+      const targetRow = await c.env.DB.prepare(`
+        ${selectColumnsSql}
+        ${fromWhereBaseSql}
+        ${scopeClauses}
+        AND i.id = ?
+        LIMIT 1
+      `)
+        .bind(uid, uid, uid, uid, uid, uid, ...scopedBaseParams, targetId)
+        .first<any>();
+      if (targetRow) {
+        targetItem = mapRow(targetRow);
+      }
+    }
+  }
+
+  const lastItem = slicedRows[slicedRows.length - 1] as any;
+  const nextCursor =
+    hasMore && lastItem
+      ? encodePaginationCursor(filterInfo.isCompletedSort ? lastItem.completedAt : lastItem.createdAt, lastItem.id)
+      : null;
+
+  return ok(c, {
+    items: results,
+    hasMore,
+    nextCursor,
+    limit,
+    ...(includeCounts ? { counts: normalizeCountsRow(countsRow) } : {}),
+    ...(targetId ? { targetItem } : {}),
+  });
 });
 
 // Return every job completion or review that still needs this user's action.
@@ -435,11 +647,32 @@ interactions.post("/:id/action", async (c) => {
   if (action === "confirm") {
     const own = side === "owner" ? "owner_confirmed_at" : "worker_confirmed_at",
       other = side === "owner" ? "worker_confirmed_at" : "owner_confirmed_at";
-    result = await c.env.DB.prepare(
-      `UPDATE interactions SET ${own}=?,completion_rejected_at=NULL,completion_rejected_by=NULL,completion_rejection_reason=NULL,status=CASE WHEN ${other} IS NOT NULL THEN 'COMPLETED' ELSE 'IN_PROGRESS' END WHERE id=? AND status IN ('ACCEPTED','IN_PROGRESS') AND ${own} IS NULL RETURNING id,status`,
-    )
-      .bind(nowTs, row.id)
-      .first();
+    const expectedOtherConfirmed = (side === "owner" ? row.worker_confirmed_at : row.owner_confirmed_at) != null;
+    const expectedRejectedAt = Number((row as any).completion_rejected_at || 0);
+    const runConditionalConfirm = async (otherAlreadyConfirmed: boolean, rejAt: number) =>
+      c.env.DB.prepare(
+        `UPDATE interactions SET ${own}=?,completion_rejected_at=NULL,completion_rejected_by=NULL,completion_rejection_reason=NULL,status=CASE WHEN ${other} IS NOT NULL THEN 'COMPLETED' ELSE 'IN_PROGRESS' END WHERE id=? AND status IN ('ACCEPTED','IN_PROGRESS') AND ${own} IS NULL AND ${other} IS ${otherAlreadyConfirmed ? "NOT NULL" : "NULL"} AND COALESCE(completion_rejected_at, 0) = ? RETURNING id,status`,
+      )
+        .bind(nowTs, row.id, rejAt)
+        .first();
+
+    result = await runConditionalConfirm(expectedOtherConfirmed, expectedRejectedAt);
+    if (!result) {
+      // Handle simultaneous confirmation by the other party or same-party double confirm cleanly.
+      const latest = await c.env.DB.prepare("SELECT * FROM interactions WHERE id=?")
+        .bind(row.id)
+        .first<Interaction>();
+      if (latest) {
+        const latestOwn = side === "owner" ? latest.owner_confirmed_at : latest.worker_confirmed_at;
+        const latestOther = side === "owner" ? latest.worker_confirmed_at : latest.owner_confirmed_at;
+        if (latestOwn != null) {
+          return ok(c, { id: latest.id, status: latest.status, alreadyConfirmed: true });
+        }
+        if (["ACCEPTED", "IN_PROGRESS"].includes(latest.status)) {
+          result = await runConditionalConfirm(latestOther != null, Number((latest as any).completion_rejected_at || 0));
+        }
+      }
+    }
 
   } else if (action === "cancel") {
     result = await c.env.DB.prepare(
@@ -459,7 +692,14 @@ interactions.post("/:id/action", async (c) => {
              WHERE i.job_id = job_assignments.job_id AND i.kind = 'job'
                AND i.assignment_key = job_assignments.assignment_key
                AND i.status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED')
-           )
+           ),
+           status = CASE
+             WHEN (
+               SELECT COUNT(*) FROM interactions i
+               WHERE i.job_id = job_assignments.job_id AND i.kind = 'job'
+                 AND i.assignment_key = job_assignments.assignment_key
+                 AND i.status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED')
+             ) >= required_tutors THEN 'FILLED' ELSE 'OPEN' END
            WHERE job_id = ?`,
         )
           .bind(row.job_id)
@@ -469,52 +709,104 @@ interactions.post("/:id/action", async (c) => {
       }
     }
   } else if (action === "accept") {
+    let reservedAssignmentKey: string | null = null;
     try {
+      if (row.kind === "job" && row.job_id) {
+        try {
+          const iMeta = await c.env.DB.prepare(
+            "SELECT assignment_key AS assignmentKey FROM interactions WHERE id = ?",
+          )
+            .bind(row.id)
+            .first<{ assignmentKey?: string | null }>();
+          if (iMeta?.assignmentKey) {
+            const slotReserved = await c.env.DB.prepare(
+              `UPDATE job_assignments
+               SET hired_tutors = hired_tutors + 1,
+                   status = CASE WHEN hired_tutors + 1 >= required_tutors THEN 'FILLED' ELSE 'OPEN' END
+               WHERE job_id = ? AND assignment_key = ? AND hired_tutors < required_tutors
+               RETURNING assignment_key AS assignmentKey`,
+            )
+              .bind(row.job_id, iMeta.assignmentKey)
+              .first<{ assignmentKey: string }>();
+            if (!slotReserved) {
+              throw new ApiError("JOB_CAPACITY", 409, "All required member spots for this role opening have already been accepted.");
+            }
+            reservedAssignmentKey = slotReserved.assignmentKey;
+          }
+        } catch (slotErr) {
+          if (slotErr instanceof ApiError) throw slotErr;
+          // Pre-0039 graceful no-op when assignment columns/tables are absent
+        }
+      }
+
       result = await c.env.DB.prepare(
         "UPDATE interactions SET status=?, accepted_at=? WHERE id=? AND status=? RETURNING id,status",
       )
         .bind(next, nowTs, row.id, row.status)
         .first();
-      if (result && row.kind === "job" && row.job_id) {
+      if (!result && reservedAssignmentKey && row.job_id) {
         try {
-          const iMeta = await c.env.DB.prepare(
-            "SELECT assignment_key AS assignmentKey, worker_id AS workerId FROM interactions WHERE id = ?",
+          await c.env.DB.prepare(
+            `UPDATE job_assignments
+             SET hired_tutors = (
+               SELECT COUNT(*) FROM interactions i
+               WHERE i.job_id = job_assignments.job_id AND i.kind = 'job'
+                 AND i.assignment_key = job_assignments.assignment_key
+                 AND i.status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED')
+             ),
+             status = CASE WHEN (
+               SELECT COUNT(*) FROM interactions i
+               WHERE i.job_id = job_assignments.job_id AND i.kind = 'job'
+                 AND i.assignment_key = job_assignments.assignment_key
+                 AND i.status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED')
+             ) >= required_tutors THEN 'FILLED' ELSE 'OPEN' END
+             WHERE job_id = ? AND assignment_key = ?`,
           )
-            .bind(row.id)
-            .first<{ assignmentKey?: string | null; workerId?: string | null }>();
-          if (iMeta?.assignmentKey && iMeta?.workerId) {
-            await c.env.DB.prepare(
-              `INSERT INTO job_hires (id, job_id, assignment_key, interaction_id, worker_id, status, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
-               ON CONFLICT(interaction_id) DO UPDATE SET status = 'ACTIVE', updated_at = excluded.updated_at`,
-            )
-              .bind(crypto.randomUUID(), row.job_id, iMeta.assignmentKey, row.id, iMeta.workerId, nowTs, nowTs)
-              .run();
-            await c.env.DB.prepare(
-              `UPDATE job_assignments
-               SET hired_tutors = (
-                 SELECT COUNT(*) FROM interactions i
-                 WHERE i.job_id = job_assignments.job_id AND i.kind = 'job'
-                   AND i.assignment_key = job_assignments.assignment_key
-                   AND i.status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED')
-               ),
-               status = CASE
-                 WHEN (
-                   SELECT COUNT(*) FROM interactions i
-                   WHERE i.job_id = job_assignments.job_id AND i.kind = 'job'
-                     AND i.assignment_key = job_assignments.assignment_key
-                     AND i.status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED')
-                 ) >= required_tutors THEN 'FILLED' ELSE 'OPEN' END
-               WHERE job_id = ? AND assignment_key = ?`,
-            )
-              .bind(row.job_id, iMeta.assignmentKey)
-              .run();
-          }
+            .bind(row.job_id, reservedAssignmentKey)
+            .run();
+        } catch {
+          // Best-effort compensation
+        }
+      }
+      if (result && row.kind === "job" && row.job_id && reservedAssignmentKey) {
+        try {
+          await c.env.DB.prepare(
+            `INSERT INTO job_hires (id, job_id, assignment_key, interaction_id, worker_id, status, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
+             ON CONFLICT(interaction_id) DO UPDATE SET status = 'ACTIVE', updated_at = excluded.updated_at`,
+          )
+            .bind(crypto.randomUUID(), row.job_id, reservedAssignmentKey, row.id, row.worker_id, nowTs, nowTs)
+            .run();
         } catch {
           // Pre-0039 graceful no-op
         }
       }
     } catch (error) {
+      if (reservedAssignmentKey && row.job_id) {
+        try {
+          await c.env.DB.prepare(
+            `UPDATE job_assignments
+             SET hired_tutors = (
+               SELECT COUNT(*) FROM interactions i
+               WHERE i.job_id = job_assignments.job_id AND i.kind = 'job'
+                 AND i.assignment_key = job_assignments.assignment_key
+                 AND i.status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED')
+             ),
+             status = CASE WHEN (
+               SELECT COUNT(*) FROM interactions i
+               WHERE i.job_id = job_assignments.job_id AND i.kind = 'job'
+                 AND i.assignment_key = job_assignments.assignment_key
+                 AND i.status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED')
+             ) >= required_tutors THEN 'FILLED' ELSE 'OPEN' END
+             WHERE job_id = ? AND assignment_key = ?`,
+          )
+            .bind(row.job_id, reservedAssignmentKey)
+            .run();
+        } catch {
+          // Best-effort compensation
+        }
+      }
+      if (error instanceof ApiError) throw error;
       const message = String(error instanceof Error ? error.message : error);
       if (message.includes("JOB_CAPACITY")) throw new ApiError("JOB_CAPACITY", 409, "All required member spots have already been accepted.");
       if (message.includes("JOB_UNAVAILABLE")) throw new ApiError("JOB_UNAVAILABLE", 409, "This job is no longer accepting applications.");
@@ -546,8 +838,12 @@ interactions.post("/:id/action", async (c) => {
 
   // Job notifications are emitted by D1 triggers with the state transition,
   // so the inbox row and push outbox cannot get out of sync with the mutation.
-  if (c.executionCtx && c.env.PUSH_DELIVERIES) {
-    c.executionCtx.waitUntil(dispatchPendingPushes(c.env).catch(() => {}));
+  if (c.env.PUSH_DELIVERIES) {
+    try {
+      c.executionCtx?.waitUntil(dispatchPendingPushes(c.env).catch(() => {}));
+    } catch {
+      // No ExecutionContext in unit test runtime
+    }
   }
   return ok(c, result);
 });

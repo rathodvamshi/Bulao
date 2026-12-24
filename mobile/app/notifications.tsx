@@ -72,6 +72,12 @@ export default function NotificationsPage() {
         onSelectProviderFeedback={(interactionId: string) =>
           router.push({ pathname: "/activity", params: { filter: "completed", completionInteractionId: interactionId } })
         }
+        onSelectOrganization={(orgId: string, manage?: boolean) =>
+          router.push({
+            pathname: manage ? "/organization/manage" : "/organization/[id]",
+            params: { id: orgId },
+          })
+        }
         onSelectProfile={(workerId) =>
           router.push({
             pathname: "/profile/[id]",

@@ -2,6 +2,8 @@ import { api } from "../../api/client";
 import type { UserData } from "../../auth";
 import { getInstallationId, newRequestIdempotencyKey } from "../../utils/installationId";
 
+export const DEFAULT_OTP_RESEND_AFTER_SECONDS = 60;
+
 export interface OtpDispatchResult {
   requestId: string;
   expiresIn: number;

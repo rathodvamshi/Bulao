@@ -19,18 +19,28 @@ import {
 } from "react-native";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { colors } from "./ui";
 import { Skeleton, SkeletonCircle } from "./SkeletonLoader";
 import { api } from "../api/client";
-import { getNotificationInbox } from "../api/notifications";
+import {
+  applyNotificationBulkDeletion,
+  bulkDeleteSelectedNotifications,
+  getNotificationInbox,
+  mergeNotificationInboxPage,
+  type BulkDeletePartialError,
+  type NotificationInbox,
+} from "../api/notifications";
 import { useAuth } from "../auth";
 import {
   CACHE_TIERS,
   queryKeys,
   queryScopeId,
 } from "../api/queryConfig";
+import { resolveNotificationTarget } from "../notifications/notificationRouting";
 import type { AppNotification } from "../api/types";
+
+const EMPTY_NOTIFICATIONS: NotificationInbox["items"] = [];
 
 export interface NotificationsScreenProps {
   onBack: () => void;
@@ -46,6 +56,7 @@ export interface NotificationsScreenProps {
   onSelectAcceptedApplication?: (interactionId: string) => void;
   onSelectCompletionPrompt?: (interactionId: string) => void;
   onSelectProviderFeedback?: (interactionId: string) => void;
+  onSelectOrganization?: (organizationId: string, manage?: boolean) => void;
 }
 function relativeTime(timestamp: number) {
   const diff = Math.max(0, Date.now() / 1000 - timestamp);
@@ -127,7 +138,7 @@ function notificationIcon(type: string) {
 }
 function notificationTarget(
   item: AppNotification,
-  key: "jobId" | "workerId" | "interactionId" | "serviceId",
+  key: "jobId" | "workerId" | "interactionId" | "serviceId" | "organizationId",
 ): string | undefined {
   try {
     const data =
@@ -177,6 +188,7 @@ export function NotificationsScreen({
   onSelectAcceptedApplication,
   onSelectCompletionPrompt,
   onSelectProviderFeedback,
+  onSelectOrganization,
   initialNotificationId,
 }: NotificationsScreenProps) {
   const insets = useSafeAreaInsets();
@@ -184,16 +196,41 @@ export function NotificationsScreen({
   const { session, user } = useAuth();
   const scopeId = queryScopeId(user?.id || session?.userId, session?.token);
   const scope = context === "service" ? "service" : "work";
+  const scopeKey = `${scopeId}:${role}:${scope}`;
+  const activeScopeKeyRef = useRef(scopeKey);
+  activeScopeKeyRef.current = scopeKey;
+  const scopeAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      scopeAbortRef.current?.abort();
+    };
+  }, []);
   const inboxKey = useMemo(
     () => queryKeys.notifications(scopeId, role, scope),
     [role, scope, scopeId],
   );
-  const cachedInbox = queryClient.getQueryData<{ items: AppNotification[]; unreadCount: number }>(inboxKey);
-  const [notifications, setNotifications] = useState<AppNotification[]>(() => cachedInbox?.items ?? []);
-  const [unreadCount, setUnreadCount] = useState(() => cachedInbox?.unreadCount ?? 0);
-  const [loading, setLoading] = useState(!cachedInbox);
+  const inboxQuery = useQuery<NotificationInbox>({
+    queryKey: inboxKey,
+    enabled: Boolean(session?.token),
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
+    queryFn: ({ signal }) =>
+      getNotificationInbox(role, scope, undefined, { signal }, session?.token),
+  });
+  const inbox = inboxQuery.data;
+  const notifications = inbox?.items ?? EMPTY_NOTIFICATIONS;
+  const unreadCount = inbox?.unreadCount ?? 0;
+  const nextCursor = inbox?.nextCursor ?? null;
+  const loading = Boolean(session?.token) && inboxQuery.isPending && !inbox;
   const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState("");
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [actionError, setActionError] = useState("");
+  const error =
+    actionError ||
+    (inboxQuery.error ? "Couldn't load notifications. Pull down to try again." : "");
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("All");
   const [searchVisible, setSearchVisible] = useState(false);
@@ -277,55 +314,86 @@ export function NotificationsScreen({
     return () => listener.remove();
   }, [isSelectionMode, exitSelectionMode]);
 
-  const fetchNotifications = useCallback(async () => {
-    const version = ++request.current;
-    setError("");
-    try {
-      const res = await getNotificationInbox(role, scope);
-      if (version !== request.current) return;
-      setNotifications(res.items || []);
-      setUnreadCount(res.unreadCount || 0);
-      queryClient.setQueryData(inboxKey, { items: res.items || [], unreadCount: res.unreadCount || 0 });
-    } catch {
-      if (version === request.current) {
-        setError("Couldn't load notifications. Pull down to try again.");
-      }
-    }
-  }, [inboxKey, queryClient, role, scope]);
   useEffect(() => {
+    scopeAbortRef.current?.abort();
+    scopeAbortRef.current = new AbortController();
     setQuery("");
     setFilter("All");
     setSelected(null);
+    setInlineDeleteConfirm(false);
     setIsSelectionMode(false);
     setSelectedIds(new Set());
-    const cached = queryClient.getQueryData<{ items: AppNotification[]; unreadCount: number }>(inboxKey);
-    setNotifications(cached?.items ?? []);
-    setUnreadCount(cached?.unreadCount ?? 0);
-    const updatedAt = queryClient.getQueryState(inboxKey)?.dataUpdatedAt ?? 0;
-    const shouldRefresh = !cached || Date.now() - updatedAt > CACHE_TIERS.feed.staleTime;
-    setLoading(!cached);
-    if (shouldRefresh) void fetchNotifications().finally(() => setLoading(false));
-    else setLoading(false);
+    setShowDeleteConfirm(false);
+    setExpandedId(null);
+    setActionError("");
+    setLoadingMore(false);
+    request.current++;
     return () => {
-      request.current++;
+      scopeAbortRef.current?.abort();
     };
-  }, [fetchNotifications, inboxKey, queryClient]);
+  }, [scopeKey]);
+
   const refresh = async () => {
-    if (lock.current || refreshing) return;
+    if (lock.current || refreshing || loadingMore || !session?.token) return;
+    const expectedScopeKey = scopeKey;
+    setActionError("");
     setRefreshing(true);
-    await fetchNotifications();
-    setRefreshing(false);
+    try {
+      const result = await inboxQuery.refetch();
+      if (result.error && mountedRef.current && activeScopeKeyRef.current === expectedScopeKey) {
+        setActionError("Couldn't load notifications. Pull down to try again.");
+      }
+    } finally {
+      if (mountedRef.current) setRefreshing(false);
+    }
   };
+
+  const loadMore = async () => {
+    if (!nextCursor || lock.current || refreshing || loadingMore || !session?.token) return;
+    const expectedScopeKey = scopeKey;
+    const targetInboxKey = inboxKey;
+    const cursorToLoad = nextCursor;
+    const targetToken = session?.token;
+    const signal = scopeAbortRef.current?.signal;
+    setActionError("");
+    setLoadingMore(true);
+    try {
+      const page = await getNotificationInbox(
+        role,
+        scope,
+        cursorToLoad,
+        signal ? { signal } : undefined,
+        targetToken,
+      );
+      if (!mountedRef.current || activeScopeKeyRef.current !== expectedScopeKey) return;
+      queryClient.setQueryData<NotificationInbox>(targetInboxKey, (current) =>
+        mergeNotificationInboxPage(current, page),
+      );
+    } catch {
+      if (mountedRef.current && activeScopeKeyRef.current === expectedScopeKey) {
+        setActionError("Couldn't load older notifications. Try again.");
+      }
+    } finally {
+      if (mountedRef.current) setLoadingMore(false);
+    }
+  };
+
   // Commit only successful writes, so failures never hide or mislabel an item.
   const mutate = async (
     action: "read" | "unread" | "delete" | "read-all",
     item?: AppNotification,
   ) => {
-    if (lock.current || refreshing) return false;
+    if (lock.current || refreshing || loadingMore) return false;
+    const expectedScopeKey = scopeKey;
+    const targetInboxKey = inboxKey;
+    const targetRole = role;
+    const targetScope = scope;
+    const targetToken = session?.token ?? null;
+    const signal = scopeAbortRef.current?.signal;
     lock.current = true;
     if (action !== "delete") setSelected(null);
     setBusy(true);
-    setError("");
+    setActionError("");
     request.current++;
     try {
       const path =
@@ -333,245 +401,224 @@ export function NotificationsScreen({
           ? "/notifications/read-all"
           : `/notifications/${encodeURIComponent(item!.id)}${action === "delete" ? "" : `/${action}`}`;
       await api(
-        `${path}?role=${role}&scope=${scope}`,
+        `${path}?role=${targetRole}&scope=${targetScope}`,
         undefined,
         action === "delete" ? "DELETE" : "POST",
+        targetToken,
+        signal ? { signal } : undefined,
       );
-      setNotifications((prev) =>
-        action === "read-all"
-          ? prev.map((n) => ({ ...n, read: true }))
-          : action === "delete"
-            ? prev.filter((n) => n.id !== item!.id)
-            : prev.map((n) =>
-                n.id === item!.id ? { ...n, read: action === "read" } : n,
-              ),
-      );
-      queryClient.setQueryData(inboxKey, (current: { items?: AppNotification[]; unreadCount?: number } | undefined) => {
-        const currentItems = current?.items ?? notifications;
-        const items = action === "read-all"
-          ? currentItems.map((n) => ({ ...n, read: true }))
-          : action === "delete"
-            ? currentItems.filter((n) => n.id !== item!.id)
-            : currentItems.map((n) => n.id === item!.id ? { ...n, read: action === "read" } : n);
-        const nextUnread = action === "read-all" ? 0 : Math.max(0, (current?.unreadCount ?? unreadCount) + (action === "unread" ? (item!.read ? 1 : 0) : action === "read" && !item!.read ? -1 : 0));
-        return { ...(current ?? {}), items, unreadCount: nextUnread };
+      if (activeScopeKeyRef.current !== expectedScopeKey) return false;
+
+      queryClient.setQueryData<NotificationInbox>(targetInboxKey, (current) => {
+        if (!current) return current;
+        const items =
+          action === "read-all"
+            ? current.items.map((n) => ({ ...n, read: true }))
+            : action === "delete"
+              ? current.items.filter((n) => n.id !== item!.id)
+              : current.items.map((n) =>
+                  n.id === item!.id ? { ...n, read: action === "read" } : n,
+                );
+        const nextUnread =
+          action === "read-all"
+            ? 0
+            : Math.max(
+                0,
+                current.unreadCount +
+                  (action === "delete"
+                    ? !item!.read
+                      ? -1
+                      : 0
+                    : action === "unread"
+                      ? item!.read
+                        ? 1
+                        : 0
+                      : !item!.read
+                        ? -1
+                        : 0),
+              );
+        return { ...current, items, unreadCount: nextUnread };
       });
-      if (action === "delete") {
-        void queryClient.invalidateQueries({
-          predicate: ({ queryKey }) =>
-            [
-              "notifications",
-              "provider-notifications",
-              "seeker-notifications",
-              "service-notifications",
-              "activity",
-            ].includes(String(queryKey[0])),
-        });
-      }
-      setUnreadCount((prev) =>
-        action === "read-all"
-          ? 0
-          : Math.max(
-              0,
-              prev +
-                (action === "unread"
-                  ? item!.read
-                    ? 1
-                    : 0
-                  : !item!.read
-                    ? -1
-                    : 0),
-            ),
-      );
-      setSelected(null);
+      if (mountedRef.current) setSelected(null);
       return true;
     } catch {
-      setError("Couldn't save that change. Please try again.");
+      if (mountedRef.current && activeScopeKeyRef.current === expectedScopeKey) {
+        setActionError("Couldn't save that change. Please try again.");
+      }
       return false;
     } finally {
       lock.current = false;
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
-  const executeBulkDelete = async (idsToDelete: string[], isAll: boolean) => {
-    if (lock.current || refreshing || idsToDelete.length === 0) return false;
+  const executeBulkDelete = async (
+    idsToDelete: string[],
+    target: {
+      role: "seeker" | "provider";
+      scope: "service" | "work";
+      inboxKey: ReturnType<typeof queryKeys.notifications>;
+      scopeKey: string;
+      token: string | null;
+    },
+  ) => {
+    if (lock.current || refreshing || loadingMore || idsToDelete.length === 0) return false;
+    const controller = scopeAbortRef.current;
+    const signal = controller?.signal;
+    const isStillTargetScope = () =>
+      mountedRef.current &&
+      activeScopeKeyRef.current === target.scopeKey &&
+      !signal?.aborted;
+
     lock.current = true;
     setBusy(true);
-    setError("");
+    setActionError("");
     request.current++;
     try {
-      try {
-        await api(
-          `/notifications/bulk-delete?role=${role}&scope=${scope}`,
-          isAll ? { all: true } : { ids: idsToDelete },
-          "POST",
-        );
-      } catch {
-        // Fallback to individual DELETEs if bulk endpoint is unavailable
-        await Promise.all(
-          idsToDelete.map((id) =>
-            api(
-              `/notifications/${encodeURIComponent(id)}?role=${role}&scope=${scope}`,
-              undefined,
-              "DELETE",
-            ),
-          ),
+      const result = await bulkDeleteSelectedNotifications({
+        role: target.role,
+        scope: target.scope,
+        ids: idsToDelete,
+        tokenOverride: target.token,
+        signal,
+        shouldContinue: isStillTargetScope,
+        reconcile: async () => {
+          if (!isStillTargetScope()) {
+            throw new Error("Scope changed before reconciliation.");
+          }
+          const fresh = await getNotificationInbox(
+            target.role,
+            target.scope,
+            undefined,
+            signal ? { signal } : undefined,
+            target.token,
+          );
+          if (isStillTargetScope()) {
+            queryClient.setQueryData<NotificationInbox>(target.inboxKey, fresh);
+          }
+          return fresh;
+        },
+      });
+
+      if (!isStillTargetScope()) return false;
+
+      if (result.reconciledInbox) {
+        queryClient.setQueryData<NotificationInbox>(target.inboxKey, result.reconciledInbox);
+      } else {
+        queryClient.setQueryData<NotificationInbox>(target.inboxKey, (current) =>
+          current ? applyNotificationBulkDeletion(current, result.requestedIds) : current,
         );
       }
 
-      const toDeleteSet = new Set(idsToDelete);
-      setNotifications((prev) =>
-        isAll ? [] : prev.filter((n) => !toDeleteSet.has(n.id)),
-      );
-      queryClient.setQueryData(inboxKey, (current: { items?: AppNotification[]; unreadCount?: number } | undefined) => {
-        const currentItems = current?.items ?? notifications;
-        const items = isAll ? [] : currentItems.filter((n) => !toDeleteSet.has(n.id));
-        const deletedUnread = currentItems.filter((n) => toDeleteSet.has(n.id) && !n.read).length;
-        return { ...(current ?? {}), items, unreadCount: isAll ? 0 : Math.max(0, (current?.unreadCount ?? unreadCount) - deletedUnread) };
-      });
-
-      setUnreadCount((prev) => {
-        if (isAll) return 0;
-        const deletedUnread = notifications.filter(
-          (n) => toDeleteSet.has(n.id) && !n.read,
-        ).length;
-        return Math.max(0, prev - deletedUnread);
-      });
-
       exitSelectionMode();
-
-      void queryClient.invalidateQueries({
-        predicate: ({ queryKey }) =>
-          [
-            "notifications",
-            "provider-notifications",
-            "seeker-notifications",
-            "service-notifications",
-            "activity",
-          ].includes(String(queryKey[0])),
-      });
-
       return true;
-    } catch {
-      setError("Couldn't delete selected notifications. Please try again.");
+    } catch (err) {
+      if (isStillTargetScope()) {
+        const partial = err as BulkDeletePartialError | null;
+        if (partial?.reconciledInbox) {
+          const surviving = new Set(partial.reconciledInbox.items.map((item) => item.id));
+          setSelectedIds((prev) => new Set(Array.from(prev).filter((id) => surviving.has(id))));
+        } else if (partial?.committedIds?.length) {
+          const committedSet = new Set(partial.committedIds);
+          queryClient.setQueryData<NotificationInbox>(target.inboxKey, (current) =>
+            current ? applyNotificationBulkDeletion(current, partial.committedIds!) : current,
+          );
+          setSelectedIds((prev) => new Set(Array.from(prev).filter((id) => !committedSet.has(id))));
+        }
+        setActionError(
+          partial?.reconciledInbox
+            ? "Deletion couldn't be confirmed. Your notification list has been refreshed."
+            : partial?.committedIds?.length
+              ? "Some selected notifications couldn't be deleted. Please try again."
+              : "Couldn't delete selected notifications. Please try again.",
+        );
+      }
       return false;
     } finally {
       lock.current = false;
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   const confirmBulkDelete = async () => {
+    if (lock.current || busy || refreshing || loadingMore) return;
+    const loadedIds = new Set(notifications.map((item) => item.id));
+    const idsToDelete = Array.from(selectedIds).filter((id) => loadedIds.has(id));
     setShowDeleteConfirm(false);
-    const idsToDelete = Array.from(selectedIds);
     if (idsToDelete.length === 0) return;
-    const isAll = idsToDelete.length === notifications.length;
-    await executeBulkDelete(idsToDelete, isAll);
+    await executeBulkDelete(idsToDelete, {
+      role,
+      scope,
+      inboxKey,
+      scopeKey,
+      token: session?.token ?? null,
+    });
   };
   const openNotification = async (item: AppNotification) => {
     if (!item.read && !(await mutate("read", item))) return;
     const jobId = jobIdFor(item);
     const interactionId = notificationTarget(item, "interactionId");
     const serviceId = notificationTarget(item, "serviceId");
+    const organizationId = notificationTarget(item, "organizationId");
 
     setSelected(null);
 
-    if (item.type === "REVIEW_RECEIVED" && interactionId && onSelectReceivedRating) {
-      onSelectReceivedRating(interactionId);
+    const target = resolveNotificationTarget({
+      role,
+      type: item.type,
+      jobId,
+      interactionId,
+      serviceId,
+      organizationId,
+    });
+
+    if (target?.pathname === "/rating-received" && onSelectReceivedRating) {
+      onSelectReceivedRating(target.params.interactionId);
       return;
     }
-
-    if (item.type === "APPLICATION_ACCEPTED" && interactionId && onSelectAcceptedApplication) {
-      onSelectAcceptedApplication(interactionId);
+    if (target?.pathname === "/find-work" && target.params.applicationId && onSelectAcceptedApplication) {
+      onSelectAcceptedApplication(target.params.applicationId);
       return;
     }
-
-    // 1. Nearby job alert -> open the job details page
-    if (item.type === "NEW_JOB_NEARBY" && jobId && onSelectJob) {
-      onSelectJob(jobId, item.type);
+    if (target?.pathname === "/find-work" && target.params.completionInteractionId && onSelectCompletionPrompt) {
+      onSelectCompletionPrompt(target.params.completionInteractionId);
       return;
     }
-
-    // 2. Applicant created -> provider views applicants for this specific job posting
-    if (item.type === "APPLICATION_CREATED" && role === "provider" && jobId && onSelectJob) {
-      onSelectJob(jobId, item.type);
-      return;
-    }
-
-    // 3. Completion confirmation or completed
-    if (item.type === "JOB_COMPLETION_CONFIRMATION" || item.type === "JOB_COMPLETED") {
-      if (item.type === "JOB_COMPLETED" && role === "provider" && interactionId && onSelectProviderFeedback) {
-        onSelectProviderFeedback(interactionId);
+    if (target?.pathname === "/activity") {
+      if (target.params.filter === "completed" && target.params.completionInteractionId && onSelectProviderFeedback) {
+        onSelectProviderFeedback(target.params.completionInteractionId);
         return;
       }
-      if (role === "provider" && jobId && onSelectProviderRatingQueue) {
-        onSelectProviderRatingQueue(jobId);
+      if (target.params.filter === "hired" && target.params.jobId && onSelectProviderRatingQueue) {
+        onSelectProviderRatingQueue(target.params.jobId);
         return;
       }
-      if (interactionId && onSelectCompletionPrompt) {
-        onSelectCompletionPrompt(interactionId);
-        return;
-      }
-      if (interactionId && onSelectRequest) {
-        onSelectRequest(interactionId, "job");
+      if (target.params.jobId && onSelectJob) {
+        onSelectJob(target.params.jobId, item.type);
         return;
       }
     }
-
-    // 4. Seeker application status updates (accepted, rejected, cancelled)
-    if (
-      (item.type === "APPLICATION_ACCEPTED" ||
-        item.type === "APPLICATION_REJECTED" ||
-        item.type.includes("CANCELLED")) &&
-      interactionId &&
-      onSelectRequest
-    ) {
-      onSelectRequest(interactionId, "job");
+    if (target?.pathname === "/jobs/[id]" && onSelectJob) {
+      onSelectJob(target.params.id, item.type);
+      return;
+    }
+    if (target?.pathname === "/requests/[id]" && onSelectRequest) {
+      onSelectRequest(target.params.id, target.params.kind);
+      return;
+    }
+    if (target?.pathname === "/service-details" && onSelectService) {
+      onSelectService(target.params.id);
+      return;
+    }
+    if (target?.pathname === "/organization/manage" && onSelectOrganization) {
+      onSelectOrganization(target.params.id, true);
+      return;
+    }
+    if (target?.pathname === "/organization/[id]" && onSelectOrganization) {
+      onSelectOrganization(target.params.id, false);
       return;
     }
 
-    // 5. Worksite location updated
-    if (item.type === "JOB_LOCATION_UPDATED") {
-      if (interactionId && onSelectRequest) {
-        onSelectRequest(interactionId, "job");
-        return;
-      }
-      if (jobId && onSelectJob) {
-        onSelectJob(jobId, item.type);
-        return;
-      }
-    }
-
-    // 6. Service requests & updates
-    if (item.type.startsWith("SERVICE_")) {
-      if (interactionId && onSelectRequest) {
-        onSelectRequest(interactionId, "service");
-        return;
-      }
-      if (serviceId && onSelectService) {
-        onSelectService(serviceId);
-        return;
-      }
-    }
-
-    // Fallbacks
-    if (role === "provider" && jobId && onSelectJob) {
-      onSelectJob(jobId, item.type);
-      return;
-    }
-    if (interactionId && onSelectRequest) {
-      onSelectRequest(interactionId, item.type.startsWith("SERVICE_") ? "service" : "job");
-      return;
-    }
-    if (jobId && onSelectJob) {
-      onSelectJob(jobId, item.type);
-      return;
-    }
-    if (serviceId && onSelectService) {
-      onSelectService(serviceId);
-      return;
-    }
     setExpandedId((prev) => (prev === item.id ? null : item.id));
   };
   const openProfile = async (item: AppNotification) => {
@@ -627,9 +674,14 @@ export function NotificationsScreen({
   const canOpen =
     selected &&
     Boolean(
-      (jobIdFor(selected) && onSelectJob) ||
-        (notificationTarget(selected, "interactionId") && onSelectRequest) ||
-        (notificationTarget(selected, "serviceId") && onSelectService),
+      resolveNotificationTarget({
+        role,
+        type: selected.type,
+        jobId: jobIdFor(selected),
+        interactionId: notificationTarget(selected, "interactionId"),
+        serviceId: notificationTarget(selected, "serviceId"),
+        organizationId: notificationTarget(selected, "organizationId"),
+      }),
     );
   const canOpenProfile =
     selected &&
@@ -689,8 +741,12 @@ export function NotificationsScreen({
               </Pressable>
 
               <Pressable
-                disabled={selectedIds.size === 0 || busy}
-                onPress={() => setShowDeleteConfirm(true)}
+                disabled={selectedIds.size === 0 || busy || refreshing || loadingMore}
+                onPress={() => {
+                  if (!lock.current && !busy && !refreshing && !loadingMore) {
+                    setShowDeleteConfirm(true);
+                  }
+                }}
                 accessibilityRole="button"
                 accessibilityLabel="Delete selected notifications"
                 style={[
@@ -881,6 +937,24 @@ export function NotificationsScreen({
                 tintColor={colors.green}
                 colors={[colors.green]}
               />
+            }
+            ListFooterComponent={
+              nextCursor ? (
+                <View style={{ paddingVertical: 14, alignItems: "center" }}>
+                  <Pressable
+                    style={[styles.reset, (busy || refreshing || loadingMore) && styles.disabled]}
+                    disabled={busy || refreshing || loadingMore}
+                    onPress={() => void loadMore()}
+                    accessibilityRole="button"
+                  >
+                    {loadingMore ? (
+                      <ActivityIndicator size="small" color={colors.green} />
+                    ) : (
+                      <Text style={styles.markAllText}>Load older notifications</Text>
+                    )}
+                  </Pressable>
+                </View>
+              ) : null
             }
             ListEmptyComponent={
               <View style={styles.empty}>
@@ -1195,31 +1269,29 @@ export function NotificationsScreen({
                 <Ionicons name="trash-outline" size={22} color="#DC2626" />
               </View>
               <Text style={styles.modalTitle}>
-                {selectedIds.size === notifications.length
-                  ? "Delete all notifications?"
-                  : `Delete ${selectedIds.size} notification${selectedIds.size === 1 ? "" : "s"}?`}
+                {`Delete ${selectedIds.size} notification${selectedIds.size === 1 ? "" : "s"}?`}
               </Text>
               <Text style={styles.modalMessage}>
-                {selectedIds.size === notifications.length
-                  ? "Are you sure you want to remove all notifications?"
+                {selectedIds.size === 1
+                  ? "This notification will be removed from your notification list."
                   : "These notifications will be removed from your notification list."}
               </Text>
               <View style={styles.modalActions}>
                 <Pressable
                   style={styles.modalCancelBtn}
+                  disabled={busy}
                   onPress={() => setShowDeleteConfirm(false)}
                   hitSlop={6}
                 >
                   <Text style={styles.modalCancelText}>Cancel</Text>
                 </Pressable>
                 <Pressable
-                  style={styles.modalDeleteBtn}
+                  style={[styles.modalDeleteBtn, busy && styles.disabled]}
+                  disabled={busy}
                   onPress={() => void confirmBulkDelete()}
                   hitSlop={6}
                 >
-                  <Text style={styles.modalDeleteText}>
-                    {selectedIds.size === notifications.length ? "Delete all" : "Delete"}
-                  </Text>
+                  <Text style={styles.modalDeleteText}>Delete</Text>
                 </Pressable>
               </View>
             </Pressable>

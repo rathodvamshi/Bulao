@@ -327,6 +327,8 @@ async function consumePushDeliveries(batch: MessageBatch<DeliveryMessage>, env: 
       const jobId = typeof parsedData.jobId === "string" ? parsedData.jobId : undefined;
       const interactionId = typeof parsedData.interactionId === "string" ? parsedData.interactionId : undefined;
       const serviceId = typeof parsedData.serviceId === "string" ? parsedData.serviceId : undefined;
+      const organizationId = typeof parsedData.organizationId === "string" ? parsedData.organizationId : undefined;
+      const ratingId = typeof parsedData.ratingId === "string" ? parsedData.ratingId : undefined;
 
       const copy = resolvePushCopy(row);
       const context = row.type.startsWith("SERVICE_") ? "service" : row.recipientRole === "provider" ? "hire" : "work";
@@ -346,12 +348,15 @@ async function consumePushDeliveries(batch: MessageBatch<DeliveryMessage>, env: 
             ttl: 60 * 60 * 24 * 7,
             data: {
               notificationId: row.notification_id,
+              recipientUserId: row.notification_user_id,
               role: row.recipientRole,
               context,
               type: row.type,
               ...(jobId ? { jobId } : {}),
               ...(interactionId ? { interactionId } : {}),
               ...(serviceId ? { serviceId } : {}),
+              ...(organizationId ? { organizationId } : {}),
+              ...(ratingId ? { ratingId } : {}),
             },
           }),
         });

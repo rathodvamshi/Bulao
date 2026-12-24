@@ -14,7 +14,8 @@ import Ionicons from "@expo/vector-icons/Ionicons";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
 import { api } from "../api/client";
-import { CACHE_TIERS, queryKeys, shouldShowSkeleton } from "../api/queryConfig";
+import { useAuth } from "../auth";
+import { CACHE_TIERS, queryKeys, queryScopeId, shouldShowSkeleton } from "../api/queryConfig";
 import { AppImage } from "./AppImage";
 import { Skeleton, SkeletonCircle } from "./SkeletonLoader";
 
@@ -238,8 +239,10 @@ function RateReviewerCard({
 
 export function ReceivedRatingScreen({ interactionId, role, onBack }: Props) {
   const insets = useSafeAreaInsets();
+  const { user, session } = useAuth();
+  const scopeId = queryScopeId(user?.id || session?.userId, session?.token);
   const ratingQuery = useQuery({
-    queryKey: queryKeys.receivedRating(interactionId),
+    queryKey: queryKeys.receivedRating(interactionId, scopeId),
     enabled: Boolean(interactionId),
     staleTime: CACHE_TIERS.detail.staleTime,
     gcTime: CACHE_TIERS.detail.gcTime,

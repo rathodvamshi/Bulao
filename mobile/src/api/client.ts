@@ -40,12 +40,69 @@ export type ApiRequestOptions = {
 
 // Global auth context getter - will be set by AuthProvider
 let getAuthToken: (() => string | null) | null = null;
+let currentPublishedToken: string | null = null;
 let handleAuthExpired: (() => void) | null = null;
 let lastHandledExpiredToken: string | null = null;
+const authTokenChangeListeners = new Set<() => void>();
+
+type InFlightEntry = {
+  promise: Promise<unknown>;
+  controller: AbortController;
+  consumers: Set<symbol>;
+  authToken: string | null;
+};
+
+// In-flight deduplication map for concurrent GET requests
+const inFlightGets = new Map<string, InFlightEntry>();
+
+export function abortInFlightGetsForToken(token: string | null): number {
+  if (!token) return 0;
+  let aborted = 0;
+  for (const [key, entry] of Array.from(inFlightGets.entries())) {
+    if (entry.authToken === token) {
+      inFlightGets.delete(key);
+      entry.controller.abort();
+      aborted += 1;
+    }
+  }
+  return aborted;
+}
 
 export function setAuthTokenGetter(getter: () => string | null) {
+  const prevToken = currentPublishedToken ?? getAuthToken?.() ?? null;
   getAuthToken = getter;
+  const nextToken = getter() || null;
+  currentPublishedToken = nextToken;
   lastHandledExpiredToken = null;
+  if (prevToken && prevToken !== nextToken) {
+    abortInFlightGetsForToken(prevToken);
+  }
+  for (const listener of authTokenChangeListeners) {
+    try {
+      listener();
+    } catch {
+      // Ignore listener errors during session transition
+    }
+  }
+}
+
+export function getCurrentAuthToken(): string | null {
+  return getAuthToken?.() || null;
+}
+
+export function hasAuthTokenGetter(): boolean {
+  return getAuthToken !== null;
+}
+
+export function subscribeAuthTokenChange(listener: () => void): () => void {
+  authTokenChangeListeners.add(listener);
+  return () => {
+    authTokenChangeListeners.delete(listener);
+  };
+}
+
+export function getAuthTokenChangeListenerCount(): number {
+  return authTokenChangeListeners.size;
 }
 
 export function setAuthExpiredHandler(handler: () => void) {
@@ -53,14 +110,7 @@ export function setAuthExpiredHandler(handler: () => void) {
   lastHandledExpiredToken = null;
 }
 
-type InFlightEntry = {
-  promise: Promise<unknown>;
-  controller: AbortController;
-  consumers: Set<symbol>;
-};
-
-// In-flight deduplication map for concurrent GET requests
-const inFlightGets = new Map<string, InFlightEntry>();
+// In-flight deduplication map for concurrent GET requests (declared above)
 
 export function getInFlightRequestCount(): number {
   return inFlightGets.size;
@@ -625,6 +675,7 @@ export async function api<T>(
       promise: Promise.resolve(),
       controller: sharedController,
       consumers: new Set<symbol>(),
+      authToken: token,
     };
 
     const sharedOptions: ApiRequestOptions = {

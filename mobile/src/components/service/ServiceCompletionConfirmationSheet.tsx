@@ -21,7 +21,11 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useQueryClient } from "@tanstack/react-query";
 import { AppPressable as Pressable } from "../AppPressable";
 import { api } from "../../api/client";
+import { queryScopeId } from "../../api/queryConfig";
 import { invalidateServiceQueries } from "../../api/serviceApi";
+import { invalidateScopedServiceRequestCaches } from "../../api/serviceRequests";
+import { useAuth } from "../../auth";
+import { resolveCompletionSheetTransition } from "../../utils/interactionFlowGuards";
 
 export interface ServiceCompletionInteraction {
   id: string;
@@ -89,6 +93,8 @@ export function ServiceCompletionConfirmationSheet({
 }: ServiceCompletionConfirmationSheetProps) {
   const insets = useSafeAreaInsets();
   const { height } = useWindowDimensions();
+  const { session, user } = useAuth();
+  const scopeId = queryScopeId(user?.id || session?.userId, session?.token);
   const queryClient = useQueryClient();
   const sheetHeight = Math.min(height * 0.82, 580);
 
@@ -113,12 +119,25 @@ export function ServiceCompletionConfirmationSheet({
 
   const closingRef = useRef(false);
   const isBusyRef = useRef(false);
+  const actionLockRef = useRef<"confirm" | "review" | null>(null);
+  const activeInteractionIdRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   isBusyRef.current = isBusy || isSubmittingReview;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      activeInteractionIdRef.current = null;
+    };
+  }, []);
 
   // Animate Out
   const animateOut = useCallback(
     (callback?: () => void) => {
-      if (closingRef.current) return;
+      if (closingRef.current || isBusyRef.current) return;
       closingRef.current = true;
 
       Animated.parallel([
@@ -134,32 +153,42 @@ export function ServiceCompletionConfirmationSheet({
           easing: Easing.in(Easing.cubic),
           useNativeDriver: true,
         }),
-      ]).start(() => {
-        setMounted(false);
+      ]).start(({ finished }) => {
         closingRef.current = false;
+        if (!finished) return;
+        activeInteractionIdRef.current = null;
+        if (mountedRef.current) {
+          setMounted(false);
+        }
         callback?.();
       });
     },
     [backdropOpacity, translateY, sheetHeight],
   );
 
-  // Initialize and animate in
+  // Initialize state ONLY when opening a distinct interaction; preserve user input on rerenders
+  const interactionId = interaction?.id ?? null;
+  const interactionStatus = interaction?.status ?? null;
   useEffect(() => {
-    if (visible && interaction) {
+    const transition = resolveCompletionSheetTransition({
+      visible,
+      interactionId,
+      interactionStatus,
+      activeInteractionId: activeInteractionIdRef.current,
+    });
+
+    if (transition.action === "initialize") {
       closingRef.current = false;
+      activeInteractionIdRef.current = transition.nextActiveInteractionId;
       setMounted(true);
+      setIsBusy(false);
+      setIsSubmittingReview(false);
       setErrorMessage(null);
       setReviewError(null);
       setStars(0);
       setSelectedTags([]);
       setFeedbackText("");
-
-      // If already completed and needs rating, start in rating step directly
-      if (interaction.status === "COMPLETED") {
-        setStep("rating");
-      } else {
-        setStep("prompt");
-      }
+      setStep(transition.initialStep);
 
       stepOpacity.setValue(1);
       translateY.setValue(sheetHeight);
@@ -181,24 +210,34 @@ export function ServiceCompletionConfirmationSheet({
         }),
       ]).start();
     } else if (!visible && mounted && !closingRef.current) {
-      animateOut(onClose);
+      animateOut(() => onCloseRef.current());
     }
-  }, [visible, interaction, mounted, animateOut, onClose, sheetHeight, backdropOpacity, stepOpacity, translateY]);
+  }, [
+    visible,
+    interactionId,
+    interactionStatus,
+    mounted,
+    animateOut,
+    sheetHeight,
+    backdropOpacity,
+    stepOpacity,
+    translateY,
+  ]);
 
   // Back handler
   useEffect(() => {
     if (!mounted || !visible) return;
     const backHandler = BackHandler.addEventListener("hardwareBackPress", () => {
       if (isBusyRef.current) return true;
-      if (step === "rating" && interaction?.status !== "COMPLETED") {
+      if (step === "rating" && interactionStatus !== "COMPLETED") {
         setStep("prompt");
         return true;
       }
-      animateOut(onClose);
+      animateOut(() => onCloseRef.current());
       return true;
     });
     return () => backHandler.remove();
-  }, [mounted, visible, step, interaction, animateOut, onClose]);
+  }, [mounted, visible, step, interactionStatus, animateOut]);
 
   // Pan Responder for swipe down to dismiss
   const panResponder = useMemo(
@@ -206,8 +245,9 @@ export function ServiceCompletionConfirmationSheet({
       PanResponder.create({
         onStartShouldSetPanResponder: () => false,
         onMoveShouldSetPanResponder: (_, gestureState) =>
-          gestureState.dy > 8 && Math.abs(gestureState.dx) < 20,
+          !isBusyRef.current && gestureState.dy > 8 && Math.abs(gestureState.dx) < 20,
         onPanResponderMove: (_, gestureState) => {
+          if (isBusyRef.current) return;
           if (gestureState.dy > 0) {
             translateY.setValue(gestureState.dy);
           }
@@ -215,7 +255,7 @@ export function ServiceCompletionConfirmationSheet({
         onPanResponderRelease: (_, gestureState) => {
           if (isBusyRef.current) return;
           if (gestureState.dy > 120 || gestureState.vy > 0.6) {
-            animateOut(onClose);
+            animateOut(() => onCloseRef.current());
           } else {
             Animated.spring(translateY, {
               toValue: 0,
@@ -226,7 +266,7 @@ export function ServiceCompletionConfirmationSheet({
           }
         },
       }),
-    [animateOut, onClose, translateY],
+    [animateOut, translateY],
   );
 
   // Transition helper
@@ -258,9 +298,11 @@ export function ServiceCompletionConfirmationSheet({
 
   // Confirm completion handler
   const handleConfirmWork = async () => {
-    if (!interaction || isBusy) return;
+    if (!interaction || actionLockRef.current !== null || isBusy || isSubmittingReview) return;
+    actionLockRef.current = "confirm";
     setIsBusy(true);
     setErrorMessage(null);
+    const expectedScopeId = scopeId;
 
     if (Platform.OS === "android") Vibration.vibrate(20);
 
@@ -273,21 +315,29 @@ export function ServiceCompletionConfirmationSheet({
         });
       }
 
+      if (!mountedRef.current) return;
+
       await Promise.allSettled([
-        invalidateServiceQueries(queryClient),
-        queryClient.invalidateQueries({ queryKey: ["activity"] }),
-        queryClient.invalidateQueries({ queryKey: ["activity-interactions"] }),
+        invalidateServiceQueries(queryClient, expectedScopeId),
+        invalidateScopedServiceRequestCaches(queryClient, expectedScopeId, {
+          connectionId: interaction.id,
+        }),
       ]);
+
+      if (!mountedRef.current) return;
 
       if (Platform.OS === "android") Vibration.vibrate(25);
 
       transitionToStep("rating");
     } catch (err: any) {
-      setErrorMessage(
-        err?.message || "Could not confirm completion. Please try again.",
-      );
+      if (mountedRef.current) {
+        setErrorMessage(
+          err?.message || "Could not confirm completion. Please try again.",
+        );
+      }
     } finally {
-      setIsBusy(false);
+      actionLockRef.current = null;
+      if (mountedRef.current) setIsBusy(false);
     }
   };
 
@@ -300,9 +350,11 @@ export function ServiceCompletionConfirmationSheet({
 
   // Submit Rating & Feedback handler
   const handleReviewSubmit = async () => {
-    if (!interaction || stars === 0 || isSubmittingReview) return;
+    if (!interaction || stars === 0 || actionLockRef.current !== null || isBusy || isSubmittingReview) return;
+    actionLockRef.current = "review";
     setIsSubmittingReview(true);
     setReviewError(null);
+    const expectedScopeId = scopeId;
 
     const tagText = selectedTags.length > 0 ? selectedTags.join(", ") : "";
     const combinedBody = [tagText, feedbackText.trim()].filter(Boolean).join(" - ");
@@ -322,21 +374,30 @@ export function ServiceCompletionConfirmationSheet({
         });
       }
 
+      if (!mountedRef.current) return;
+
       await Promise.allSettled([
-        invalidateServiceQueries(queryClient),
-        queryClient.invalidateQueries({ queryKey: ["activity"] }),
-        queryClient.invalidateQueries({ queryKey: ["activity-interactions"] }),
+        invalidateServiceQueries(queryClient, expectedScopeId),
+        invalidateScopedServiceRequestCaches(queryClient, expectedScopeId, {
+          connectionId: interaction.id,
+        }),
       ]);
+
+      if (!mountedRef.current) return;
 
       if (Platform.OS === "android") Vibration.vibrate([0, 30, 60, 30]);
 
       transitionToStep("success");
     } catch (err: any) {
-      setReviewError(
-        err?.message || "Couldn't save your rating. Please try again.",
-      );
+      // Preserve entered rating, selectedTags, and feedbackText cleanly on error
+      if (mountedRef.current) {
+        setReviewError(
+          err?.message || "Couldn't save your rating. Please try again.",
+        );
+      }
     } finally {
-      setIsSubmittingReview(false);
+      actionLockRef.current = null;
+      if (mountedRef.current) setIsSubmittingReview(false);
     }
   };
 
@@ -348,11 +409,11 @@ export function ServiceCompletionConfirmationSheet({
   return (
     <Modal
       transparent
-      visible={visible}
+      visible={mounted}
       animationType="none"
       statusBarTranslucent
       onRequestClose={() => {
-        if (!isBusyRef.current) animateOut(onClose);
+        if (!isBusyRef.current) animateOut(() => onCloseRef.current());
       }}
     >
       <KeyboardAvoidingView
@@ -366,7 +427,7 @@ export function ServiceCompletionConfirmationSheet({
           <Pressable
             style={StyleSheet.absoluteFill}
             onPress={() => {
-              if (!isBusyRef.current) animateOut(onClose);
+              if (!isBusyRef.current) animateOut(() => onCloseRef.current());
             }}
             accessibilityRole="button"
             accessibilityLabel="Close sheet"
@@ -460,7 +521,7 @@ export function ServiceCompletionConfirmationSheet({
                   </Pressable>
 
                   <Pressable
-                    onPress={() => animateOut(onClose)}
+                    onPress={() => animateOut(() => onCloseRef.current())}
                     disabled={isBusy}
                     style={styles.cancelLink}
                     accessibilityRole="button"
@@ -642,7 +703,7 @@ export function ServiceCompletionConfirmationSheet({
                 </Text>
 
                 <Pressable
-                  onPress={() => animateOut(onClose)}
+                  onPress={() => animateOut(() => onCloseRef.current())}
                   style={styles.primaryBtn}
                   accessibilityRole="button"
                 >

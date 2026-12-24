@@ -112,8 +112,8 @@ export default function SeekerProfileScreen() {
   }), [detailQuery.data]);
 
   const refresh = () => {
-    void client.invalidateQueries({ queryKey: ["me"] });
-    void client.invalidateQueries({ queryKey: ["profiles", meQuery.data?.id, "seeker"] });
+    void client.invalidateQueries({ queryKey: queryKeys.me(scopeId) });
+    void client.invalidateQueries({ queryKey: queryKeys.profiles(resolvedScopeId, "seeker") });
   };
 
   if (!token) {

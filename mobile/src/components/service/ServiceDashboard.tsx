@@ -20,6 +20,11 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { api } from "../../api/client";
 import { getNotificationInbox } from "../../api/notifications";
 import {
+  fetchServiceRequests,
+  getServiceDashboardCardRoute,
+  type ServiceConnection,
+} from "../../api/serviceRequests";
+import {
   CACHE_TIERS,
   queryKeys,
   queryScopeId,
@@ -120,79 +125,35 @@ export default function ServiceDashboard() {
     placeholderData: keepPreviousData,
   });
 
-  const recentDataQuery = useQuery<{
-    customerRequests: RecentRequest[];
-    myServices: RecentRequest[];
-  }>({
+  const recentDataQuery = useQuery<ServiceConnection[]>({
     queryKey: queryKeys.serviceDashboardRecent(scopeId),
-    queryFn: async () => {
-      let allItems: any[] = [];
-      try {
-        const recent = await api<any[]>("/services/provider/recent");
-        if (Array.isArray(recent)) {
-          allItems = recent;
-        }
-      } catch (err) {
-        console.warn("[ServiceDashboard] /services/provider/recent fetch:", err);
-      }
-
-      if (allItems.length === 0) {
-        try {
-          const mine = await api<any[]>("/services/mine");
-          if (Array.isArray(mine)) {
-            allItems = mine.map((s) => ({
-              ...s,
-              applicantCount: 0,
-              status: s.available ? "PUBLISHED" : "PAUSED",
-            }));
-          }
-        } catch {
-          // ignore
-        }
-      }
-
-      const customerRequests: RecentRequest[] = [];
-      const myServices: RecentRequest[] = [];
-
-      for (const item of allItems) {
-        const isListing =
-          item.applicantCount === 0 ||
-          item.status === "PUBLISHED" ||
-          item.status === "PAUSED";
-
-        const mapped: RecentRequest = {
-          id: item.id,
-          kind: "service",
-          status: item.status || (isListing ? "PUBLISHED" : "PENDING"),
-          isServiceListing: isListing,
-          workerId: item.workerId || "",
-          ownerId: item.ownerId || "",
-          title: item.title || item.categoryName || "Service",
-          categoryName: item.categoryName || "Service",
-          otherName: item.otherName || "Customer",
-          area: item.area || "Local area",
-          createdAt: item.createdAt || Date.now(),
-        };
-
-        if (isListing) {
-          myServices.push(mapped);
-        } else {
-          customerRequests.push(mapped);
-        }
-      }
-
-      return {
-        customerRequests: customerRequests.slice(0, 5),
-        myServices: myServices.slice(0, 5),
-      };
-    },
+    queryFn: ({ signal }) =>
+      fetchServiceRequests({
+        role: "provider",
+        limit: 10,
+        signal,
+      }),
     enabled: !!token,
     staleTime: CACHE_TIERS.feed.staleTime,
     gcTime: CACHE_TIERS.feed.gcTime,
   });
 
-  const customerRequests = recentDataQuery.data?.customerRequests || [];
-  const myServices = recentDataQuery.data?.myServices || [];
+  const myServicesQuery = useQuery<any[]>({
+    queryKey: queryKeys.myServices(scopeId),
+    queryFn: () => api<any[]>("/services/mine"),
+    enabled: !!token,
+    staleTime: CACHE_TIERS.user.staleTime,
+    gcTime: CACHE_TIERS.user.gcTime,
+  });
+
+  const customerRequests = useMemo(
+    () => (recentDataQuery.data || []).slice(0, 5),
+    [recentDataQuery.data],
+  );
+  const myServices = useMemo(
+    () => (myServicesQuery.data || []).slice(0, 5),
+    [myServicesQuery.data],
+  );
 
   const notificationsQuery = useQuery({
     queryKey: queryKeys.notifications(scopeId, "provider", "service"),
@@ -208,6 +169,7 @@ export default function ServiceDashboard() {
       void Promise.allSettled([
         client.refetchQueries({ queryKey: queryKeys.notifications(scopeId, "provider", "service"), stale: true }),
         client.refetchQueries({ queryKey: queryKeys.serviceDashboardRecent(scopeId), stale: true }),
+        client.refetchQueries({ queryKey: queryKeys.myServices(scopeId), stale: true }),
         client.refetchQueries({ queryKey: ["service-stats", scopeId], stale: true }),
       ]);
     }, [client, scopeId, token]),
@@ -316,7 +278,7 @@ export default function ServiceDashboard() {
                     onPress={() =>
                       router.push({
                         pathname: "/requests/[id]",
-                        params: { id: request.id },
+                        params: { id: request.id, kind: "service" },
                       })
                     }
                   >
@@ -639,7 +601,7 @@ function OverviewSection({
 
                 <Pressable
                   accessibilityRole="button"
-                  onPress={() => router.push(`/activity?filter=${card.filter}`)}
+                  onPress={() => router.push(getServiceDashboardCardRoute(card.key, period) as any)}
                   style={({ pressed }) => [
                     styles.statCardInner,
                     { opacity: pressed ? 0.85 : 1 },

@@ -9,6 +9,143 @@ import { AuthError, type BootstrapResult, type SessionData, type UserData } from
 import * as authStorage from './authStorage';
 import * as authApi from './authApi';
 
+type ValidatedSessionResult = { user: UserData; expiresAt?: number };
+
+let authStorageGeneration = 0;
+let activeValidation: {
+  token: string;
+  controller: AbortController;
+  consumers: number;
+  promise: Promise<ValidatedSessionResult>;
+} | null = null;
+let lastValidated: {
+  token: string;
+  validatedAtMs: number;
+  expiresAt?: number;
+  user?: UserData;
+} | null = null;
+
+/**
+ * Marks a session as freshly validated (e.g. immediately after OTP login)
+ * so foreground listeners do not immediately re-fetch /auth/me.
+ */
+export function markSessionFresh(session: SessionData, user?: UserData): void {
+  authStorageGeneration += 1;
+  lastValidated = {
+    token: session.token,
+    validatedAtMs: Date.now(),
+    expiresAt: session.expiresAt,
+    user,
+  };
+}
+
+let inFlightLogout: { token: string | null; promise: Promise<void> } | null = null;
+
+/**
+ * Clears in-flight and cached session validation state (used on logout or account switch).
+ */
+export function resetSessionValidationState(): void {
+  authStorageGeneration += 1;
+  lastValidated = null;
+  if (activeValidation) {
+    const current = activeValidation;
+    activeValidation = null;
+    current.controller.abort();
+  }
+}
+
+async function validateWithSingleFlight(
+  token: string,
+  options?: { signal?: AbortSignal; timeoutMs?: number; retries?: number }
+): Promise<ValidatedSessionResult> {
+  if (options?.signal?.aborted) {
+    throw new AuthError('NETWORK_ERROR', 'Session check was cancelled.', true);
+  }
+
+  let entry = activeValidation?.token === token ? activeValidation : null;
+  const entryGeneration = authStorageGeneration;
+  if (!entry) {
+    const controller = new AbortController();
+    const promise = authApi
+      .validateSession(token, {
+        signal: controller.signal,
+        timeoutMs: options?.timeoutMs,
+        retries: options?.retries,
+      })
+      .finally(() => {
+        if (activeValidation === createdEntry) {
+          activeValidation = null;
+        }
+      });
+    const createdEntry = { token, controller, consumers: 0, promise };
+    activeValidation = createdEntry;
+    entry = createdEntry;
+  }
+
+  entry.consumers += 1;
+  const consumerSignal = options?.signal;
+
+  if (!consumerSignal) {
+    try {
+      const res = await entry.promise;
+      if (entryGeneration === authStorageGeneration) {
+        lastValidated = {
+          token,
+          validatedAtMs: Date.now(),
+          expiresAt: res.expiresAt,
+          user: res.user,
+        };
+      }
+      return res;
+    } finally {
+      entry.consumers = Math.max(0, entry.consumers - 1);
+    }
+  }
+
+  return new Promise<ValidatedSessionResult>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      entry!.consumers = Math.max(0, entry!.consumers - 1);
+      if (entry!.consumers === 0) {
+        if (activeValidation === entry) {
+          activeValidation = null;
+        }
+        entry!.controller.abort();
+      }
+      reject(new AuthError('NETWORK_ERROR', 'Session check was cancelled.', true));
+    };
+
+    consumerSignal.addEventListener('abort', onAbort, { once: true });
+
+    entry!.promise.then(
+      (res) => {
+        if (settled) return;
+        settled = true;
+        consumerSignal.removeEventListener('abort', onAbort);
+        entry!.consumers = Math.max(0, entry!.consumers - 1);
+        if (entryGeneration === authStorageGeneration) {
+          lastValidated = {
+            token,
+            validatedAtMs: Date.now(),
+            expiresAt: res.expiresAt,
+            user: res.user,
+          };
+        }
+        resolve(res);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        consumerSignal.removeEventListener('abort', onAbort);
+        entry!.consumers = Math.max(0, entry!.consumers - 1);
+        reject(err);
+      }
+    );
+  });
+}
+
 /**
  * Bootstrap authentication on app startup
  * 
@@ -20,10 +157,19 @@ import * as authApi from './authApi';
  * 5. If invalid (401) → clear and unauthenticated
  * 6. If network error → return network_error (keep session)
  */
-export async function bootstrapAuth(): Promise<BootstrapResult> {
+export async function bootstrapAuth(options?: {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  retries?: number;
+}): Promise<BootstrapResult> {
+  const generation = authStorageGeneration;
   try {
     // Step 1: Check for stored session
     const session = await authStorage.getSession();
+
+    if (generation !== authStorageGeneration || options?.signal?.aborted) {
+      return { status: 'unauthenticated', reason: 'no_session' };
+    }
 
     if (!session || !session.token) {
       console.log('Auth bootstrap: No session found');
@@ -34,20 +180,31 @@ export async function bootstrapAuth(): Promise<BootstrapResult> {
     const now = Math.floor(Date.now() / 1000);
     if (session.expiresAt && session.expiresAt < now) {
       console.log('Auth bootstrap: Session expired locally');
-      await authStorage.clearSession();
+      if (generation === authStorageGeneration) {
+        await authStorage.clearSession();
+      }
       return { status: 'unauthenticated', reason: 'expired' };
     }
 
     console.log('Auth bootstrap: Validating session with backend');
 
-    // Step 3: Validate with backend
+    // Step 3: Validate with backend via single-flight owner
     try {
-      const { user, expiresAt } = await authApi.validateSession(session.token);
+      const { user, expiresAt } = await validateWithSingleFlight(session.token, {
+        signal: options?.signal,
+        timeoutMs: options?.timeoutMs ?? 8_000,
+        retries: options?.retries ?? 0,
+      });
+
+      if (generation !== authStorageGeneration || options?.signal?.aborted) {
+        return { status: 'unauthenticated', reason: 'no_session' };
+      }
+
       const activeSession =
         expiresAt && expiresAt > session.expiresAt
           ? { ...session, expiresAt }
           : session;
-      if (activeSession !== session) {
+      if (activeSession !== session && generation === authStorageGeneration) {
         await authStorage.saveSession(activeSession);
       }
       console.log('Auth bootstrap: Session valid');
@@ -57,6 +214,10 @@ export async function bootstrapAuth(): Promise<BootstrapResult> {
         session: activeSession,
       };
     } catch (error) {
+      if (generation !== authStorageGeneration) {
+        return { status: 'unauthenticated', reason: 'no_session' };
+      }
+
       if (error instanceof AuthError) {
         // Network error - keep session, let user retry
         if (error.code === 'NETWORK_ERROR') {
@@ -71,7 +232,9 @@ export async function bootstrapAuth(): Promise<BootstrapResult> {
         // Session invalid/expired - clear it
         if (error.code === 'AUTH_REQUIRED' || error.code === 'SESSION_INVALID') {
           console.log('Auth bootstrap: Session invalid, clearing');
-          await authStorage.clearSession();
+          if (generation === authStorageGeneration) {
+            await authStorage.clearSession();
+          }
           return { status: 'unauthenticated', reason: 'invalid' };
         }
 
@@ -126,6 +289,7 @@ export async function completeLogin(
 
   // Store session securely
   await authStorage.saveSession(session);
+  markSessionFresh(session, result.user);
 
   console.log('Auth: Session saved, login complete');
 
@@ -144,25 +308,65 @@ export async function completeLogin(
  * 2. Clear local session storage
  * 3. Clear in-memory auth state (handled by caller)
  */
-export async function performLogout(token: string | null): Promise<void> {
-  console.log('Auth: Logging out');
-
-  // Clear the device credential before network work so an app restart during
-  // logout cannot restore a session that has already ended locally.
-  await authStorage.clearSession();
-
-  // Step 1: Revoke on server (if token exists)
-  if (token) {
-    try {
-      await authApi.logout(token);
-      console.log('Auth: Server session revoked');
-    } catch (error) {
-      // Non-critical - we'll clear local session anyway
-      console.warn('Auth: Server logout failed (continuing anyway)', error);
-    }
+export async function performLogout(
+  token: string | null,
+  options?: { beforeServerRevoke?: () => Promise<void> },
+): Promise<void> {
+  if (inFlightLogout && inFlightLogout.token === token) {
+    return inFlightLogout.promise;
   }
 
-  console.log('Auth: Local session cleared');
+  console.log('Auth: Logging out');
+
+  resetSessionValidationState();
+  const generationAtStart = authStorageGeneration;
+
+  const entry: { token: string | null; promise: Promise<void> } = {
+    token,
+    promise: Promise.resolve(),
+  };
+
+  const run = (async () => {
+    try {
+      // 1. Clear the local session immediately (only if still owned by this token)
+      // so restarting mid-logout can never restore the ended session while protecting
+      // any newer User B login.
+      if (generationAtStart === authStorageGeneration) {
+        await authStorage.clearSessionIfMatches(token ?? undefined);
+      }
+
+      // 2. Unregister push installation BEFORE revoking the bearer token on the server
+      // so POST /notifications/devices/unregister still passes requireAuth.
+      if (options?.beforeServerRevoke) {
+        try {
+          await options.beforeServerRevoke();
+        } catch (error) {
+          console.warn('Auth: Pre-logout hook failed (continuing anyway)', error);
+        }
+      }
+
+      // 3. Revoke bearer session on server after device unregistration finishes
+      if (token) {
+        try {
+          await authApi.logout(token);
+          console.log('Auth: Server session revoked');
+        } catch (error) {
+          // Non-critical - local session is cleared even when offline
+          console.warn('Auth: Server logout failed (continuing anyway)', error);
+        }
+      }
+
+      console.log('Auth: Local session cleared');
+    } finally {
+      if (inFlightLogout === entry) {
+        inFlightLogout = null;
+      }
+    }
+  })();
+
+  entry.promise = run;
+  inFlightLogout = entry;
+  return run;
 }
 
 /**
@@ -171,16 +375,44 @@ export async function performLogout(token: string | null): Promise<void> {
  * Used to check if current session is still valid.
  * Does NOT throw on network errors.
  */
-export async function refreshSession(token: string): Promise<{
+export async function refreshSession(
+  token: string,
+  options?: { signal?: AbortSignal; minAgeMs?: number; timeoutMs?: number; retries?: number }
+): Promise<{
   valid: boolean;
   user?: UserData;
   error?: AuthError;
 }> {
+  if (
+    options?.minAgeMs &&
+    lastValidated &&
+    lastValidated.token === token &&
+    Date.now() - lastValidated.validatedAtMs < options.minAgeMs
+  ) {
+    return { valid: true, user: lastValidated.user };
+  }
+
+  const generation = authStorageGeneration;
   try {
-    const { user, expiresAt } = await authApi.validateSession(token);
-    if (expiresAt) {
+    const knownExpiresAt =
+      lastValidated?.token === token ? lastValidated.expiresAt : undefined;
+    const { user, expiresAt } = await validateWithSingleFlight(token, {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs ?? 8_000,
+      retries: options?.retries ?? 0,
+    });
+    if (
+      expiresAt &&
+      (!knownExpiresAt || expiresAt > knownExpiresAt) &&
+      generation === authStorageGeneration
+    ) {
       const stored = await authStorage.getSession();
-      if (stored && stored.token === token && expiresAt > stored.expiresAt) {
+      if (
+        stored &&
+        stored.token === token &&
+        expiresAt > stored.expiresAt &&
+        generation === authStorageGeneration
+      ) {
         await authStorage.saveSession({ ...stored, expiresAt });
       }
     }

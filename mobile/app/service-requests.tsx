@@ -1,5 +1,15 @@
 import { AppImage as Image } from '../src/components/AppImage';
-import { invalidateServiceQueries } from "../src/api/serviceApi";
+import {
+  applyOptimisticServiceRequestCaches,
+  executeServiceRequestAction,
+  fetchServiceRequests,
+  filterReceivedServiceRequests,
+  invalidateScopedServiceRequestCaches,
+  rollbackServiceRequestCaches,
+  type ServiceConnection,
+  type ServicePeriodFilter,
+  type ServiceStatusFilter,
+} from "../src/api/serviceRequests";
 import { useState, useMemo, useCallback, useEffect, useRef } from "react";
 import {
   Animated,
@@ -34,30 +44,11 @@ import { ServiceRequestCard } from "../src/components/service/ServiceRequestCard
 import { Skeleton, SkeletonCircle } from "../src/components/SkeletonLoader";
 import { ServiceCompletionConfirmationSheet } from "../src/components/service/ServiceCompletionConfirmationSheet";
 import { CancellationModal } from "../src/components/CancellationModal";
+import { Failure } from "../src/components/ui";
 import type { ServiceItem } from "../src/features/profile/types";
 
 type RequestTab = "requested" | "received";
-
-interface Connection {
-  id: string;
-  kind: string;
-  jobId: string | null;
-  serviceId: string | null;
-  status: "PENDING" | "ACCEPTED" | "REJECTED" | "CANCELLED" | "COMPLETED" | "IN_PROGRESS" | "WITHDRAWN" | "CANCELLED_BY_SEEKER" | "CANCELLED_BY_PROVIDER";
-  ownerId: string;
-  workerId: string;
-  title: string;
-  otherId: string;
-  otherName: string;
-  otherPhone: string | null;
-  otherPhotoUrl: string | null;
-  area: string;
-  createdAt: number;
-  details?: string;
-  reviewed?: boolean;
-  ownerConfirmedAt?: number | null;
-  workerConfirmedAt?: number | null;
-}
+type Connection = ServiceConnection;
 
 function formatRelativeTime(timestamp?: number): string {
   if (!timestamp) return "";
@@ -100,29 +91,52 @@ function getStatusBadge(status: string) {
 export default function ActivityTabScreen() {
   const insets = useSafeAreaInsets();
   const { session, user } = useAuth();
-  const scopeId = queryScopeId(user?.id || session?.userId, session?.token);
+  const token = session?.token || null;
+  const authUserId = user?.id || session?.userId || null;
+  const scopeId = queryScopeId(authUserId, token);
   const queryClient = useQueryClient();
-  const params = useLocalSearchParams<{ tab?: string; serviceId?: string }>();
+  const scopeIdentityRef = useRef({ scopeId, token, userId: authUserId });
+  scopeIdentityRef.current = { scopeId, token, userId: authUserId };
+  const actingIdsRef = useRef(new Set<string>());
+  const [actingIds, setActingIds] = useState<string[]>([]);
+  const params = useLocalSearchParams<{
+    tab?: string;
+    serviceId?: string;
+    filter?: string;
+    period?: string;
+  }>();
+  const initialStatusFilter: ServiceStatusFilter =
+    params.filter === "booked" || params.filter === "completed" ? params.filter : "all";
+  const initialPeriodFilter: ServicePeriodFilter =
+    params.period === "week" || params.period === "month" ? params.period : "all";
   const [activeTab, setActiveTab] = useState<RequestTab>(
-    params.tab === "received" || !!params.serviceId ? "received" : "requested",
+    params.tab === "received" || !!params.serviceId || !!params.filter ? "received" : "requested",
   );
   const [segmentWidth, setSegmentWidth] = useState(0);
   const tabProgress = useRef(new Animated.Value(activeTab === "received" ? 1 : 0)).current;
   const [selectedServiceId, setSelectedServiceId] = useState<string | null>(
     params.serviceId || null,
   );
+  const [statusFilter, setStatusFilter] = useState<ServiceStatusFilter>(initialStatusFilter);
+  const [periodFilter, setPeriodFilter] = useState<ServicePeriodFilter>(initialPeriodFilter);
   const [cancellingRequest, setCancellingRequest] = useState<any | null>(null);
   const [completionRequest, setCompletionRequest] = useState<any | null>(null);
   const [completionIsProvider, setCompletionIsProvider] = useState<boolean>(true);
 
   useEffect(() => {
-    if (params.tab === "received" || params.serviceId) {
+    if (params.tab === "received" || params.serviceId || params.filter) {
       setActiveTab("received");
       if (params.serviceId) {
         setSelectedServiceId(params.serviceId);
       }
+      setStatusFilter(
+        params.filter === "booked" || params.filter === "completed" ? params.filter : "all",
+      );
+      setPeriodFilter(
+        params.period === "week" || params.period === "month" ? params.period : "all",
+      );
     }
-  }, [params.tab, params.serviceId]);
+  }, [params.tab, params.serviceId, params.filter, params.period]);
 
   useEffect(() => {
     Animated.timing(tabProgress, {
@@ -152,180 +166,167 @@ export default function ActivityTabScreen() {
   });
   const myServices = myServicesQuery.data || [];
 
-  // Fetch Service Requests Data
-  const activityQuery = useQuery({
+  // Fetch Service Requests Data (single authoritative endpoint shared with prefetchServiceRequests)
+  const activityQuery = useQuery<Connection[]>({
     queryKey: queryKeys.serviceRequestsInteractions(scopeId),
-    enabled: Boolean(session?.token),
-    queryFn: async () => {
-      const currentUserId = meQuery.data?.id || "";
-
-      // 1. Try dedicated service interactions endpoint
-      try {
-        const res = await api<{
-          items?: Connection[];
-          interactions?: Connection[];
-        }>("/interactions?kind=service");
-        const list = res?.items || res?.interactions;
-        if (Array.isArray(list) && list.length > 0) {
-          return { interactions: list, jobs: [] };
-        }
-      } catch {
-        // Fall back gracefully to recent services endpoint
-      }
-
-      // 2. Reliable Service Provider Recent Endpoint
-      try {
-        const recent = await api<any[]>("/services/provider/recent");
-        if (Array.isArray(recent)) {
-          const reqItems = recent.filter(
-            (r) => r.applicantCount === 1 || !["PUBLISHED", "PAUSED"].includes(r.status),
-          );
-
-          const myServiceIds = new Set(myServices.map((s) => s.id));
-
-          const mapped: Connection[] = reqItems.map((r) => {
-            const matchedServiceId = r.serviceId || r.roleId || null;
-            const isMyService = matchedServiceId ? myServiceIds.has(matchedServiceId) : true;
-
-            return {
-              id: r.id,
-              kind: "service",
-              jobId: null,
-              serviceId: matchedServiceId,
-              status: r.status || "PENDING",
-              ownerId: isMyService ? currentUserId : (r.ownerId || "provider"),
-              workerId: isMyService ? (r.workerId || "seeker") : currentUserId,
-              title: r.title || "Service Request",
-              otherId: r.otherId || "",
-              otherName: r.otherName || "Customer",
-              otherPhone: r.otherPhone || null,
-              otherPhotoUrl: r.otherPhotoUrl || null,
-              area: r.area || "Local area",
-              createdAt: r.createdAt || Date.now(),
-              details: r.details || "",
-              reviewed: false,
-              ownerConfirmedAt: r.ownerConfirmedAt || null,
-              workerConfirmedAt: r.workerConfirmedAt || null,
-            };
-          });
-
-          return { interactions: mapped, jobs: [] };
-        }
-      } catch (err) {
-        console.warn("[service-requests] recent fetch error:", err);
-      }
-
-      return { interactions: [], jobs: [] };
-    },
+    enabled: Boolean(token),
+    queryFn: ({ signal }) => fetchServiceRequests({ signal }),
     staleTime: CACHE_TIERS.feed.staleTime,
     gcTime: CACHE_TIERS.feed.gcTime,
   });
 
   useFocusEffect(
     useCallback(() => {
-      if (!session?.token) return;
+      if (!token) return;
       void Promise.allSettled([
         queryClient.refetchQueries({ queryKey: queryKeys.serviceRequestsInteractions(scopeId), stale: true }),
         queryClient.refetchQueries({ queryKey: queryKeys.myServices(scopeId), stale: true }),
       ]);
-    }, [queryClient, scopeId, session?.token]),
+    }, [queryClient, scopeId, token]),
   );
 
   const userId = user?.id || session?.userId || meQuery.data?.id;
 
   // 1. Requested Services (Where I am the seeker / workerId)
   const requestedServices = useMemo(() => {
-    if (!activityQuery.data?.interactions || !userId) return [];
-    return activityQuery.data.interactions.filter(
+    if (!Array.isArray(activityQuery.data) || !userId) return [];
+    return activityQuery.data.filter(
       (item) => item.kind === "service" && item.workerId === userId,
     );
   }, [activityQuery.data, userId]);
 
   // All Got Requests for My Service (Where I am the provider / ownerId)
   const gotRequestsAll = useMemo(() => {
-    if (!activityQuery.data?.interactions || !userId) return [];
-    return activityQuery.data.interactions.filter(
+    if (!Array.isArray(activityQuery.data) || !userId) return [];
+    return activityQuery.data.filter(
       (item) => item.kind === "service" && item.ownerId === userId,
     );
   }, [activityQuery.data, userId]);
 
-  // 2. Got Requests (Filtered by selectedServiceId if selected)
-  const gotRequests = useMemo(() => {
-    if (!selectedServiceId) return gotRequestsAll;
-    return gotRequestsAll.filter((item) => item.serviceId === selectedServiceId);
-  }, [gotRequestsAll, selectedServiceId]);
+  // 2. Got Requests (Filtered by selectedServiceId, statusFilter, and periodFilter)
+  const gotRequests = useMemo(
+    () =>
+      filterReceivedServiceRequests(gotRequestsAll, {
+        serviceId: selectedServiceId,
+        statusFilter,
+        period: periodFilter,
+      }),
+    [gotRequestsAll, selectedServiceId, statusFilter, periodFilter],
+  );
 
-  // Action Mutation with instant optimistic updates
+  const hasDashboardSliceFilter = statusFilter !== "all" || periodFilter !== "all";
+  const dashboardSliceLabel = useMemo(() => {
+    const statusLabel =
+      statusFilter === "booked"
+        ? "Booked"
+        : statusFilter === "completed"
+          ? "Completed"
+          : "Responses";
+    const periodSuffix =
+      periodFilter === "week"
+        ? "This Week"
+        : periodFilter === "month"
+          ? "This Month"
+          : "All Time";
+    return `${statusLabel} · ${periodSuffix}`;
+  }, [statusFilter, periodFilter]);
+
+  // Action Mutation with per-record optimistic updates, independent rollback, and session isolation
   const actionMutation = useMutation({
     mutationFn: async ({
       id,
       action,
       reason,
+      expectedScopeId,
+      expectedToken,
     }: {
       id: string;
       action: string;
       reason?: string;
+      isProvider: boolean;
+      expectedScopeId: string;
+      expectedToken: string | null;
     }) => {
-      return api(`/applications/${id}/action`, { action, reason });
+      if (actingIdsRef.current.has(id)) return null;
+      actingIdsRef.current.add(id);
+      setActingIds(Array.from(actingIdsRef.current));
+      try {
+        return await executeServiceRequestAction({
+          id,
+          action,
+          reason,
+          token: expectedToken,
+          scopeId: expectedScopeId,
+        });
+      } finally {
+        actingIdsRef.current.delete(id);
+        setActingIds(Array.from(actingIdsRef.current));
+      }
     },
-    onMutate: async ({ id, action, reason }) => {
-      queryClient.setQueryData(
-        ["activity-interactions", session?.token],
-        (old: any) => {
-          if (!old || !Array.isArray(old.interactions)) return old;
-          return {
-            ...old,
-            interactions: old.interactions.map((item: any) => {
-              if (item.id !== id) return item;
-              if (action === "confirm") {
-                const isProvider = activeTab === "received";
-                const otherConfirmed = isProvider
-                  ? item.workerConfirmedAt
-                  : item.ownerConfirmedAt;
-                return {
-                  ...item,
-                  status: otherConfirmed ? "COMPLETED" : "IN_PROGRESS",
-                  ...(isProvider
-                    ? {
-                        ownerConfirmedAt:
-                          item.ownerConfirmedAt || Math.floor(Date.now() / 1000),
-                      }
-                    : {
-                        workerConfirmedAt:
-                          item.workerConfirmedAt || Math.floor(Date.now() / 1000),
-                      }),
-                };
-              }
-              return {
-                ...item,
-                status:
-                  action === "accept"
-                    ? "ACCEPTED"
-                    : action === "reject"
-                      ? "REJECTED"
-                      : action === "withdraw"
-                        ? "WITHDRAWN"
-                        : "CANCELLED",
-                ...(reason ? { cancellationReason: reason } : {}),
-              };
-            }),
-          };
-        },
+    onMutate: async ({ id, action, reason, isProvider, expectedScopeId }) => {
+      const snapshot = applyOptimisticServiceRequestCaches(
+        queryClient,
+        expectedScopeId,
+        { id, action, reason, isProvider },
+      );
+      return {
+        expectedScopeId,
+        previousItem: snapshot.previousItem,
+        previousDetail: snapshot.previousDetail,
+        affectedListingKeys: snapshot.affectedListingKeys,
+        mutationSeq: snapshot.mutationSeq,
+      };
+    },
+    onSuccess: (res, variables) => {
+      if (!res) return;
+      if (scopeIdentityRef.current.scopeId !== variables.expectedScopeId) return;
+      void invalidateScopedServiceRequestCaches(
+        queryClient,
+        variables.expectedScopeId,
+        { connectionId: variables.id },
       );
     },
-    onSuccess: () => {
-      void invalidateServiceQueries(queryClient);
-      void queryClient.invalidateQueries({ queryKey: ["activity"] });
-      void queryClient.invalidateQueries({ queryKey: ["activity-interactions"] });
-    },
-    onError: (err: any) => {
-      void queryClient.invalidateQueries({ queryKey: ["activity-interactions"] });
+    onError: (err: any, variables, context) => {
+      if (
+        context &&
+        scopeIdentityRef.current.scopeId === context.expectedScopeId
+      ) {
+        rollbackServiceRequestCaches(
+          queryClient,
+          context.expectedScopeId,
+          context.previousItem,
+          context.affectedListingKeys,
+          {
+            mutationSeq: context.mutationSeq,
+            previousDetail: context.previousDetail,
+            recordId: variables.id,
+          },
+        );
+      } else if (scopeIdentityRef.current.scopeId === variables.expectedScopeId) {
+        void invalidateScopedServiceRequestCaches(
+          queryClient,
+          variables.expectedScopeId,
+          { connectionId: variables.id },
+        );
+      }
       Alert.alert(
         "Action Failed",
-        err.message || "Could not update request status.",
+        err?.message || "Could not update request status.",
       );
     },
   });
+
+  const triggerRequestAction = (id: string, action: string, isProvider: boolean, reason?: string) => {
+    if (actingIdsRef.current.has(id)) return;
+    actionMutation.mutate({
+      id,
+      action,
+      reason,
+      isProvider,
+      expectedScopeId: scopeIdentityRef.current.scopeId,
+      expectedToken: scopeIdentityRef.current.token,
+    });
+  };
 
   const handleCallUser = (phone: string | null, name: string) => {
     const clean = phone ? formatDirectPhone(phone) : null;
@@ -430,13 +431,33 @@ export default function ActivityTabScreen() {
         </View>
 
         {/* Service Filter Chips for Got Requests */}
-        {activeTab === "received" && myServices.length > 0 && (
+        {activeTab === "received" && (myServices.length > 0 || hasDashboardSliceFilter) && (
           <View style={styles.servicesFilterBar}>
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
               contentContainerStyle={styles.servicesFilterScroll}
             >
+              {hasDashboardSliceFilter && (
+                <Pressable
+                  onPress={() => {
+                    setStatusFilter("all");
+                    setPeriodFilter("all");
+                  }}
+                  style={[styles.serviceFilterChip, styles.serviceFilterChipActive]}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Clear ${dashboardSliceLabel} filter`}
+                >
+                  <Text
+                    style={[
+                      styles.serviceFilterChipText,
+                      styles.serviceFilterChipTextActive,
+                    ]}
+                  >
+                    {dashboardSliceLabel} ({gotRequests.length}) ×
+                  </Text>
+                </Pressable>
+              )}
               <Pressable
                 onPress={() => setSelectedServiceId(null)}
                 style={[
@@ -542,6 +563,10 @@ export default function ActivityTabScreen() {
               </View>
             ))}
           </View>
+        ) : activityQuery.isError && !activityQuery.data ? (
+          <View style={styles.emptyCard}>
+            <Failure error={activityQuery.error} retry={() => void activityQuery.refetch()} />
+          </View>
         ) : currentList.length === 0 ? (
           <View style={styles.emptyCard}>
             <View style={styles.emptyIconCircle}>
@@ -556,14 +581,18 @@ export default function ActivityTabScreen() {
                 ? "No requested services yet"
                 : selectedServiceId
                   ? "No requests for this service"
-                  : "No received requests yet"}
+                  : hasDashboardSliceFilter
+                    ? `No ${statusFilter === "booked" ? "booked" : statusFilter === "completed" ? "completed" : "matching"} requests`
+                    : "No received requests yet"}
             </Text>
             <Text style={styles.emptySub}>
               {activeTab === "requested"
                 ? "When you request a service profile, your active bookings will appear here."
                 : selectedServiceId
                   ? "No customer requests received for the selected service yet."
-                  : "When customers request your listed services, incoming requests will show up here."}
+                  : hasDashboardSliceFilter
+                    ? "Try clearing the filter to view all received service requests."
+                    : "When customers request your listed services, incoming requests will show up here."}
             </Text>
             {activeTab === "requested" && (
               <Pressable
@@ -574,9 +603,13 @@ export default function ActivityTabScreen() {
                 <Text style={styles.actionBtnPrimaryText}>Explore Local Services</Text>
               </Pressable>
             )}
-            {activeTab === "received" && selectedServiceId && (
+            {activeTab === "received" && (selectedServiceId || hasDashboardSliceFilter) && (
               <Pressable
-                onPress={() => setSelectedServiceId(null)}
+                onPress={() => {
+                  setSelectedServiceId(null);
+                  setStatusFilter("all");
+                  setPeriodFilter("all");
+                }}
                 style={styles.actionBtnPrimary}
               >
                 <Text style={styles.actionBtnPrimaryText}>
@@ -591,18 +624,14 @@ export default function ActivityTabScreen() {
               <ServiceRequestCard
                 key={item.id}
                 request={item}
-                onAccept={(req) =>
-                  actionMutation.mutate({ id: req.id, action: "accept" })
-                }
-                onDecline={(req) =>
-                  actionMutation.mutate({ id: req.id, action: "reject" })
-                }
+                onAccept={(req) => triggerRequestAction(req.id, "accept", true)}
+                onDecline={(req) => triggerRequestAction(req.id, "reject", true)}
                 onCancel={(req) => setCancellingRequest(req)}
                 onCall={(phone, name) => handleCallUser(phone, name)}
                 onPressDetails={(req) =>
                   router.push({
                     pathname: "/requests/[id]",
-                    params: { id: req.id },
+                    params: { id: req.id, kind: "service" },
                   })
                 }
                 onCompleteWork={(req) => {
@@ -614,10 +643,7 @@ export default function ActivityTabScreen() {
                   setCompletionIsProvider(true);
                 }}
                 isProvider={true}
-                isActing={
-                  actionMutation.isPending &&
-                  (actionMutation.variables as any)?.id === item.id
-                }
+                isActing={actingIds.includes(item.id)}
                 showServiceTitle={!selectedServiceId}
               />
             ))}
@@ -664,7 +690,7 @@ export default function ActivityTabScreen() {
 
                     <View style={{ flex: 1 }}>
                       <Text style={styles.personName} numberOfLines={1}>
-                        Provider: {item.otherName}
+                        Provider: {item.otherName || "Service Provider"}
                       </Text>
                       <Text style={styles.personSub} numberOfLines={1}>
                         {item.area ? `${item.area} • ` : ""}{formatRelativeTime(item.createdAt)}
@@ -741,8 +767,8 @@ export default function ActivityTabScreen() {
                     {/* Requested Services Tab: Customer can Withdraw if Pending */}
                     {isPending && (
                       <Pressable
-                        disabled={actionMutation.isPending}
-                        onPress={() => actionMutation.mutate({ id: item.id, action: "withdraw" })}
+                        disabled={actingIds.includes(item.id)}
+                        onPress={() => triggerRequestAction(item.id, "withdraw", false)}
                         style={styles.btnWithdraw}
                       >
                         <Text style={styles.btnWithdrawText}>Withdraw Request</Text>
@@ -756,7 +782,7 @@ export default function ActivityTabScreen() {
                         </Text>
                       ) : (
                         <Pressable
-                          disabled={actionMutation.isPending}
+                          disabled={actingIds.includes(item.id)}
                           style={styles.btnAccept}
                           onPress={() => {
                             setCompletionRequest(item);
@@ -770,9 +796,9 @@ export default function ActivityTabScreen() {
                     )}
                     {["ACCEPTED", "IN_PROGRESS"].includes(item.status) && !item.workerConfirmedAt && (
                       <Pressable
-                        disabled={actionMutation.isPending}
+                        disabled={actingIds.includes(item.id)}
                         style={styles.btnWithdraw}
-                        onPress={() => actionMutation.mutate({ id: item.id, action: "cancel" })}
+                        onPress={() => triggerRequestAction(item.id, "cancel", false)}
                       >
                         <Text style={styles.btnWithdrawText}>Cancel</Text>
                       </Pressable>
@@ -827,7 +853,7 @@ export default function ActivityTabScreen() {
           if (!cancellingRequest) return;
           const req = cancellingRequest;
           setCancellingRequest(null);
-          actionMutation.mutate({ id: req.id, action: "cancel", reason });
+          triggerRequestAction(req.id, "cancel", true, reason);
         }}
       />
 
@@ -838,8 +864,7 @@ export default function ActivityTabScreen() {
         isProvider={completionIsProvider}
         onClose={() => {
           setCompletionRequest(null);
-          void activityQuery.refetch();
-          void invalidateServiceQueries(queryClient);
+          void invalidateScopedServiceRequestCaches(queryClient, scopeId);
         }}
       />
 

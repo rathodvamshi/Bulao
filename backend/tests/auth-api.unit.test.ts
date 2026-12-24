@@ -59,7 +59,7 @@ async function buildChallengeFixture(id = challengeId, otp = validOtp, overrides
     status: "PENDING",
     resendCount: 0,
     lastSentAt: nowSec,
-    cooldownUntil: nowSec + 30,
+    cooldownUntil: nowSec + 60,
     idempotencyKey: null,
     expiresAt: nowSec + 300,
     attempts: 0,
@@ -139,7 +139,7 @@ describe("auth API, session and audit contracts with repository calls replaced",
     const result = await response.json();
     expect(response.status).toBe(200);
     expect(result.data.requestId).toMatch(/^[0-9a-f-]{36}$/);
-    expect(result.data.resendAfter).toBe(30);
+    expect(result.data.resendAfter).toBe(60);
     expect(result.data.otpLength).toBe(4);
     expect(repo.createOtpChallenge).toHaveBeenCalledTimes(1);
     expect(repo.createUserSession).not.toHaveBeenCalled();

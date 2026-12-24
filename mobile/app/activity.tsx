@@ -16,12 +16,16 @@ import {
   Easing,
 } from "react-native";
 import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
-import { keepPreviousData, useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useInfiniteQuery, useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { api } from "../src/api/client";
 import { useAuth } from "../src/auth";
 import { invalidateJobLifecycleQueries } from "../src/api/jobLifecycleCache";
+import {
+  normalizeActivityFilter,
+  resolveActivityNotificationPlan,
+} from "../src/features/provider/activityNotification";
 import {
   CACHE_TIERS,
   queryKeys,
@@ -64,6 +68,8 @@ type Job = {
   applicantCount: number;
   createdAt?: number | string;
   startsAt?: number;
+  latestResponseAt?: number;
+  latestAcceptedAt?: number;
   applicants?: Applicant[];
   workAwaitingProviderCount?: number;
   workAwaitingSeekerCount?: number;
@@ -75,12 +81,23 @@ type Job = {
 
 
 
-export function isJobCompleted(job: {
+function extractPagedItems<T>(page: unknown): T[] {
+  if (Array.isArray(page)) {
+    return page.filter((item): item is T => item != null);
+  }
+  if (page && typeof page === "object" && Array.isArray((page as { items?: unknown }).items)) {
+    return (page as { items: unknown[] }).items.filter((item): item is T => item != null);
+  }
+  return [];
+}
+
+export function isJobCompleted(job?: {
   status?: string;
   completedCount?: number;
   remainingWorkers?: number;
   workers?: number;
-}): boolean {
+} | null): boolean {
+  if (!job) return false;
   const status = (job.status || "").toUpperCase();
   if (status === "COMPLETED" || status === "EXPIRED" || status === "DELETED") return true;
   const completed = Number(job.completedCount || 0);
@@ -339,15 +356,17 @@ function SmoothPausedBanner({ isPaused }: { isPaused: boolean }) {
 
 export default function ActivityScreen() {
   const insets = useSafeAreaInsets();
-  const params = useLocalSearchParams<{ filter?: string; jobId?: string; completionInteractionId?: string }>();
+  const params = useLocalSearchParams<{ filter?: string; jobId?: string; completionInteractionId?: string; period?: string }>();
   const completionInteractionId = params.completionInteractionId;
+  const activePeriod = params.period === "week" || params.period === "all" || params.period === "month" ? params.period : undefined;
   const [selectedFilter, setSelectedFilter] = useState<string>(
-    (params.filter === "history" ? "completed" : (params.filter || "active")),
+    normalizeActivityFilter(params.filter) || "active",
   );
 
   useEffect(() => {
-    if (params.filter) {
-      setSelectedFilter(params.filter === "history" ? "completed" : params.filter);
+    const normalized = normalizeActivityFilter(params.filter);
+    if (normalized) {
+      setSelectedFilter(normalized);
     }
   }, [params.filter]);
   const [jobToDelete, setJobToDelete] = useState<Job | null>(null);
@@ -442,37 +461,84 @@ export default function ActivityScreen() {
     [toastAnim],
   );
 
-  const [historyLimit, setHistoryLimit] = useState(15);
+  const HISTORY_PAGE_SIZE = 15;
   const [hiddenHistoryJobIds, setHiddenHistoryJobIds] = useState<Set<string>>(new Set());
   const scopeId = queryScopeId(userId, token);
 
+  type PaginatedActivityJobsResponse = {
+    items: Job[];
+    total: number;
+    hasMore: boolean;
+    limit: number;
+    offset: number;
+    counts?: {
+      active: number;
+      live: number;
+      paused: number;
+      interested: number;
+      hired: number;
+    };
+  };
+
+  type PaginatedHistoryResponse = {
+    items: Job[];
+    total: number;
+    hasMore: boolean;
+    limit?: number;
+    offset?: number;
+  };
+
+  const isHistorySelected = selectedFilter === "completed" || selectedFilter === "history";
+  const activityFilterKey =
+    selectedFilter === "interested" ? "interested" : selectedFilter === "hired" ? "hired" : "active";
+
   const {
-    data: jobs,
+    data: jobsPages,
     isPending: isJobsPending,
     error: jobsError,
     refetch: refetchJobs,
     isRefetching: isJobsRefetching,
-  } = useQuery<Job[]>({
-    queryKey: queryKeys.providerRecentJobs(scopeId),
-    queryFn: () => api<Job[]>("/jobs/provider/recent"),
+    hasNextPage: hasMoreActivityJobs,
+    fetchNextPage: fetchNextActivityJobs,
+    isFetchingNextPage: isFetchingNextActivityJobs,
+  } = useInfiniteQuery<PaginatedActivityJobsResponse>({
+    queryKey: queryKeys.providerActivityJobs(scopeId, activityFilterKey, activePeriod || "all"),
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) =>
+      api<PaginatedActivityJobsResponse>(
+        `/jobs/provider/recent?paginated=1&limit=20&offset=${pageParam}&filter=${activityFilterKey}&period=${activePeriod || "all"}`,
+      ),
+    getNextPageParam: (last) =>
+      last && !Array.isArray(last) && last.hasMore ? (last.offset ?? 0) + (last.limit ?? 20) : undefined,
     enabled: !!token && !!userId,
     staleTime: CACHE_TIERS.feed.staleTime,
     gcTime: CACHE_TIERS.feed.gcTime,
+    placeholderData: keepPreviousData,
   });
+  const jobs = useMemo(
+    () => (jobsPages ? jobsPages.pages.flatMap((p) => extractPagedItems<Job>(p)) : undefined),
+    [jobsPages],
+  );
+  const firstJobsPage = jobsPages?.pages[0];
+  const serverCounts =
+    firstJobsPage && !Array.isArray(firstJobsPage) ? firstJobsPage.counts : undefined;
+  const activeJobsTotal =
+    (firstJobsPage && !Array.isArray(firstJobsPage) ? firstJobsPage.total : undefined) ??
+    jobs?.length ??
+    0;
   const isJobsLoading = shouldShowSkeleton(isJobsPending, jobs);
 
-  const isHistorySelected = selectedFilter === "completed" || selectedFilter === "history";
-
-  const historyQuery = useQuery<{
-    items: Job[];
-    total: number;
-    hasMore: boolean;
-  }>({
-    queryKey: queryKeys.providerJobHistory(scopeId, historyLimit),
-    queryFn: () =>
-      api<{ items: Job[]; total: number; hasMore: boolean }>(
-        `/jobs/provider/history?limit=${historyLimit}&offset=0`,
+  const historyQuery = useInfiniteQuery<PaginatedHistoryResponse>({
+    queryKey: queryKeys.providerJobHistory(scopeId, HISTORY_PAGE_SIZE, activePeriod || "all"),
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) =>
+      api<PaginatedHistoryResponse>(
+        `/jobs/provider/history?limit=${HISTORY_PAGE_SIZE}&offset=${pageParam}${activePeriod ? `&period=${activePeriod}` : ""}`,
       ),
+    getNextPageParam: (last) =>
+      last && !Array.isArray(last) && last.hasMore
+        ? (last.offset ?? 0) + (last.limit ?? HISTORY_PAGE_SIZE)
+        : undefined,
     enabled: !!token && !!userId && isHistorySelected,
     staleTime: CACHE_TIERS.feed.staleTime,
     gcTime: CACHE_TIERS.feed.gcTime,
@@ -483,16 +549,16 @@ export default function ActivityScreen() {
     useCallback(() => {
       if (!token || !userId) return;
       void client.refetchQueries({
-        queryKey: queryKeys.providerRecentJobs(scopeId),
+        queryKey: queryKeys.providerActivityJobs(scopeId, activityFilterKey, activePeriod || "all"),
         stale: true,
       });
       if (isHistorySelected) {
         void client.refetchQueries({
-          queryKey: queryKeys.providerJobHistory(scopeId, historyLimit),
+          queryKey: queryKeys.providerJobHistory(scopeId, HISTORY_PAGE_SIZE, activePeriod || "all"),
           stale: true,
         });
       }
-    }, [client, historyLimit, isHistorySelected, scopeId, token, userId]),
+    }, [client, activityFilterKey, isHistorySelected, activePeriod, scopeId, token, userId]),
   );
 
   const refetch = useCallback(async () => {
@@ -505,7 +571,7 @@ export default function ActivityScreen() {
   const isRefetching = isJobsRefetching || (isHistorySelected && historyQuery.isRefetching);
 
   const notificationJobQuery = useQuery<Job>({
-    queryKey: ["job-rating-queue", userId, params.jobId],
+    queryKey: ["job-rating-queue", scopeId, params.jobId],
     enabled: Boolean(
       !!token &&
       !!userId &&
@@ -519,41 +585,92 @@ export default function ActivityScreen() {
   useEffect(() => {
     const jobId = params.jobId;
     if (!jobId || (openedNotificationJobId.current === jobId && applicationsJob?.id === jobId)) return;
-    if (notificationJobQuery.isError) {
-      showToast("This job was deleted and is no longer available.");
+    const matchedJob = jobs?.find((item) => item.id === jobId) || notificationJobQuery.data;
+    const resolution = resolveActivityNotificationPlan({
+      requestedFilter: params.filter,
+      job: matchedJob,
+      isError: notificationJobQuery.isError,
+      error: notificationJobQuery.error,
+      isJobCompletedFn: isJobCompleted,
+    });
+    if (resolution.status === "loading") return;
+    if (resolution.status === "error") {
+      showToast(resolution.failure.message);
       openedNotificationJobId.current = jobId;
-      router.setParams({ jobId: undefined });
+      if (resolution.clearJobId) {
+        router.setParams({ jobId: undefined });
+      }
       return;
     }
-    const job = jobs?.find((item) => item.id === jobId) || notificationJobQuery.data;
-    if (!job) return;
-    if (job.status === "DELETED") {
-      showToast("This job was deleted and is no longer available.");
+    if (resolution.status === "deleted") {
+      showToast(resolution.message);
       openedNotificationJobId.current = jobId;
       router.setParams({ jobId: undefined });
       return;
     }
     openedNotificationJobId.current = jobId;
-    setSelectedFilter("hired");
-    setApplicationsJob(job);
+    setSelectedFilter(resolution.filter);
+    setApplicationsJob(resolution.job);
     router.setParams({ jobId: undefined });
-  }, [params.jobId, jobs, notificationJobQuery.data, notificationJobQuery.isError, applicationsJob?.id, isJobsLoading]);
+  }, [params.jobId, params.filter, jobs, notificationJobQuery.data, notificationJobQuery.isError, notificationJobQuery.error, applicationsJob?.id, isJobsLoading]);
 
+
+  const periodCutoffSec = useMemo(() => {
+    if (!activePeriod || activePeriod === "all") return 0;
+    const nowSec = Math.floor(Date.now() / 1000);
+    return activePeriod === "week" ? nowSec - 7 * 86400 : nowSec - 30 * 86400;
+  }, [activePeriod]);
+
+  const matchesResponsePeriod = useCallback(
+    (job: Job) => {
+      if (periodCutoffSec <= 0) return true;
+      const ts = Number(job.latestResponseAt ?? job.createdAt ?? 0);
+      return ts >= periodCutoffSec;
+    },
+    [periodCutoffSec],
+  );
+
+  const matchesHiredPeriod = useCallback(
+    (job: Job) => {
+      if (periodCutoffSec <= 0) return true;
+      const ts = Number(job.latestAcceptedAt ?? job.createdAt ?? 0);
+      return ts >= periodCutoffSec;
+    },
+    [periodCutoffSec],
+  );
+
+  const historyItems = useMemo(
+    () =>
+      historyQuery.data
+        ? historyQuery.data.pages.flatMap((p) => extractPagedItems<Job>(p))
+        : undefined,
+    [historyQuery.data],
+  );
+  const firstHistoryPage = historyQuery.data?.pages[0];
+  const historyTotal =
+    firstHistoryPage && !Array.isArray(firstHistoryPage) ? firstHistoryPage.total : undefined;
 
   const mergedHistoryJobs = useMemo<Job[]>(() => {
     // When historyQuery has loaded, its items are the authoritative backend source.
-    const rawList = historyQuery.data?.items ?? (jobs || []).filter((job) => isJobCompleted(job));
-    const list = rawList.filter((job) => !hiddenHistoryJobIds.has(job.id));
+    const rawList = historyItems ?? (jobs || []).filter((job) => isJobCompleted(job));
+    const list = rawList.filter((job) => {
+      if (hiddenHistoryJobIds.has(job.id)) return false;
+      if (periodCutoffSec > 0 && !historyItems) {
+        const ts = Number(job.lastCompletedAt || job.createdAt || 0);
+        return ts >= periodCutoffSec;
+      }
+      return true;
+    });
     list.sort((a, b) => {
       const timeA = Number(a.lastCompletedAt || a.createdAt || 0);
       const timeB = Number(b.lastCompletedAt || b.createdAt || 0);
       return timeB - timeA;
     });
     return list;
-  }, [historyQuery.data?.items, jobs, hiddenHistoryJobIds]);
+  }, [historyItems, jobs, hiddenHistoryJobIds, periodCutoffSec]);
 
   const counts = useMemo(() => {
-    if (!jobs)
+    if (!jobs && !serverCounts)
       return {
         active: 0,
         interested: 0,
@@ -564,29 +681,33 @@ export default function ActivityScreen() {
         paused: 0,
       };
 
-    const activeList = jobs.filter((job) => !isJobCompleted(job));
-    const live = activeList.filter((j) => j.status === "PUBLISHED").length;
-    const paused = activeList.filter((j) => j.status === "PAUSED").length;
-    const hired = activeList.filter((j) => j.status === "FILLED").length;
-    const interested = activeList.filter((j) => (j.applicantCount || 0) > 0).length;
-    const recentCompleted = jobs.filter((j) => isJobCompleted(j) && !hiddenHistoryJobIds.has(j.id)).length;
-    const hiddenCount = Array.from(hiddenHistoryJobIds).filter(
-      (id) => historyQuery.data?.items?.some((it) => it.id === id) || jobs.some((j) => j.id === id && isJobCompleted(j)),
+    const activeList = (jobs || []).filter((job) => !isJobCompleted(job));
+    const live = serverCounts?.live ?? activeList.filter((j) => j.status === "PUBLISHED").length;
+    const paused = serverCounts?.paused ?? activeList.filter((j) => j.status === "PAUSED").length;
+    const hired = serverCounts?.hired ?? activeList.filter(
+      (j) => (j.status === "FILLED" || (j.acceptedCount || 0) > 0) && matchesHiredPeriod(j),
     ).length;
-    const completed = historyQuery.data?.total !== undefined
-      ? Math.max(0, historyQuery.data.total - hiddenCount)
+    const interested = serverCounts?.interested ?? activeList.filter(
+      (j) => (j.applicantCount || 0) > 0 && matchesResponsePeriod(j),
+    ).length;
+    const recentCompleted = mergedHistoryJobs.length;
+    const hiddenCount = Array.from(hiddenHistoryJobIds).filter(
+      (id) => historyItems?.some((it) => it.id === id) || (jobs || []).some((j) => j.id === id && isJobCompleted(j)),
+    ).length;
+    const completed = historyTotal !== undefined
+      ? Math.max(0, historyTotal - hiddenCount)
       : recentCompleted;
 
     return {
-      total: jobs.length,
-      active: live + paused + hired,
+      total: serverCounts?.active ?? (jobs?.length ?? 0),
+      active: serverCounts?.active ?? (live + paused + activeList.filter((j) => j.status === "FILLED").length),
       live,
       paused,
       interested,
       hired,
       completed,
     };
-  }, [jobs, historyQuery.data?.total]);
+  }, [jobs, serverCounts, historyTotal, historyItems, mergedHistoryJobs.length, hiddenHistoryJobIds, matchesHiredPeriod, matchesResponsePeriod]);
 
   // Removed "All" filter; defaults to Active jobs
   const filterOptions: {
@@ -644,18 +765,13 @@ export default function ActivityScreen() {
       if (selectedFilter === "active") {
         return job.status === "PUBLISHED" || job.status === "PAUSED" || job.status === "FILLED";
       }
-      if (selectedFilter === "interested") return (job.applicantCount || 0) > 0;
-      if (selectedFilter === "hired") return job.status === "FILLED";
+      if (selectedFilter === "interested") return (job.applicantCount || 0) > 0 && matchesResponsePeriod(job);
+      if (selectedFilter === "hired") return (job.status === "FILLED" || (job.acceptedCount || 0) > 0) && matchesHiredPeriod(job);
       return true;
     });
-  }, [jobs, selectedFilter, mergedHistoryJobs]);
+  }, [jobs, selectedFilter, mergedHistoryJobs, matchesHiredPeriod, matchesResponsePeriod]);
 
-  const displayedJobs = useMemo(() => {
-    if (selectedFilter === "completed" || selectedFilter === "history") {
-      return filteredJobs.slice(0, historyLimit);
-    }
-    return filteredJobs;
-  }, [filteredJobs, selectedFilter, historyLimit]);
+  const displayedJobs = filteredJobs;
 
   const isHistoryLoading = isHistorySelected && shouldShowSkeleton(historyQuery.isPending, historyQuery.data) && mergedHistoryJobs.length === 0;
   const isScreenLoading = isJobsLoading || isHistoryLoading;
@@ -697,6 +813,16 @@ export default function ActivityScreen() {
           { queryKey: ["provider-job-history"] },
           (old: any) => {
             if (!old || typeof old !== "object") return old;
+            if (Array.isArray(old.pages)) {
+              return {
+                ...old,
+                pages: old.pages.map((p: any, idx: number) => ({
+                  ...p,
+                  items: Array.isArray(p?.items) ? p.items.filter((item: any) => item.id !== jobId) : [],
+                  total: idx === 0 && typeof p?.total === "number" ? Math.max(0, p.total - 1) : p?.total,
+                })),
+              };
+            }
             return {
               ...old,
               items: Array.isArray(old.items) ? old.items.filter((item: any) => item.id !== jobId) : [],
@@ -708,8 +834,21 @@ export default function ActivityScreen() {
           { queryKey: ["provider-recent-jobs"] },
           (old: any) => (Array.isArray(old) ? old.filter((item: any) => item.id !== jobId) : old)
         );
+        client.setQueriesData(
+          { queryKey: ["provider-activity-jobs"] },
+          (old: any) => {
+            if (!old || typeof old !== "object" || !Array.isArray(old.pages)) return old;
+            return {
+              ...old,
+              pages: old.pages.map((p: any) => ({
+                ...p,
+                items: Array.isArray(p?.items) ? p.items.filter((item: any) => item.id !== jobId) : [],
+              })),
+            };
+          }
+        );
       } else {
-        void invalidateJobLifecycleQueries(client);
+        void invalidateJobLifecycleQueries(client, scopeId);
       }
     },
     onError: (err: any) => {
@@ -724,9 +863,7 @@ export default function ActivityScreen() {
         {},
       ),
     onSuccess: async (result) => {
-      await Promise.all([
-        invalidateJobLifecycleQueries(client),
-      ]);
+      await invalidateJobLifecycleQueries(client, scopeId);
       if (result.markedCount === 0) {
         showToast("No new in-progress work needed marking.");
       } else if (result.awaitingSeekerCount > 0) {
@@ -787,6 +924,11 @@ export default function ActivityScreen() {
           <View style={styles.headerTop}>
             <View style={styles.titleArea}>
               <Text style={styles.title}>Posted Jobs</Text>
+              {(activePeriod === "week" || activePeriod === "month") && (
+                <Text style={{ fontSize: 12, color: "#4E685B", fontWeight: "600", marginTop: 2 }}>
+                  Filtered: {activePeriod === "week" ? "Last 7 days" : "Last 30 days"}
+                </Text>
+              )}
             </View>
 
             <Pressable
@@ -1262,25 +1404,49 @@ export default function ActivityScreen() {
                 </View>
               );
             })}
-            {(selectedFilter === "completed" || selectedFilter === "history") && filteredJobs.length > historyLimit ? (
+            {isHistorySelected && historyQuery.hasNextPage ? (
               <View style={styles.historyLoadMoreBox}>
                 <Text style={styles.historyCountLabel}>
-                  Showing {Math.min(historyLimit, filteredJobs.length)} of {filteredJobs.length} completed postings
+                  Showing {displayedJobs.length} of {counts.completed} completed postings
                 </Text>
                 <Pressable
                   style={styles.historyLoadMoreBtn}
-                  onPress={() => setHistoryLimit((prev) => prev + 15)}
+                  onPress={() => {
+                    if (!historyQuery.isFetchingNextPage) void historyQuery.fetchNextPage();
+                  }}
+                  disabled={historyQuery.isFetchingNextPage}
                   accessibilityRole="button"
                 >
                   <Ionicons name="time-outline" size={16} color="#059669" />
-                  <Text style={styles.historyLoadMoreBtnText}>Load more history</Text>
+                  <Text style={styles.historyLoadMoreBtnText}>
+                    {historyQuery.isFetchingNextPage ? "Loading..." : "Load more history"}
+                  </Text>
                 </Pressable>
               </View>
-            ) : (selectedFilter === "completed" || selectedFilter === "history") && filteredJobs.length > 0 ? (
+            ) : isHistorySelected && displayedJobs.length > 0 ? (
               <View style={styles.historyLoadMoreBox}>
                 <Text style={styles.historyCountLabel}>
-                  Showing all {filteredJobs.length} completed postings
+                  Showing all {displayedJobs.length} completed postings
                 </Text>
+              </View>
+            ) : !isHistorySelected && hasMoreActivityJobs ? (
+              <View style={styles.historyLoadMoreBox}>
+                <Text style={styles.historyCountLabel}>
+                  Showing {displayedJobs.length} of {activeJobsTotal} jobs
+                </Text>
+                <Pressable
+                  style={styles.historyLoadMoreBtn}
+                  onPress={() => {
+                    if (!isFetchingNextActivityJobs) void fetchNextActivityJobs();
+                  }}
+                  disabled={isFetchingNextActivityJobs}
+                  accessibilityRole="button"
+                >
+                  <Ionicons name="chevron-down-outline" size={16} color="#059669" />
+                  <Text style={styles.historyLoadMoreBtnText}>
+                    {isFetchingNextActivityJobs ? "Loading..." : "Load more jobs"}
+                  </Text>
+                </Pressable>
               </View>
             ) : null}
           </View>

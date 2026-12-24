@@ -17,6 +17,7 @@ type Candidate = {
   distanceKm?: number;
   myApplicationId?: string | null;
   myApplicationStatus?: string | null;
+  myApplicationAssignmentKey?: string | null;
   canonicalPayload?: string | null;
   teachingMode?: string | null;
   schemaVersion?: number | null;
@@ -32,16 +33,16 @@ export async function nearby(c: Context<AppEnv>, kind: "job" | "service") {
   const owner = kind === "job" ? "owner_id" : "user_id";
   const baseFields =
     kind === "job"
-      ? "p.id,p.owner_id AS ownerId,COALESCE(NULLIF(p.title, ''), r.name, 'Work Opportunity') AS title,p.title AS customTitle,p.role_id AS roleId,COALESCE(r.name, 'Worker') AS roleName,COALESCE(r.icon, '🛠️') AS roleIcon,p.category_id AS categoryId,COALESCE(cat.name, 'General Work') AS categoryName,COALESCE(cat.icon, '📋') AS categoryIcon,p.area,p.latitude,p.longitude,p.pay_paise AS payPaise,p.pay_unit AS payUnit,COALESCE(p.paid_when, 'after') AS paidWhen,p.starts_at AS startsAt,COALESCE(p.duration, 'one') AS duration,p.ends_at AS endsAt,COALESCE(p.hours, 'full') AS hours,COALESCE(p.start_time, '09:00') AS startTime,COALESCE(p.end_time, '17:00') AS endTime,p.workers,(SELECT COUNT(*) FROM interactions i WHERE i.job_id=p.id AND i.kind='job' AND i.status IN ('ACCEPTED','IN_PROGRESS','COMPLETED')) AS acceptedCount,MAX(0,p.workers-(SELECT COUNT(*) FROM interactions i WHERE i.job_id=p.id AND i.kind='job' AND i.status IN ('ACCEPTED','IN_PROGRESS','COMPLETED'))) AS remainingWorkers,COALESCE(p.experience, 'any') AS experience,COALESCE(p.details, '') AS details,p.extras,p.status,p.created_at AS createdAt,p.schema_version AS schemaVersion,p.teaching_mode AS teachingMode,p.canonical_payload AS canonicalPayload,(SELECT COUNT(DISTINCT i.worker_id) FROM interactions i WHERE i.job_id=p.id AND i.kind='job') AS applicantCount,u.name AS ownerName,u.photo_url AS ownerPhotoUrl,u.phone_verified AS ownerVerified,(SELECT ROUND(AVG(stars),1) FROM reviews WHERE target_id=u.id) AS ownerRating,(SELECT COUNT(*) FROM reviews WHERE target_id=u.id) AS ownerReviewsCount"
+      ? "p.id,p.owner_id AS ownerId,COALESCE(NULLIF(p.title, ''), r.name, 'Work Opportunity') AS title,p.title AS customTitle,p.role_id AS roleId,COALESCE(r.name, 'Worker') AS roleName,COALESCE(r.icon, '🛠️') AS roleIcon,p.category_id AS categoryId,COALESCE(cat.name, 'General Work') AS categoryName,COALESCE(cat.icon, '📋') AS categoryIcon,p.area,p.latitude,p.longitude,p.pay_paise AS payPaise,p.pay_unit AS payUnit,COALESCE(p.paid_when, 'after') AS paidWhen,p.starts_at AS startsAt,COALESCE(p.duration, 'one') AS duration,p.ends_at AS endsAt,COALESCE(p.hours, 'full') AS hours,COALESCE(p.start_time, '09:00') AS startTime,COALESCE(p.end_time, '17:00') AS endTime,p.workers,(SELECT COUNT(*) FROM interactions i WHERE i.job_id=p.id AND i.kind='job' AND i.status IN ('ACCEPTED','IN_PROGRESS','COMPLETED')) AS acceptedCount,MAX(0,p.workers-(SELECT COUNT(*) FROM interactions i WHERE i.job_id=p.id AND i.kind='job' AND i.status IN ('ACCEPTED','IN_PROGRESS','COMPLETED'))) AS remainingWorkers,COALESCE(p.experience, 'any') AS experience,COALESCE(p.details, '') AS details,p.extras,p.status,p.created_at AS createdAt,p.schema_version AS schemaVersion,p.teaching_mode AS teachingMode,p.canonical_payload AS canonicalPayload,(SELECT COUNT(DISTINCT i.worker_id) FROM interactions i WHERE i.job_id=p.id AND i.kind='job') AS applicantCount,COALESCE(NULLIF(p.posted_as_name, ''), o.name, u.name) AS ownerName,COALESCE(o.logo_url, u.photo_url) AS ownerPhotoUrl,p.organization_id AS organizationId,u.phone_verified AS ownerVerified,(SELECT ROUND(AVG(stars),1) FROM reviews WHERE target_id=u.id) AS ownerRating,(SELECT COUNT(*) FROM reviews WHERE target_id=u.id) AS ownerReviewsCount"
       : `p.id,p.user_id AS userId,p.title AS title,u.name AS providerName,u.photo_url AS providerPhoto,
         (SELECT value FROM json_each(CASE WHEN json_valid(p.wizard_state) THEN p.wizard_state ELSE '{}' END, '$.shopPhotos') WHERE type='text' AND (value LIKE 'https://%' OR value LIKE 'http://%') ORDER BY CAST(key AS INTEGER) LIMIT 1) AS shopPhotoUrl,
         c.icon AS categoryIcon,CASE WHEN p.phone_visible=1 THEN u.phone ELSE NULL END AS providerPhone,
         ${user ? "CASE WHEN p.user_id=? THEN u.phone ELSE NULL END" : "NULL"} AS ownerPhone,
         u.phone_verified AS providerVerified,c.name AS category,c.id AS categoryId,p.area,p.latitude,p.longitude,p.radius_km AS radiusKm,p.experience AS experienceYears,p.experience AS experience,p.available,p.service_mode AS serviceMode,p.pricing_model AS pricingModel,p.base_price_paise AS basePricePaise,p.operating_hours AS operatingHours,COALESCE(p.portfolio_urls, '[]') AS portfolioUrls,COALESCE(p.offered_services, '[]') AS offeredServices,COALESCE(p.phone_visible, 0) AS phoneVisible,(SELECT ROUND(AVG(stars),1) FROM service_ratings WHERE service_id=p.id) AS rating,(SELECT COUNT(*) FROM service_ratings WHERE service_id=p.id) AS totalReviews,(SELECT ROUND(AVG(sr.stars),1) FROM service_ratings sr JOIN service_profiles sp ON sp.id=sr.service_id WHERE sp.user_id=u.id) AS ownerRating,(SELECT COUNT(*) FROM service_ratings sr JOIN service_profiles sp ON sp.id=sr.service_id WHERE sp.user_id=u.id) AS ownerReviewsCount`;
-  const fields = `${baseFields}${kind === "job" && user ? ", (SELECT i.id FROM interactions i WHERE i.job_id=p.id AND i.worker_id=? AND i.kind='job' ORDER BY i.created_at DESC,i.id DESC LIMIT 1) AS myApplicationId, (SELECT i.status FROM interactions i WHERE i.job_id=p.id AND i.worker_id=? AND i.kind='job' ORDER BY i.created_at DESC,i.id DESC LIMIT 1) AS myApplicationStatus" : ""}`;
+  const fields = `${baseFields}${kind === "job" && user ? ", (SELECT i.id FROM interactions i WHERE i.job_id=p.id AND i.worker_id=? AND i.kind='job' ORDER BY CASE WHEN i.status IN ('PENDING','ACCEPTED','IN_PROGRESS','COMPLETED') THEN 0 ELSE 1 END ASC, i.created_at DESC, i.id DESC LIMIT 1) AS myApplicationId, (SELECT i.status FROM interactions i WHERE i.job_id=p.id AND i.worker_id=? AND i.kind='job' ORDER BY CASE WHEN i.status IN ('PENDING','ACCEPTED','IN_PROGRESS','COMPLETED') THEN 0 ELSE 1 END ASC, i.created_at DESC, i.id DESC LIMIT 1) AS myApplicationStatus, (SELECT i.assignment_key FROM interactions i WHERE i.job_id=p.id AND i.worker_id=? AND i.kind='job' ORDER BY CASE WHEN i.status IN ('PENDING','ACCEPTED','IN_PROGRESS','COMPLETED') THEN 0 ELSE 1 END ASC, i.created_at DESC, i.id DESC LIMIT 1) AS myApplicationAssignmentKey" : ""}`;
   const join =
     kind === "job"
-      ? "LEFT JOIN roles r ON r.id=p.role_id LEFT JOIN categories cat ON cat.id=p.category_id"
+      ? "LEFT JOIN roles r ON r.id=p.role_id LEFT JOIN categories cat ON cat.id=p.category_id LEFT JOIN organizations o ON o.id=p.organization_id AND o.deleted_at IS NULL"
       : "JOIN categories c ON c.id=p.category_id";
   
   const nowSec = now();
@@ -93,8 +94,8 @@ export async function nearby(c: Context<AppEnv>, kind: "job" | "service") {
       conditions.push("(p.title LIKE ? OR u.name LIKE ? OR c.name LIKE ? OR p.area LIKE ? OR p.offered_services LIKE ? OR p.description LIKE ?)");
       args.push(pattern, pattern, pattern, pattern, pattern, pattern);
     } else {
-      conditions.push("(p.title LIKE ? OR u.name LIKE ? OR cat.name LIKE ? OR r.name LIKE ? OR p.area LIKE ? OR p.details LIKE ?)");
-      args.push(pattern, pattern, pattern, pattern, pattern, pattern);
+      conditions.push("(p.title LIKE ? OR u.name LIKE ? OR COALESCE(p.posted_as_name, '') LIKE ? OR COALESCE(o.name, '') LIKE ? OR cat.name LIKE ? OR r.name LIKE ? OR p.area LIKE ? OR p.details LIKE ?)");
+      args.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern);
     }
   }
   if (user) {
@@ -117,14 +118,18 @@ export async function nearby(c: Context<AppEnv>, kind: "job" | "service") {
   const result = await c.env.DB.prepare(
     `SELECT ${fields} FROM ${table} p ${join} JOIN users u ON u.id=p.${owner} WHERE ${conditions.join(" AND ")} ORDER BY ${orderBy} LIMIT ${pageSize + 1} OFFSET ?`,
   )
-    .bind(...(kind === "service" && user ? [user.id] : kind === "job" && user ? [user.id, user.id] : []), ...args)
+    .bind(...(kind === "service" && user ? [user.id] : kind === "job" && user ? [user.id, user.id, user.id] : []), ...args)
     .all<Candidate>();
   const candidates = result.results.slice(0, pageSize);
   const items = candidates
     .map((row): Candidate & { distanceKm: number } => ({
       ...row,
       ...(kind === "job" && row.myApplicationId ? {
-        myApplication: { id: String(row.myApplicationId), status: String(row.myApplicationStatus || "") },
+        myApplication: {
+          id: String(row.myApplicationId),
+          status: String(row.myApplicationStatus || ""),
+          assignmentKey: row.myApplicationAssignmentKey ? String(row.myApplicationAssignmentKey) : null,
+        },
       } : {}),
       distanceKm: distanceKm(input, row),
     }))
@@ -135,7 +140,7 @@ export async function nearby(c: Context<AppEnv>, kind: "job" | "service") {
           (kind === "job" || row.distanceKm <= (row.radiusKm ?? 0))),
     )
     .sort((a, b) => a.distanceKm - b.distanceKm)
-    .map(({ latitude, longitude, myApplicationId: _applicationId, myApplicationStatus: _applicationStatus, canonicalPayload, ...row }) => {
+    .map(({ latitude, longitude, myApplicationId: _applicationId, myApplicationStatus: _applicationStatus, myApplicationAssignmentKey: _assignmentKey, canonicalPayload, ...row }) => {
       const base = {
         ...row,
         distanceKm: kind === "job"

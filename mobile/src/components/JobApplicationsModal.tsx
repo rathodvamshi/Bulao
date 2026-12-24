@@ -112,7 +112,8 @@ export function JobApplicationsModal({
     gcTime: CACHE_TIERS.feed.gcTime,
   });
   const job = jobQuery.data;
-  const isOwner = !!user?.id && job?.ownerId === user.id;
+  const currentUserId = user?.id || session?.userId || null;
+  const isOwner = Boolean(currentUserId && job?.ownerId === currentUserId);
   const candidates = useMemo(() => {
     // The API only returns applicant details to the job owner. Trust that
     // server-side access check instead of hiding results during auth hydration.
@@ -221,18 +222,7 @@ export function JobApplicationsModal({
         `/applications/${encodeURIComponent(candidate.applicationId)}/action`,
         { action, ...(reason ? { reason } : {}) },
       );
-      await queryClient.invalidateQueries({
-        predicate: ({ queryKey }) =>
-          [
-            "job",
-            "activity",
-            "provider-recent-jobs",
-            "my-jobs",
-            "nearby",
-            "provider-notifications",
-            "notifications",
-          ].includes(String(queryKey[0])),
-      });
+      await invalidateJobLifecycleQueries(queryClient, scopeId);
       if (version === scope.current) setCancelling(null);
     } catch (cause) {
       if (version === scope.current)
@@ -273,10 +263,7 @@ export function JobApplicationsModal({
       setBulkReviewVisible(false);
       setReviewStars(0);
       setReviewBody("");
-      await Promise.all([
-        jobQuery.refetch(),
-        invalidateJobLifecycleQueries(queryClient),
-      ]);
+      await invalidateJobLifecycleQueries(queryClient, scopeId);
     },
   });
   const openSingleRating = (candidate: JobApplicant) => {

@@ -11,8 +11,9 @@ import {
   getLocalizedText,
 } from "@bulao/domain";
 import { usePostJobStrings } from "../../../i18n";
-import { ApiError } from "../../../api/client";
+import { ApiError, getCurrentAuthToken } from "../../../api/client";
 import { invalidateJobLifecycleQueries } from "../../../api/jobLifecycleCache";
+import { queryKeys, queryScopeId } from "../../../api/queryConfig";
 import { publishJobV2, updateJobV2 } from "../api/postJobApi";
 import { CompensationEditor } from "../components/CompensationEditor";
 import { DemoEditor } from "../components/DemoEditor";
@@ -26,6 +27,7 @@ import { useJobDraftStore } from "../store/useJobDraftStore";
 import { POST_JOB_COLORS, POST_JOB_LAYOUT, POST_JOB_SHADOWS } from "../tokens";
 
 type Props = {
+  organizationId?: string | null;
   onBack: () => void;
   onViewJob: (jobId: string) => void;
   onGoDashboard: () => void;
@@ -40,6 +42,7 @@ type SuccessResult = {
 } | null;
 
 export function ArrangementsScreen({
+  organizationId,
   onBack,
   onViewJob,
   onGoDashboard,
@@ -104,23 +107,34 @@ export function ArrangementsScreen({
 
   const handleConfirmSubmit = async () => {
     if (isSubmitting) return;
+    const submittedUserId = useJobDraftStore.getState().activeUserId;
+    const submittedToken = getCurrentAuthToken();
+    if (!submittedUserId || !submittedToken) return;
+
+    const isSameOwner = () =>
+      useJobDraftStore.getState().activeUserId === submittedUserId &&
+      getCurrentAuthToken() === submittedToken;
+
     setSubmitError(null);
-    setOfflinePendingRetry(false);
-    setSubmitting(true);
+    setOfflinePendingRetry(false, submittedUserId);
+    setSubmitting(true, submittedUserId);
 
     try {
       const check = validateAll();
       if (!check.valid) {
-        setSubmitting(false);
+        setSubmitting(false, submittedUserId);
         setSubmitError(check.issues[0]?.message ?? "Please review your job details.");
         return;
       }
 
+      const submittedScopeId = queryScopeId(submittedUserId, submittedToken);
       if (mode === "edit" && editingJobId) {
-        const res = await updateJobV2(editingJobId, draft);
-        await invalidateJobLifecycleQueries(queryClient);
+        const res = await updateJobV2(editingJobId, draft, submittedToken);
+        if (!isSameOwner()) return;
+        await invalidateJobLifecycleQueries(queryClient, submittedScopeId);
+        if (!isSameOwner()) return;
         setPreviewOpen(false);
-        setSubmitting(false);
+        setSubmitting(false, submittedUserId);
         setSuccessResult({
           jobId: res.id,
           title: generateDeterministicJobTitle(draft, language),
@@ -129,28 +143,34 @@ export function ArrangementsScreen({
         return;
       }
 
-      const res = await publishJobV2(draft, submissionKey);
-      await invalidateJobLifecycleQueries(queryClient);
-      await clearSavedDraft();
-      rotateSubmissionKey();
+      const res = await publishJobV2(draft, submissionKey, submittedToken, organizationId);
+      await clearSavedDraft(submittedUserId);
+      if (!isSameOwner()) return;
+      await Promise.all([
+        invalidateJobLifecycleQueries(queryClient, submittedScopeId),
+        queryClient.invalidateQueries({ queryKey: queryKeys.myOrganization(submittedScopeId) }),
+      ]);
+      if (!isSameOwner()) return;
+      rotateSubmissionKey(submittedUserId);
       setPreviewOpen(false);
-      setSubmitting(false);
+      setSubmitting(false, submittedUserId);
       setSuccessResult({
         jobId: res.id,
         title: res.title || generateDeterministicJobTitle(draft, language),
         kind: res.moderationStatus === "requires_review" ? "pending_review" : "published",
       });
     } catch (err) {
-      setSubmitting(false);
+      if (!isSameOwner()) return;
+      setSubmitting(false, submittedUserId);
       if (err instanceof ApiError) {
         const status = err.status ?? 0;
         if (status === 0 || status >= 500 || err.code === "NETWORK_ERROR") {
-          setOfflinePendingRetry(true);
+          setOfflinePendingRetry(true, submittedUserId);
         } else {
           setSubmitError(err.message);
         }
       } else {
-        setOfflinePendingRetry(true);
+        setOfflinePendingRetry(true, submittedUserId);
       }
     }
   };

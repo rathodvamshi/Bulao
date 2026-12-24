@@ -450,24 +450,39 @@ services.get("/provider/stats", requireAuth, async (c) => {
   const period = z.enum(["week", "month", "all"]).parse(c.req.query("period") || "all");
   const since = period === "all" ? 0 : now() - (period === "week" ? 7 : 30) * 86400;
 
-  const serviceCount = await c.env.DB.prepare(
-    "SELECT SUM(CASE WHEN ?=0 OR created_at>=? THEN 1 ELSE 0 END) as total, SUM(CASE WHEN available = 1 THEN 1 ELSE 0 END) as active FROM service_profiles WHERE user_id = ? AND archived_at IS NULL"
-  ).bind(since, since, userId).first<{ total: number; active: number }>();
-
-  const requestCount = await c.env.DB.prepare(
-    "SELECT COUNT(*) as total, SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) as pending, SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END) as completed FROM interactions WHERE owner_id = ? AND kind = 'service' AND created_at>=?"
-  ).bind(userId, since).first<{ total: number; pending: number; completed: number }>();
+  const [serviceCount, requestCount] = await Promise.all([
+    c.env.DB.prepare(
+      "SELECT COALESCE(SUM(CASE WHEN ?=0 OR created_at>=? THEN 1 ELSE 0 END), 0) as total, COALESCE(SUM(CASE WHEN available = 1 THEN 1 ELSE 0 END), 0) as active FROM service_profiles WHERE user_id = ? AND archived_at IS NULL",
+    )
+      .bind(since, since, userId)
+      .first<{ total: number; active: number }>(),
+    c.env.DB.prepare(
+      `SELECT
+         COUNT(*) as total,
+         COALESCE(SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END), 0) as pending,
+         COALESCE(SUM(CASE WHEN status IN ('ACCEPTED', 'IN_PROGRESS', 'COMPLETED') THEN 1 ELSE 0 END), 0) as hired,
+         COALESCE(SUM(CASE WHEN status IN ('ACCEPTED', 'IN_PROGRESS') THEN 1 ELSE 0 END), 0) as currentHires,
+         COALESCE(SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END), 0) as completed
+       FROM interactions
+       WHERE owner_id = ? AND kind = 'service' AND created_at >= ?`,
+    )
+      .bind(userId, since)
+      .first<{ total: number; pending: number; hired: number; currentHires: number; completed: number }>(),
+  ]);
 
   const totalPosted = Number(serviceCount?.total || 0);
   const active = Number(serviceCount?.active || 0);
   const interested = Number(requestCount?.total || 0);
+  const hired = Number(requestCount?.hired || 0);
+  const currentHires = Number(requestCount?.currentHires || 0);
   const completed = Number(requestCount?.completed || 0);
 
   return ok(c, {
     jobsPosted: totalPosted,
     active,
     interested,
-    hired: completed,
+    hired,
+    currentHires,
     completed,
     pendingResponses: Number(requestCount?.pending || 0),
     period,

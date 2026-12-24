@@ -48,15 +48,19 @@ it('registers a verified profile image and updates the avatar atomically',async(
   const {env}=fixture();const response=await request('profile',env);
   expect(response.status).toBe(200);
   const writes=env.DB.batch.mock.calls[0]![0] as any[];
-  expect(writes).toHaveLength(2);
+  expect(writes).toHaveLength(3);
   expect(writes[0].sql).toContain('INSERT INTO uploaded_image_assets');
-  expect(writes[0].values).toEqual([asset.id,'owner','profile',asset.thumbnailUrl,asset.mediumUrl,asset.fullUrl,1000]);
+  expect(writes[0].values.slice(0,7)).toEqual([asset.id,'owner','profile',asset.thumbnailUrl,asset.mediumUrl,asset.fullUrl,1000]);
   expect(writes[1].sql).toContain('UPDATE users');
+  expect(writes[2].sql).toContain('DELETE FROM image_intents');
 });
 it('registers a service image without replacing the profile avatar',async()=>{
   vi.spyOn(CloudinaryStorage.prototype,'verifyAsset').mockResolvedValue(asset);
   const {env}=fixture();expect((await request('service',env)).status).toBe(200);
-  expect(env.DB.batch.mock.calls[0]![0]).toHaveLength(1);
+  const writes=env.DB.batch.mock.calls[0]![0] as any[];
+  expect(writes).toHaveLength(2);
+  expect(writes[0].sql).toContain('INSERT INTO uploaded_image_assets');
+  expect(writes[1].sql).toContain('DELETE FROM image_intents');
 });
 it('does not persist an unverified upload or another owners intent',async()=>{
   const verify=vi.spyOn(CloudinaryStorage.prototype,'verifyAsset').mockRejectedValue(new ApiError('INVALID_IMAGE',403));

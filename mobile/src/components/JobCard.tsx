@@ -1,31 +1,17 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { View, Text, Pressable, StyleSheet, ActivityIndicator, Alert, Platform, Modal } from "react-native";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { router } from "expo-router";
 import { colors } from "./ui";
+import { isActiveJobApplicationStatus, isJobApplicationPending } from "../api/jobApplications";
+import { queryScopeId } from "../api/queryConfig";
 import type { Job } from "../api/types";
 import { useAuth } from "../auth";
 import { JobApplicationsModal } from "./JobApplicationsModal";
 import { AppImage } from "./AppImage";
 import { formatJobTitle } from "../utils/jobTitle";
+import { formatJobScheduleTime } from "../utils/jobTime";
 import { formatCompensationLabel, formatDemoSummary } from "@bulao/domain";
-
-function formatClockTime(value: string | null | undefined, fallback: Date) {
-  const match = value?.trim().match(/^(\d{1,2})(?::(\d{2}))?(?:\s*([ap]m))?$/i);
-  const date = new Date(fallback);
-
-  if (match) {
-    let hour = Number(match[1]);
-    const minute = Number(match[2] || 0);
-    const suffix = match[3]?.toLowerCase();
-    if (suffix) hour = (hour % 12) + (suffix === "pm" ? 12 : 0);
-    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) date.setHours(hour, minute, 0, 0);
-  }
-
-  return date
-    .toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", hour12: true })
-    .replace(/\b(am|pm)$/i, (period) => period.toUpperCase());
-}
 
 function formatApproximateDistance(distanceKm: number) {
   if (distanceKm < 1) return "Under 1 km away";
@@ -68,17 +54,18 @@ export function JobCard({
   const [appsModalVisible, setAppsModalVisible] = useState(false);
   const [applyConfirmationVisible, setApplyConfirmationVisible] = useState(false);
   const [isApplying, setIsApplying] = useState(false);
-  const [appliedLocally, setAppliedLocally] = useState(false);
+  const applyPressLockRef = useRef(false);
 
   const currentUserId = user?.id || session?.userId;
+  const scopeId = queryScopeId(currentUserId, session?.token);
   const isOwner = Boolean(
     currentUserId &&
     job.ownerId &&
     String(currentUserId).trim().toLowerCase() === String(job.ownerId).trim().toLowerCase()
   );
 
-  const hasActiveApplication = ["PENDING", "ACCEPTED", "IN_PROGRESS", "COMPLETED"].includes(job.myApplication?.status || "");
-  const hasApplied = Boolean(hasActiveApplication || (appliedLocally && !job.myApplication));
+  const hasApplied = isActiveJobApplicationStatus(job.myApplication?.status);
+  const isPendingCrossScreen = isJobApplicationPending(scopeId, job.id);
   const remainingWorkers = Math.max(0, job.remainingWorkers ?? (job.workers - (job.acceptedCount || 0)));
 
   const language = "en" as const;
@@ -98,24 +85,25 @@ export function JobCard({
     month: "short",
     day: "numeric",
   });
-  const startTime = formatClockTime(job.startTime, startDate);
-  const endTime = job.endTime
-    ? formatClockTime(job.endTime, new Date(job.endsAt ? job.endsAt * 1000 : startDate.getTime()))
-    : job.endsAt
-      ? formatClockTime(null, new Date(job.endsAt * 1000))
-      : null;
+  const scheduleTime = formatJobScheduleTime({
+    startTime: job.startTime,
+    endTime: job.endTime,
+    hours: job.hours,
+    timingMode: job.v2?.schedule?.timingMode,
+    timeSlots: job.v2?.schedule?.timeSlots,
+  });
   const isOnlineWork = Boolean(
     job.area?.toLowerCase().includes("online") || /work mode\s*:\s*online/i.test(job.details || "")
   );
   const hasProviderRating = typeof job.ownerRating === "number" && job.ownerRating > 0;
 
   const handleApplyPress = () => {
-    if (hasApplied || isApplying) return;
+    if (hasApplied || isApplying || applyPressLockRef.current || isPendingCrossScreen) return;
     if (!currentUserId) {
       Alert.alert("Sign In Required", "Please sign in to apply for this job.");
       return;
     }
-    if (!onApply) {
+    if (!onApply || (job.assignments && job.assignments.length > 1)) {
       onViewDetails(job);
       return;
     }
@@ -123,15 +111,16 @@ export function JobCard({
   };
 
   const confirmApply = async () => {
-    if (!onApply || isApplying) return;
+    if (!onApply || isApplying || applyPressLockRef.current || hasApplied) return;
+    applyPressLockRef.current = true;
     try {
       setIsApplying(true);
       await onApply(job);
-      setAppliedLocally(true);
       setApplyConfirmationVisible(false);
     } catch (err: any) {
       Alert.alert("Application Error", err?.message || "Failed to submit application.");
     } finally {
+      applyPressLockRef.current = false;
       setIsApplying(false);
     }
   };
@@ -236,7 +225,7 @@ export function JobCard({
         <View style={styles.infoCell}>
           <Text style={styles.infoLabel}>TIME</Text>
           <Text style={styles.infoValue} numberOfLines={1} adjustsFontSizeToFit>
-            {startTime}{endTime ? ` – ${endTime}` : ""}
+            {scheduleTime.label}
           </Text>
         </View>
         <View style={styles.infoDivider} />
@@ -370,7 +359,12 @@ export function JobCard({
                 <Text style={styles.confirmationJobTitle} numberOfLines={1}>{formatJobTitle(job.customTitle || job.title)}</Text>
                 <Text style={styles.confirmationPay}>{payDisplay}</Text>
               </View>
-              <Text style={styles.confirmationDetail} numberOfLines={1}>{job.area || "Location shared"}  ·  {dateDisplay}, {startTime}</Text>
+              <Text style={styles.confirmationDetail} numberOfLines={1}>{job.area || "Location shared"}  ·  {dateDisplay}, {scheduleTime.startFormatted || scheduleTime.label}</Text>
+              {demoBadgeText ? (
+                <Text style={[styles.confirmationDetail, { color: "#15803D", marginTop: 4 }]} numberOfLines={2}>
+                  Demo class included: {demoBadgeText}. Applying acknowledges these demo terms.
+                </Text>
+              ) : null}
             </View>
             <View style={styles.confirmationActions}>
               <Pressable

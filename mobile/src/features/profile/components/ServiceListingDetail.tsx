@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   View,
   Pressable,
@@ -12,7 +12,7 @@ import {
   Modal,
   useWindowDimensions,
 } from "react-native";
-import { router } from "expo-router";
+import { router, useFocusEffect } from "expo-router";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -23,7 +23,8 @@ import {
   tenDigitPhone,
   servicePhoneVisible,
 } from "../../../api/serviceApi";
-import { CACHE_TIERS } from "../../../api/queryConfig";
+import { CACHE_TIERS, queryScopeId } from "../../../api/queryConfig";
+import { createSingleNavigationController } from "../../../utils/interactionFlowGuards";
 import { formatDirectPhone } from "@bulao/domain";
 import { useLocation } from "../../../store/location";
 import { api } from "../../../api/client";
@@ -124,6 +125,44 @@ export function ServiceListingDetail({
   const { session, user } = useAuth();
   const client = useQueryClient();
   const location = useLocation((state) => state.location);
+  const scopeId = queryScopeId(user?.id || session?.userId, session?.token);
+  const bookingLockRef = useRef(false);
+  const redirectNavRef = useRef(createSingleNavigationController());
+  const mountedRef = useRef(true);
+  const isFocusedRef = useRef(true);
+  const confirmModalOpenRef = useRef(false);
+  const bookingSessionRef = useRef(0);
+  const currentScopeRef = useRef<string | null>(session?.token ? scopeId : null);
+  currentScopeRef.current = session?.token ? scopeId : null;
+
+  const cancelBookingFlow = useCallback(() => {
+    confirmModalOpenRef.current = false;
+    bookingSessionRef.current += 1;
+    redirectNavRef.current.cancel();
+  }, []);
+
+  useEffect(() => {
+    cancelBookingFlow();
+  }, [scopeId, session?.token, service.id, cancelBookingFlow]);
+
+  useFocusEffect(
+    useCallback(() => {
+      isFocusedRef.current = true;
+      return () => {
+        isFocusedRef.current = false;
+        cancelBookingFlow();
+      };
+    }, [cancelBookingFlow]),
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      isFocusedRef.current = false;
+      cancelBookingFlow();
+    };
+  }, [cancelBookingFlow]);
 
   // Gallery state
   const [photoIndex, setPhotoIndex] = useState(0);
@@ -278,41 +317,74 @@ export function ServiceListingDetail({
     );
   };
 
+  const closeBookingModal = useCallback(() => {
+    cancelBookingFlow();
+    setConfirmModalVisible(false);
+    setBookingSuccess(false);
+  }, [cancelBookingFlow]);
+
+  const handleCloseDetail = useCallback(() => {
+    closeBookingModal();
+    onClose();
+  }, [closeBookingModal, onClose]);
+
   const handleConfirmBooking = async () => {
+    if (bookingLockRef.current || bookingSubmitting) return;
     if (!session?.token) {
-      setConfirmModalVisible(false);
+      closeBookingModal();
       router.push("/auth");
       return;
     }
 
     if (!location) {
-      setConfirmModalVisible(false);
+      closeBookingModal();
       router.push("/location");
       return;
     }
 
+    bookingLockRef.current = true;
     setBookingSubmitting(true);
+    const requestSeq = ++bookingSessionRef.current;
+    const expectedScope = currentScopeRef.current;
+    const isSameAuthAccount = () => currentScopeRef.current === expectedScope;
+    const isBookingStillActive = () =>
+      mountedRef.current &&
+      isFocusedRef.current &&
+      confirmModalOpenRef.current &&
+      bookingSessionRef.current === requestSeq &&
+      isSameAuthAccount();
+
     try {
       await serviceApi.request(
         service.id,
         location,
         `Booking request for ${service.title}`
       );
-      await invalidateServiceQueries(client);
+      if (!isSameAuthAccount()) return;
+      await invalidateServiceQueries(client, expectedScope ?? undefined);
+      if (!isBookingStillActive()) return;
+
       setBookingSuccess(true);
-      setTimeout(() => {
-        setConfirmModalVisible(false);
-        setBookingSuccess(false);
-        onClose();
-        router.push("/service-requests");
-      }, 1200);
+      redirectNavRef.current.beginSession(expectedScope);
+      redirectNavRef.current.scheduleRedirect(
+        1200,
+        () => (mountedRef.current && isFocusedRef.current ? currentScopeRef.current : null),
+        () => {
+          confirmModalOpenRef.current = false;
+          setConfirmModalVisible(false);
+          setBookingSuccess(false);
+          router.replace("/service-requests");
+        },
+      );
     } catch (err: any) {
+      if (!isBookingStillActive()) return;
       Alert.alert(
         "Booking Notice",
         err.message || "Couldn't send request. You may already have an active request."
       );
     } finally {
-      setBookingSubmitting(false);
+      bookingLockRef.current = false;
+      if (mountedRef.current) setBookingSubmitting(false);
     }
   };
 
@@ -369,7 +441,7 @@ export function ServiceListingDetail({
             accessibilityRole="button"
             accessibilityLabel="Back"
             style={s.backCircleBtn}
-            onPress={onClose}
+            onPress={handleCloseDetail}
             hitSlop={8}
           >
             <Ionicons name="arrow-back" size={20} color="#0F172A" />
@@ -638,7 +710,12 @@ export function ServiceListingDetail({
               accessibilityRole="button"
               accessibilityLabel="Book Service"
               style={s.clientBookBtn}
-              onPress={() => setConfirmModalVisible(true)}
+              onPress={() => {
+                redirectNavRef.current.cancel();
+                confirmModalOpenRef.current = true;
+                setBookingSuccess(false);
+                setConfirmModalVisible(true);
+              }}
             >
               <Text style={s.clientBookBtnText}>Book Service</Text>
               <Ionicons name="arrow-forward" size={17} color="#FFFFFF" />
@@ -652,7 +729,9 @@ export function ServiceListingDetail({
         visible={confirmModalVisible}
         transparent
         animationType="fade"
-        onRequestClose={() => setConfirmModalVisible(false)}
+        onRequestClose={() => {
+          closeBookingModal();
+        }}
       >
         <View style={s.modalBackdrop}>
           <View style={s.bookingModalContent}>
@@ -663,6 +742,23 @@ export function ServiceListingDetail({
                 <Text style={s.bookingSuccessSubtext}>
                   The service provider has been notified.
                 </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  style={[s.modalConfirmBtn, { marginTop: 14, width: "100%", flex: 0 }]}
+                  onPress={() => {
+                    redirectNavRef.current.navigateNow(
+                      () => (mountedRef.current && isFocusedRef.current ? currentScopeRef.current : null),
+                      () => {
+                        confirmModalOpenRef.current = false;
+                        setConfirmModalVisible(false);
+                        setBookingSuccess(false);
+                        router.replace("/service-requests");
+                      },
+                    );
+                  }}
+                >
+                  <Text style={s.modalConfirmBtnText}>View Requests</Text>
+                </Pressable>
               </View>
             ) : (
               <>
@@ -674,7 +770,7 @@ export function ServiceListingDetail({
                 <View style={s.modalButtonRow}>
                   <Pressable
                     style={s.modalCancelBtn}
-                    onPress={() => setConfirmModalVisible(false)}
+                    onPress={closeBookingModal}
                     disabled={bookingSubmitting}
                   >
                     <Text style={s.modalCancelBtnText}>Cancel</Text>

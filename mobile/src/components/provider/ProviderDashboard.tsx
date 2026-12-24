@@ -38,6 +38,7 @@ import { dash, radii } from "./palette";
 import { ProviderStoryHero } from "./ProviderStoryHero";
 import { BulaoWordmark } from "../BulaoWordmark";
 import { JobCompletionConfirmationSheet, CompletionInteraction } from "../JobCompletionConfirmationSheet";
+import { resolveJobReviewDestination } from "../../utils/interactionFlowGuards";
 
 type Period = "week" | "month" | "all";
 
@@ -46,9 +47,14 @@ type ProviderStats = {
   active: number;
   interested: number;
   hired: number;
+  hiredInPeriod?: number;
   currentHires?: number;
   completed: number;
+  completedInPeriod?: number;
+  jobsPostedInPeriod?: number;
   pendingResponses?: number;
+  pendingResponsesInPeriod?: number;
+  period?: Period;
   trends?: {
     jobsPosted: number | null;
     interested: number | null;
@@ -213,9 +219,20 @@ function SparkWave({ trend }: { trend: number }) {
   );
 }
 
+function getPeriodHired(stats?: ProviderStats, period: Period = "month"): number {
+  if (!stats) return 0;
+  return period === "all" ? stats.hired : (stats.hiredInPeriod ?? stats.hired);
+}
+
+function getPeriodCompleted(stats?: ProviderStats, period: Period = "month"): number {
+  if (!stats) return 0;
+  return period === "all" ? stats.completed : (stats.completedInPeriod ?? stats.completed);
+}
+
 function computeStatTrend(
   metricKey: "posted" | "responses" | "hired" | "completed",
-  stats?: ProviderStats
+  stats?: ProviderStats,
+  period: Period = "month",
 ): number {
   if (!stats) return 0;
 
@@ -231,10 +248,10 @@ function computeStatTrend(
   }
 
   // 2. Real performance calculation based on actual stats
-  const posted = stats.jobsPosted || 0;
+  const posted = period === "all" ? stats.jobsPosted || 0 : (stats.jobsPostedInPeriod ?? stats.jobsPosted) || 0;
   const responses = stats.interested || 0;
-  const hired = stats.hired || 0;
-  const completed = stats.completed || 0;
+  const hired = getPeriodHired(stats, period);
+  const completed = getPeriodCompleted(stats, period);
 
   switch (metricKey) {
     case "posted": {
@@ -282,6 +299,7 @@ export default function ProviderDashboard() {
   const scrollAccumulator = useRef(0);
   const lastDirection = useRef<"up" | "down">("up");
   const dismissedCompletionIds = useRef(new Set<string>());
+  const [isScreenFocused, setIsScreenFocused] = useState(true);
 
   const token = auth.session?.token || null;
   const userId = auth.user?.id || auth.session?.userId || null;
@@ -291,7 +309,7 @@ export default function ProviderDashboard() {
   useEffect(() => {
     dismissedCompletionIds.current.clear();
     setCompletionPrompt(null);
-  }, [userId]);
+  }, [scopeId, token, userId]);
 
   // AppState awareness: Pause background intervals when app is hidden; immediately sync when resuming
 
@@ -330,7 +348,7 @@ export default function ProviderDashboard() {
     },
     onSuccess: () => {
       setMenuJob(null);
-      void invalidateJobLifecycleQueries(client);
+      void invalidateJobLifecycleQueries(client, scopeId);
     },
   });
 
@@ -352,18 +370,23 @@ export default function ProviderDashboard() {
     gcTime: CACHE_TIERS.feed.gcTime,
   });
 
-  // Reset dismissed prompts on return; query freshness is managed centrally.
+  // Track screen focus so blurred tabs never pop completion sheets; keep dismissed IDs
+  // suppressed across focus switches until manual refresh or account switch.
   useFocusEffect(
     useCallback(() => {
-      if (!token || !userId) return;
-      dismissedCompletionIds.current.clear();
-      void Promise.allSettled([
-        client.refetchQueries({ queryKey: queryKeys.providerRecentJobs(scopeId), stale: true }),
-        client.refetchQueries({ queryKey: ["provider-stats", scopeId], stale: true }),
-        client.refetchQueries({ queryKey: queryKeys.notifications(scopeId, "provider", "work"), stale: true }),
-        client.refetchQueries({ queryKey: queryKeys.providerCompletionActivity(scopeId), stale: true }),
-      ]);
-    }, [token, userId, scopeId, client])
+      setIsScreenFocused(true);
+      if (token && userId) {
+        void Promise.allSettled([
+          client.refetchQueries({ queryKey: queryKeys.providerRecentJobs(scopeId), stale: true }),
+          client.refetchQueries({ queryKey: queryKeys.providerStats(scopeId, period), stale: true }),
+          client.refetchQueries({ queryKey: queryKeys.notifications(scopeId, "provider", "work"), stale: true }),
+          client.refetchQueries({ queryKey: queryKeys.providerCompletionActivity(scopeId), stale: true }),
+        ]);
+      }
+      return () => {
+        setIsScreenFocused(false);
+      };
+    }, [token, userId, scopeId, period, client])
   );
 
   // Manual pull-to-refresh state and handler (with throttle & haptics)
@@ -400,10 +423,10 @@ export default function ProviderDashboard() {
   }, [completionActivityQuery.data?.interactions, userId]);
 
   useEffect(() => {
-    if (completionPrompt || completionActivityQuery.isFetching) return;
+    if (!token || !userId || !isScreenFocused || completionPrompt || completionActivityQuery.isFetching) return;
     const next = pendingCompletionPrompts.find((item) => !dismissedCompletionIds.current.has(item.id));
     if (next) setCompletionPrompt(next);
-  }, [completionPrompt, pendingCompletionPrompts, completionActivityQuery.isFetching]);
+  }, [token, userId, isScreenFocused, completionPrompt, pendingCompletionPrompts, completionActivityQuery.isFetching]);
 
   const dismissCompletionPrompt = useCallback(() => {
     if (completionPrompt) dismissedCompletionIds.current.add(completionPrompt.id);
@@ -415,10 +438,8 @@ export default function ProviderDashboard() {
       const result = await api<{ status: string }>(`/applications/${encodeURIComponent(interaction.id)}/action`, { action: "confirm" });
       dismissedCompletionIds.current.add(interaction.id);
       await Promise.allSettled([
-        invalidateJobLifecycleQueries(client),
-        client.invalidateQueries({ queryKey: ["provider-completion-activity"] }),
-        client.invalidateQueries({ queryKey: ["provider-notifications"] }),
-        client.invalidateQueries({ queryKey: ["connection", interaction.id] }),
+        invalidateJobLifecycleQueries(client, scopeId),
+        client.invalidateQueries({ queryKey: ["connection", interaction.id], refetchType: "active" }),
       ]);
       return result;
     } catch (error) {
@@ -426,12 +447,12 @@ export default function ProviderDashboard() {
       const current = latest.data?.interactions.find((item) => item.id === interaction.id);
       if (current && (current.ownerConfirmedAt != null || current.status === "COMPLETED")) {
         dismissedCompletionIds.current.add(interaction.id);
-        void client.invalidateQueries({ queryKey: ["provider-notifications"] });
+        void invalidateJobLifecycleQueries(client, scopeId);
         return { status: current.status };
       }
       throw error;
     }
-  }, [client, completionActivityQuery]);
+  }, [client, completionActivityQuery, scopeId]);
 
 
   const unread = !notificationsQuery.isError && (notificationsQuery.data?.unreadCount ?? 0) > 0;
@@ -613,7 +634,8 @@ export default function ProviderDashboard() {
         isOwner={true}
         onClose={dismissCompletionPrompt}
         onReviewJob={(item) => {
-          if (item.id) router.push(`/requests/${item.id}`);
+          const dest = resolveJobReviewDestination(item);
+          if (dest) router.push(dest as any);
         }}
         onConfirm={handleConfirmCompletion}
       />
@@ -712,7 +734,7 @@ function OverviewSection({
   compactText: boolean;
   twoColumnStats: boolean;
 }) {
-  const periodLabel = period === "week" ? "This Week" : period === "all" ? "All time" : "This Month";
+  const periodLabel = period === "week" ? "Last 7 days" : period === "all" ? "All time" : "Last 30 days";
   const cards = [
     {
       key: "posted" as const,
@@ -741,7 +763,7 @@ function OverviewSection({
     {
       key: "hired" as const,
       label: "Hired",
-      value: stats?.hired ?? 0,
+      value: getPeriodHired(stats, period),
       bg: "#F0F7F2",
       borderColor: "#DCEBE0",
       iconBg: "#FFFFFF",
@@ -753,7 +775,7 @@ function OverviewSection({
     {
       key: "completed" as const,
       label: "Completed",
-      value: stats?.completed ?? 0,
+      value: getPeriodCompleted(stats, period),
       bg: "#F0F7F2",
       borderColor: "#DCEBE0",
       iconBg: "#FFFFFF",
@@ -831,7 +853,7 @@ function OverviewSection({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={`${card.value} ${card.label}`}
-                  onPress={() => router.push(`/activity?filter=${card.filter}`)}
+                  onPress={() => router.push({ pathname: "/activity", params: { filter: card.filter, period } })}
                   style={({ pressed }) => [
                     styles.statCardInner,
                     { opacity: pressed ? 0.85 : 1 },
@@ -1021,8 +1043,8 @@ function PeriodSheet({
           <Text style={styles.sheetTitle}>Overview period</Text>
           {(
             [
-              ["month", "This Month"],
-              ["week", "This Week"],
+              ["month", "Last 30 days"],
+              ["week", "Last 7 days"],
               ["all", "All time"],
             ] as const
           ).map(([id, label]) => (

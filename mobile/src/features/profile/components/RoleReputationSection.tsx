@@ -19,6 +19,8 @@ export type RoleReputationReview = {
   authorName: string;
   authorId?: string;
   authorPhotoUrl?: string | null;
+  authorOrgId?: string | null;
+  authorIdentity?: "business" | "personal";
   jobTitle?: string;
   createdAt?: number;
 };
@@ -387,7 +389,13 @@ export function RoleReputationSection({
                       if (onPressAuthor) {
                         onPressAuthor(rev);
                       } else if (rev.authorId) {
-                        router.push({ pathname: "/profile/[id]", params: { id: rev.authorId } } as never);
+                        const params: Record<string, string> = { id: rev.authorId };
+                        if (rev.authorOrgId) {
+                          params.orgId = rev.authorOrgId;
+                        } else {
+                          params.identity = "personal";
+                        }
+                        router.push({ pathname: "/profile/[id]", params } as never);
                       }
                     };
                     return (

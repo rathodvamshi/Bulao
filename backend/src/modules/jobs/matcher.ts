@@ -120,7 +120,7 @@ export async function matchAndNotifyNearbyWorkers(job: JobForMatching, env: Env)
         env.DB,
         {
           userId: candidate.userId,
-          recipientRole: "provider",
+          recipientRole: "seeker",
           type: "NEW_JOB_NEARBY",
           idempotencyKey: job.id,
           cooldownSeconds: 12 * 3600,
@@ -128,7 +128,7 @@ export async function matchAndNotifyNearbyWorkers(job: JobForMatching, env: Env)
           message: notificationMessage,
           data: {
             jobId: job.id,
-            role: "provider",
+            role: "seeker",
             context: "work",
           },
         }

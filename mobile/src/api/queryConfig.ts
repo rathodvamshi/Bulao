@@ -3,9 +3,14 @@ import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import { api } from "./client";
 import { jobApi } from "./jobApi";
 import { getNotificationInbox, type NotificationRole, type NotificationScope } from "./notifications";
+import {
+  type AppStatusFilterId,
+  fetchSeekerApplicationsPage,
+  SEEKER_APPLICATIONS_PAGE_SIZE,
+} from "./seekerApplications";
 import type { ServiceSearchItem } from "./serviceApi";
+import { fetchServiceRequests } from "./serviceRequests";
 import type {
-  ApplicationItem,
   Catalog,
 } from "./types";
 
@@ -85,8 +90,8 @@ export const queryKeys = {
   activity: (scopeId: string) => ["activity", scopeId] as const,
   profiles: (scopeId: string, role: "provider" | "seeker" | "service") =>
     ["profiles", scopeId, role] as const,
-  publicProfile: (id: string, role: string, jobId?: string) =>
-    ["profile", id, role, jobId || ""] as const,
+  publicProfile: (id: string, role: string, jobId?: string, scopeId = "anon") =>
+    ["profile", id, scopeId, jobId || "", role] as const,
   nearbyJobs: (
     scopeId: string,
     locKey: string,
@@ -94,11 +99,19 @@ export const queryKeys = {
     categoryId: string | null,
     search: string,
   ) => ["jobs-nearby", scopeId, locKey, radiusKm, categoryId || "all", search.trim().toLowerCase()] as const,
-  seekerApplications: (scopeId: string) => ["seeker-applications", scopeId] as const,
+  seekerApplications: (scopeId: string, filter: AppStatusFilterId = "all") =>
+    ["seeker-applications", scopeId, filter] as const,
+  seekerApplicationCounts: (scopeId: string) =>
+    ["seeker-application-counts", scopeId] as const,
+  seekerApplicationTarget: (scopeId: string, applicationId: string) =>
+    ["seeker-application-target", scopeId, applicationId] as const,
   seekerCompletionActivity: (scopeId: string) => ["seeker-completion-activity", scopeId] as const,
   providerStats: (scopeId: string, period: string) => ["provider-stats", scopeId, period] as const,
   providerRecentJobs: (scopeId: string) => ["provider-recent-jobs", scopeId] as const,
-  providerJobHistory: (scopeId: string, limit: number) => ["provider-job-history", scopeId, limit] as const,
+  providerActivityJobs: (scopeId: string, filter = "active", period = "all") =>
+    ["provider-activity-jobs", scopeId, filter, period] as const,
+  providerJobHistory: (scopeId: string, limit: number, period = "all") =>
+    ["provider-job-history", scopeId, limit, period] as const,
   providerCompletionActivity: (scopeId: string) => ["provider-completion-activity", scopeId] as const,
   notifications: (scopeId: string, role: NotificationRole, scope: NotificationScope) =>
     ["notifications", scopeId, role, scope] as const,
@@ -108,14 +121,44 @@ export const queryKeys = {
   serviceDashboardRecent: (scopeId: string) => ["service-dashboard-recent-split", scopeId] as const,
   serviceActivitySummary: (scopeId: string) => ["service-activity-summary", scopeId] as const,
   serviceRequestsInteractions: (scopeId: string) => ["service-requests-interactions", scopeId] as const,
+  serviceRequestsForListing: (scopeId: string, serviceId: string) =>
+    ["service-requests", scopeId, serviceId] as const,
   serviceDetail: (id: string, scopeId: string) => ["service-detail", id, scopeId] as const,
   serviceSearch: (locKey: string, q: string, scopeId = "anon") =>
     ["db-services-search", scopeId, locKey, q.trim().toLowerCase()] as const,
-  exploreNearby: (kind: "job" | "service", locKey: string, radius: number, categoryId: string) =>
-    ["nearby", kind, locKey, radius, categoryId] as const,
+  exploreNearby: (
+    kind: "job" | "service",
+    locKey: string,
+    radius: number,
+    categoryId: string,
+    scopeId = "anon",
+  ) => ["nearby", scopeId, kind, locKey, radius, categoryId] as const,
   jobDetail: (id: string, scopeId: string) => ["job", id, scopeId] as const,
   connectionDetail: (id: string, scopeId: string) => ["connection", id, scopeId] as const,
-  receivedRating: (interactionId: string) => ["received-rating", interactionId] as const,
+  receivedRating: (interactionId: string, scopeId = "anon") =>
+    ["received-rating", interactionId, scopeId] as const,
+  myOrganization: (scopeId: string) => ["my-organization", scopeId] as const,
+  organizationSearch: (
+    scopeId: string,
+    locKey: string,
+    q: string,
+    sort: string,
+    radiusKm: number | null,
+    hiringNow: boolean,
+    verifiedOnly: boolean,
+  ) =>
+    [
+      "org-search",
+      scopeId,
+      locKey,
+      q.trim().toLowerCase(),
+      sort,
+      radiusKm ?? "all",
+      hiringNow ? "hiring" : "all",
+      verifiedOnly ? "verified" : "all",
+    ] as const,
+  organizationDetail: (idOrHandle: string, scopeId: string) =>
+    ["org-detail", idOrHandle, scopeId] as const,
 };
 
 /**
@@ -180,6 +223,7 @@ export function prefetchFindWork(
     userId?: string | null;
     token?: string | null;
     location?: { latitude: number; longitude: number } | null;
+    includeApplications?: boolean;
   },
 ) {
   const scopeId = queryScopeId(opts.userId, opts.token);
@@ -204,11 +248,26 @@ export function prefetchFindWork(
     });
   }
   if (opts.token && opts.userId) {
-    void client.prefetchQuery({
-      queryKey: queryKeys.seekerApplications(scopeId),
-      queryFn: () => api<ApplicationItem[]>("/applications?role=seeker&kind=job"),
-      staleTime: CACHE_TIERS.feed.staleTime,
-    });
+    if (opts.includeApplications) {
+      void client.prefetchInfiniteQuery({
+        queryKey: queryKeys.seekerApplications(scopeId, "all"),
+        initialPageParam: undefined as string | undefined,
+        queryFn: ({ pageParam, signal }) =>
+          fetchSeekerApplicationsPage({
+            filter: "all",
+            cursor: pageParam,
+            limit: SEEKER_APPLICATIONS_PAGE_SIZE,
+            includeCounts: !pageParam,
+            signal,
+          }).then((page) => {
+            if (page.counts) {
+              client.setQueryData(queryKeys.seekerApplicationCounts(scopeId), page.counts);
+            }
+            return page;
+          }),
+        staleTime: CACHE_TIERS.feed.staleTime,
+      });
+    }
     void client.prefetchQuery({
       queryKey: queryKeys.notifications(scopeId, "seeker", "work"),
       queryFn: () => getNotificationInbox("seeker", "work"),
@@ -248,14 +307,18 @@ export function prefetchActivity(
   if (!opts.token || !opts.userId) return;
   const scopeId = queryScopeId(opts.userId, opts.token);
   if (opts.isProvider) {
-    void client.prefetchQuery({
-      queryKey: queryKeys.providerRecentJobs(scopeId),
-      queryFn: () => api("/jobs/provider/recent"),
+    void client.prefetchInfiniteQuery({
+      queryKey: queryKeys.providerActivityJobs(scopeId, "active", "all"),
+      initialPageParam: 0,
+      queryFn: ({ pageParam }) =>
+        api(`/jobs/provider/recent?paginated=1&limit=20&offset=${pageParam}&filter=active&period=all`),
       staleTime: CACHE_TIERS.feed.staleTime,
     });
-    void client.prefetchQuery({
-      queryKey: queryKeys.providerJobHistory(scopeId, 15),
-      queryFn: () => api("/jobs/provider/history?limit=15"),
+    void client.prefetchInfiniteQuery({
+      queryKey: queryKeys.providerJobHistory(scopeId, 15, "all"),
+      initialPageParam: 0,
+      queryFn: ({ pageParam }) =>
+        api(`/jobs/provider/history?limit=15&offset=${pageParam}&period=all`),
       staleTime: CACHE_TIERS.feed.staleTime,
     });
   }
@@ -279,57 +342,18 @@ export function prefetchServiceHome(
     staleTime: CACHE_TIERS.user.staleTime,
   });
   void client.prefetchQuery({
+    queryKey: queryKeys.myServices(scopeId),
+    queryFn: () => api<any[]>("/services/mine"),
+    staleTime: CACHE_TIERS.user.staleTime,
+  });
+  void client.prefetchQuery({
     queryKey: queryKeys.serviceDashboardRecent(scopeId),
-    queryFn: async () => {
-      let allItems: any[] = [];
-      try {
-        const recent = await api<any[]>("/services/provider/recent");
-        if (Array.isArray(recent)) allItems = recent;
-      } catch {
-        // ignore prefetch failure
-      }
-      if (allItems.length === 0) {
-        try {
-          const mine = await api<any[]>("/services/mine");
-          if (Array.isArray(mine)) {
-            allItems = mine.map((s) => ({
-              ...s,
-              applicantCount: 0,
-              status: s.available ? "PUBLISHED" : "PAUSED",
-            }));
-          }
-        } catch {
-          // ignore prefetch failure
-        }
-      }
-      const customerRequests: any[] = [];
-      const myServices: any[] = [];
-      for (const item of allItems) {
-        const isListing =
-          item.applicantCount === 0 ||
-          item.status === "PUBLISHED" ||
-          item.status === "PAUSED";
-        const mapped = {
-          id: item.id,
-          kind: "service" as const,
-          status: item.status || (isListing ? "PUBLISHED" : "PENDING"),
-          isServiceListing: isListing,
-          workerId: item.workerId || "",
-          ownerId: item.ownerId || "",
-          title: item.title || item.categoryName || "Service",
-          categoryName: item.categoryName || "Service",
-          otherName: item.otherName || "Customer",
-          area: item.area || "Local area",
-          createdAt: item.createdAt || Date.now(),
-        };
-        if (isListing) myServices.push(mapped);
-        else customerRequests.push(mapped);
-      }
-      return {
-        customerRequests: customerRequests.slice(0, 5),
-        myServices: myServices.slice(0, 5),
-      };
-    },
+    queryFn: () =>
+      fetchServiceRequests({
+        token: opts.token,
+        role: "provider",
+        limit: 10,
+      }),
     staleTime: CACHE_TIERS.feed.staleTime,
   });
   void client.prefetchQuery({
@@ -353,7 +377,7 @@ export function prefetchServiceRequests(
   });
   void client.prefetchQuery({
     queryKey: queryKeys.serviceRequestsInteractions(scopeId),
-    queryFn: () => api("/activity"),
+    queryFn: () => fetchServiceRequests({ token: opts.token }),
     staleTime: CACHE_TIERS.feed.staleTime,
   });
 }
@@ -430,13 +454,18 @@ export function prefetchProfile(
 
 const JOB_INVALIDATION_KEYS = new Set([
   "provider-recent-jobs",
+  "provider-activity-jobs",
   "provider-job-history",
   "provider-stats",
   "provider-notifications",
   "provider-completion-activity",
+  "provider-completion-feedback",
+  "job-rating-queue",
   "seeker-notifications",
   "seeker-completion-activity",
   "seeker-applications",
+  "seeker-application-counts",
+  "seeker-application-target",
   "notifications",
   "activity",
   "activity-interactions",
@@ -504,16 +533,59 @@ const MARKETPLACE_INVALIDATION_KEYS = new Set([
 ]);
 
 /** Targeted invalidation for job & job-application lifecycle mutations. */
-export async function invalidateJobQueries(client: QueryClient) {
+export async function invalidateJobQueries(client: QueryClient, scopeId?: string) {
   await client.invalidateQueries({
-    predicate: ({ queryKey }) => JOB_INVALIDATION_KEYS.has(String(queryKey[0])),
+    predicate: ({ queryKey }) => {
+      const head = String(queryKey[0]);
+      if (!JOB_INVALIDATION_KEYS.has(head)) return false;
+      if (!scopeId) return true;
+      if (head === "job" || head === "profile") {
+        return !queryKey[2] || queryKey[2] === scopeId;
+      }
+      if (head === "interaction" || head === "connection") {
+        return true;
+      }
+      if (queryKey.length > 1 && typeof queryKey[1] === "string" && (queryKey[1].startsWith("u:") || queryKey[1].startsWith("session:") || queryKey[1] === "anon")) {
+        return queryKey[1] === scopeId;
+      }
+      return true;
+    },
+    refetchType: "active",
   });
 }
 
 /** Targeted invalidation for service listing & service-request lifecycle mutations. */
-export async function invalidateServiceDomainQueries(client: QueryClient) {
+export async function invalidateServiceDomainQueries(
+  client: QueryClient,
+  scopeId?: string,
+) {
   await client.invalidateQueries({
-    predicate: ({ queryKey }) => SERVICE_INVALIDATION_KEYS.has(String(queryKey[0])),
+    predicate: ({ queryKey }) => {
+      const head = String(queryKey[0]);
+      if (!SERVICE_INVALIDATION_KEYS.has(head)) return false;
+      if (!scopeId) return true;
+      if (head === "service-detail") {
+        return !queryKey[2] || queryKey[2] === scopeId;
+      }
+      if (
+        head === "notifications" ||
+        head === "activity" ||
+        head === "connection" ||
+        head === "my-services" ||
+        head === "service-stats" ||
+        head === "service-provider-stats" ||
+        head === "service-dashboard-recent-split" ||
+        head === "service-activity-summary" ||
+        head === "service-requests" ||
+        head === "service-requests-interactions" ||
+        head === "db-services-search" ||
+        head === "nearby" ||
+        head === "profiles"
+      ) {
+        return !queryKey[1] || queryKey[1] === scopeId;
+      }
+      return true;
+    },
   });
 }
 
@@ -528,5 +600,39 @@ export async function invalidateReviewQueries(client: QueryClient) {
 export async function invalidateMarketplaceQueries(client: QueryClient) {
   await client.invalidateQueries({
     predicate: ({ queryKey }) => MARKETPLACE_INVALIDATION_KEYS.has(String(queryKey[0])),
+  });
+}
+
+const ORG_INVALIDATION_KEYS = new Set([
+  "my-organization",
+  "org-search",
+  "org-detail",
+  "jobs-nearby",
+  "nearby",
+  "profiles",
+]);
+
+/** Targeted invalidation for organization profile mutations. */
+export async function invalidateOrganizationQueries(
+  client: QueryClient,
+  scopeId?: string,
+  orgId?: string,
+) {
+  await client.invalidateQueries({
+    predicate: ({ queryKey }) => {
+      const head = String(queryKey[0]);
+      if (!ORG_INVALIDATION_KEYS.has(head)) return false;
+      if (!scopeId) return true;
+      if (head === "my-organization" || head === "profiles" || head === "jobs-nearby" || head === "nearby") {
+        return queryKey[1] === scopeId;
+      }
+      if (head === "org-detail") {
+        return (!orgId || queryKey[1] === orgId) && (!queryKey[2] || queryKey[2] === scopeId);
+      }
+      if (head === "org-search") {
+        return !queryKey[1] || queryKey[1] === scopeId;
+      }
+      return true;
+    },
   });
 }

@@ -74,7 +74,10 @@ export function Screen({
       {back && (
         <Pressable
           accessibilityRole="button"
-          onPress={() => router.back()}
+          onPress={() => {
+            if (router.canGoBack()) router.back();
+            else router.replace("/(tabs)");
+          }}
           style={{ minHeight: 48, justifyContent: "center" }}
         >
           <Text style={s.link}>← {t("back")}</Text>

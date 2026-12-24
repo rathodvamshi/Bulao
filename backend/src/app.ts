@@ -24,6 +24,7 @@ import { images } from "./modules/images/routes";
 import { stories } from "./modules/images/stories";
 import { appAssets } from "./modules/images/assets";
 import { profiles } from "./modules/profiles/routes";
+import { organizationRoutes } from "./modules/organizations/routes";
 import { consumeAuthEvents } from "./modules/auth/audit";
 import { locations } from "./modules/users/locations";
 import { notificationRoutes } from "./modules/notifications/routes";
@@ -211,6 +212,7 @@ app.route("/api/v1/images", images);
 app.route("/api/v1/stories", stories);
 app.route("/api/v1/assets", appAssets);
 app.route("/api/v1/profiles", profiles);
+app.route("/api/v1/organizations", organizationRoutes);
 const CATALOG_CACHE_KEY = "https://bulao-cache.invalid/api/v1/categories";
 
 function isAdminUser(env: AppEnv["Bindings"], userId: string): boolean {

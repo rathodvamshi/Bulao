@@ -13,7 +13,10 @@ import { AuthError, type ApiErrorCode, type UserData } from './authTypes';
  * 
  * @throws AuthError with appropriate code
  */
-export async function validateSession(token: string): Promise<{ user: UserData; expiresAt?: number }> {
+export async function validateSession(
+  token: string,
+  options?: { signal?: AbortSignal; timeoutMs?: number; retries?: number }
+): Promise<{ user: UserData; expiresAt?: number }> {
   try {
     const data = await api<{
       id?: string;
@@ -21,7 +24,11 @@ export async function validateSession(token: string): Promise<{ user: UserData; 
       area?: string;
       phone?: string;
       expiresAt?: number;
-    }>('/auth/me', undefined, 'GET', token);
+    }>('/auth/me', undefined, 'GET', token, {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs ?? 8_000,
+      retries: options?.retries ?? 0,
+    });
 
     if (!data || !data.id) {
       throw new AuthError('SESSION_INVALID', 'Invalid session response', false);
@@ -45,10 +52,22 @@ export async function validateSession(token: string): Promise<{ user: UserData; 
       if (error.status === 401 || error.status === 403 || error.code === 'AUTH_REQUIRED') {
         throw new AuthError('AUTH_REQUIRED', 'Session expired or invalid', false);
       }
-      if (error.code === 'NETWORK_ERROR') {
+      if (error.code === 'REQUEST_TIMEOUT') {
+        throw new AuthError(
+          'NETWORK_ERROR',
+          'Connection timed out. Check your internet connection and try again.',
+          true
+        );
+      }
+      if (error.code === 'NETWORK_ERROR' || error.code === 'REQUEST_CANCELLED') {
         throw new AuthError('NETWORK_ERROR', 'Unable to connect. Check your internet connection.', true);
       }
-      if ((error.status ?? 0) >= 500 || error.code === 'SERVICE_UNAVAILABLE') {
+      if (
+        error.status === 429 ||
+        error.code === 'RATE_LIMITED' ||
+        (error.status ?? 0) >= 500 ||
+        error.code === 'SERVICE_UNAVAILABLE'
+      ) {
         throw new AuthError('SERVER_ERROR', `Server error: ${error.status ?? 503}`, true);
       }
       throw new AuthError('SESSION_INVALID', error.message || 'Invalid session response', false);

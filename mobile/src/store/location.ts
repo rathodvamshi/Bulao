@@ -103,7 +103,10 @@ export const useLocation = create<LocationState>()(
       // The prior global location had no account owner and cannot be trusted.
       // Persist only account-scoped values to prevent cross-account leakage.
       partialize: (state) => ({ locationsByUser: state.locationsByUser }),
-      onRehydrateStorage: () => (state) => state?.setHydrated(true),
+      onRehydrateStorage: () => (state) => {
+        if (state) state.setHydrated(true);
+        else useLocation.getState().setHydrated(true);
+      },
     }
   )
 );

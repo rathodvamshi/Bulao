@@ -1,4 +1,6 @@
-import { serviceApi, invalidateServiceQueries } from "../../src/api/serviceApi";
+import { serviceApi } from "../../src/api/serviceApi";
+import { queryScopeId } from "../../src/api/queryConfig";
+import { invalidateScopedServiceRequestCaches } from "../../src/api/serviceRequests";
 import { useState } from "react";
 import { router, useLocalSearchParams } from "expo-router";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -16,8 +18,9 @@ export default function Request() {
   const [details, setDetails] = useState("");
   const [confirm, setConfirm] = useState(false);
   const [days, setDays] = useState(0);
-  const { session } = useAuth();
+  const { session, user } = useAuth();
   const token = session?.token || null;
+  const scopeId = queryScopeId(user?.id || session?.userId, token);
     const location = useLocation((x) => x.location);
   const client = useQueryClient();
   const request = useMutation({
@@ -26,9 +29,7 @@ export default function Request() {
       return serviceApi.request(id, location, details, Math.floor(Date.now() / 1000) + days * 86400);
     },
     onSuccess: () => {
-      void invalidateServiceQueries(client);
-      void client.invalidateQueries({ queryKey: ["activity"] });
-      void client.invalidateQueries({ queryKey: ["activity-interactions"] });
+      void invalidateScopedServiceRequestCaches(client, scopeId, { serviceId: id });
     },
   });
   return (

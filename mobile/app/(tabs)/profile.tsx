@@ -5,6 +5,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { api } from "../../src/api/client";
+import { fetchServiceRequests, type ServiceConnection } from "../../src/api/serviceRequests";
 import {
   CACHE_TIERS,
   queryKeys,
@@ -68,6 +69,8 @@ type ProfileDetailResponse = {
     author: string;
     authorId?: string;
     authorPhotoUrl?: string | null;
+    authorOrgId?: string | null;
+    authorIdentity?: "business" | "personal";
     createdAt?: number;
     jobTitle?: string;
   }[];
@@ -188,28 +191,10 @@ export default function Profile() {
   });
 
   // 6. Service Activity Interactions Query
-  const serviceActivityQuery = useQuery<{ interactions?: any[] }>({
+  const serviceActivityQuery = useQuery<ServiceConnection[]>({
     queryKey: queryKeys.serviceActivitySummary(resolvedScopeId),
     enabled: !!token && role === "service",
-    queryFn: async () => {
-      try {
-        const recent = await api<any[]>("/services/provider/recent");
-        if (Array.isArray(recent)) {
-          const currentId = meQuery.data?.id;
-          const reqItems = recent
-            .filter((r) => r.applicantCount === 1 || !["PUBLISHED", "PAUSED"].includes(r.status))
-            .map((r) => ({
-              ...r,
-              kind: "service",
-              ownerId: currentId,
-            }));
-          return { interactions: reqItems };
-        }
-      } catch {
-        // safe fallback
-      }
-      return { interactions: [] };
-    },
+    queryFn: ({ signal }) => fetchServiceRequests({ role: "provider", signal }),
     staleTime: CACHE_TIERS.feed.staleTime,
     gcTime: CACHE_TIERS.feed.gcTime,
   });
@@ -229,12 +214,12 @@ export default function Profile() {
     serviceStatsQuery.isRefetching ||
     serviceActivityQuery.isRefetching;
   const onRefresh = () => {
-    void client.invalidateQueries({ queryKey: ["me"] });
-    void client.invalidateQueries({ queryKey: ["provider-stats"] });
-    void client.invalidateQueries({ queryKey: ["profiles"] });
-    void client.invalidateQueries({ queryKey: ["my-services"] });
-    void client.invalidateQueries({ queryKey: ["service-provider-stats"] });
-    void client.invalidateQueries({ queryKey: ["service-activity-summary"] });
+    void client.invalidateQueries({ queryKey: queryKeys.me(resolvedScopeId) });
+    void client.invalidateQueries({ queryKey: queryKeys.providerStats(resolvedScopeId, "all") });
+    void client.invalidateQueries({ queryKey: ["profiles", resolvedScopeId] });
+    void client.invalidateQueries({ queryKey: queryKeys.myServices(resolvedScopeId) });
+    void client.invalidateQueries({ queryKey: queryKeys.serviceProviderStats(resolvedScopeId) });
+    void client.invalidateQueries({ queryKey: queryKeys.serviceActivitySummary(resolvedScopeId) });
   };
 
   // ── Provider Role Data Assembly ─────────────────────────────────────────────
@@ -312,7 +297,9 @@ export default function Profile() {
   // ── Service Role Data Assembly ──────────────────────────────────────────────
   const serviceData: ServiceRoleData = useMemo(() => {
     const servicesList = myServicesQuery.data || [];
-    const interactions = serviceActivityQuery.data?.interactions || [];
+    const interactions = Array.isArray(serviceActivityQuery.data)
+      ? serviceActivityQuery.data
+      : [];
     const userId = meQuery.data?.id;
 
     // Requests for my services
@@ -429,6 +416,8 @@ export default function Profile() {
             authorName: r.author || "Customer",
             authorId: r.authorId,
             authorPhoto: r.authorPhotoUrl,
+            authorOrgId: r.authorOrgId,
+            authorIdentity: r.authorIdentity,
             serviceTitle: r.jobTitle || "Verified Service",
           });
         }

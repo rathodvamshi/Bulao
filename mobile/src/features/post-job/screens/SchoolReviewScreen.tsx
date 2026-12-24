@@ -20,8 +20,9 @@ import {
   validateJobDraftV2,
   type SupportedLanguage,
 } from "@bulao/domain";
-import { ApiError } from "../../../api/client";
+import { ApiError, getCurrentAuthToken } from "../../../api/client";
 import { invalidateJobLifecycleQueries } from "../../../api/jobLifecycleCache";
+import { queryKeys, queryScopeId } from "../../../api/queryConfig";
 import { usePostJobStrings } from "../../../i18n";
 import { publishJobV2, updateJobV2 } from "../api/postJobApi";
 import { AnimatedPressable } from "../components/AnimatedPressable";
@@ -33,6 +34,7 @@ import { POST_JOB_COLORS, POST_JOB_LAYOUT, POST_JOB_SHADOWS } from "../tokens";
 import { usePostJobResponsive } from "../responsive";
 
 type Props = {
+  organizationId?: string | null;
   onBack: () => void;
   onEditStage: (stage: PostJobStage) => void;
   onViewJob: (jobId: string) => void;
@@ -156,6 +158,7 @@ const COPY: Record<SupportedLanguage, Stage8Copy> = {
 };
 
 export function SchoolReviewScreen({
+  organizationId,
   onBack,
   onEditStage,
   onViewJob,
@@ -282,8 +285,16 @@ export function SchoolReviewScreen({
 
   const handlePublish = async () => {
     if (isSubmitting) return;
+    const submittedUserId = useJobDraftStore.getState().activeUserId;
+    const submittedToken = getCurrentAuthToken();
+    if (!submittedUserId || !submittedToken) return;
+
+    const isSameOwner = () =>
+      useJobDraftStore.getState().activeUserId === submittedUserId &&
+      getCurrentAuthToken() === submittedToken;
+
     setSubmitError(null);
-    setOfflinePendingRetry(false);
+    setOfflinePendingRetry(false, submittedUserId);
 
     const check = validateAll();
     if (!check.valid) {
@@ -291,13 +302,16 @@ export function SchoolReviewScreen({
       return;
     }
 
-    setSubmitting(true);
+    setSubmitting(true, submittedUserId);
     try {
+      const submittedScopeId = queryScopeId(submittedUserId, submittedToken);
       if (mode === "edit" && editingJobId) {
-        const res = await updateJobV2(editingJobId, draft);
-        await invalidateJobLifecycleQueries(queryClient);
+        const res = await updateJobV2(editingJobId, draft, submittedToken);
+        if (!isSameOwner()) return;
+        await invalidateJobLifecycleQueries(queryClient, submittedScopeId);
+        if (!isSameOwner()) return;
         setPreviewOpen(false);
-        setSubmitting(false);
+        setSubmitting(false, submittedUserId);
         setSuccessResult({
           jobId: res.id,
           title: generatedTitle,
@@ -306,28 +320,34 @@ export function SchoolReviewScreen({
         return;
       }
 
-      const res = await publishJobV2(draft, submissionKey);
-      await invalidateJobLifecycleQueries(queryClient);
-      await clearSavedDraft();
-      rotateSubmissionKey();
+      const res = await publishJobV2(draft, submissionKey, submittedToken, organizationId);
+      await clearSavedDraft(submittedUserId);
+      if (!isSameOwner()) return;
+      await Promise.all([
+        invalidateJobLifecycleQueries(queryClient, submittedScopeId),
+        queryClient.invalidateQueries({ queryKey: queryKeys.myOrganization(submittedScopeId) }),
+      ]);
+      if (!isSameOwner()) return;
+      rotateSubmissionKey(submittedUserId);
       setPreviewOpen(false);
-      setSubmitting(false);
+      setSubmitting(false, submittedUserId);
       setSuccessResult({
         jobId: res.id,
         title: res.title || generatedTitle,
         kind: res.moderationStatus === "requires_review" ? "pending_review" : "published",
       });
     } catch (err) {
-      setSubmitting(false);
+      if (!isSameOwner()) return;
+      setSubmitting(false, submittedUserId);
       if (err instanceof ApiError) {
         const status = err.status ?? 0;
         if (status === 0 || status >= 500 || err.code === "NETWORK_ERROR") {
-          setOfflinePendingRetry(true);
+          setOfflinePendingRetry(true, submittedUserId);
         } else {
           setSubmitError(err.message);
         }
       } else {
-        setOfflinePendingRetry(true);
+        setOfflinePendingRetry(true, submittedUserId);
       }
     }
   };

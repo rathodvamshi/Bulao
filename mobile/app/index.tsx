@@ -10,10 +10,9 @@
 
 import { useEffect, useState } from "react";
 import { router, useRootNavigationState } from "expo-router";
-import { View, Text, TouchableOpacity, ActivityIndicator, StyleSheet } from "react-native";
+import { View, Text, TouchableOpacity, StyleSheet } from "react-native";
 import { useAuth } from "../src/auth";
 import { markStartupMilestone } from "../src/utils/startupMetrics";
-import { BulaoWordmark } from "../src/components/BulaoWordmark";
 import { useLocation, isValidLocation } from "../src/store/location";
 
 const COLORS = {
@@ -93,7 +92,7 @@ export default function Index() {
       router.replace('/auth');
     }
     // If error, stay on this screen to show error + retry
-  }, [navigationReady, auth.status, auth.user?.name, locationCheck, hasNavigated]);
+  }, [navigationReady, auth.status, auth.error, auth.user?.name, locationCheck, hasNavigated]);
 
   // Network error during bootstrap
   if (auth.error && auth.status !== 'authenticated') {
@@ -132,24 +131,13 @@ export default function Index() {
     );
   }
 
-  // Splash complete - show bootstrap status
+  // Splash overlay covers bootstrap; keep underlying screen lightweight to avoid extra SVG work.
   if (auth.status === 'bootstrapping') {
-    return (
-      <View style={styles.container}>
-        <BulaoWordmark size={34} color={COLORS.green} withSignal />
-        <ActivityIndicator color={COLORS.green} size="large" />
-        <Text style={styles.loadingText}>Getting Bulao ready…</Text>
-      </View>
-    );
+    return <View style={styles.container} />;
   }
 
   // Default loading state (should not be visible long)
-  return (
-    <View style={styles.container}>
-      <ActivityIndicator color={COLORS.green} size="large" />
-      <Text style={styles.loadingText}>Preparing...</Text>
-    </View>
-  );
+  return <View style={styles.container} />;
 }
 
 const styles = StyleSheet.create({

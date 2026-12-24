@@ -121,6 +121,7 @@ export type Job = {
   myApplication?: {
     id: string;
     status: ApplicationState | string;
+    assignmentKey?: string | null;
   } | null;
   schemaVersion?: number;
   moderationStatus?: string;
@@ -203,8 +204,9 @@ export type ApplicationItem = {
   payUnit: string;
   area: string;
   startsAt?: number;
-  startTime?: string;
-  endTime?: string;
+  hours?: string | null;
+  startTime?: string | null;
+  endTime?: string | null;
   otherId: string;
   otherName: string;
   otherPhone?: string | null;

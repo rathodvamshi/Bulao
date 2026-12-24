@@ -89,30 +89,18 @@ export function BulaoWordmark({
         Animated.sequence([
           Animated.delay(phaseDelay),
           Animated.timing(scale, {
-            toValue: 1.18,
-            duration: SIGNAL_STRETCH_MS,
+            toValue: 1.14,
+            duration: 200,
             easing: Easing.out(Easing.cubic),
-            useNativeDriver: true,
-          }),
-          Animated.timing(scale, {
-            toValue: 0.92,
-            duration: SIGNAL_RECOIL_MS,
-            easing: Easing.inOut(Easing.quad),
-            useNativeDriver: true,
-          }),
-          Animated.timing(scale, {
-            toValue: 1.04,
-            duration: SIGNAL_SETTLE_MS,
-            easing: Easing.out(Easing.quad),
             useNativeDriver: true,
           }),
           Animated.timing(scale, {
             toValue: 1,
-            duration: SIGNAL_RETURN_MS,
-            easing: Easing.out(Easing.cubic),
+            duration: 240,
+            easing: Easing.inOut(Easing.sin),
             useNativeDriver: true,
           }),
-          Animated.delay(SIGNAL_REST_MS - phaseDelay),
+          Animated.delay(Math.max(120, SIGNAL_REST_MS - phaseDelay)),
         ]),
       );
     const loops = [

@@ -18,7 +18,7 @@ import { useAuth } from "../src/auth";
 import type { SessionData } from "../src/auth";
 import { saveSession } from "../src/auth/authStorage";
 import { api } from "../src/api/client";
-import { resendOtp, sendOtp, verifyLoginOtp } from "../src/features/auth/otp";
+import { DEFAULT_OTP_RESEND_AFTER_SECONDS, resendOtp, sendOtp, verifyLoginOtp } from "../src/features/auth/otp";
 import { newRequestIdempotencyKey } from "../src/utils/installationId";
 
 type OtpChallenge = {
@@ -139,7 +139,7 @@ function AuthContent({ fontsReady }: { fontsReady: boolean }) {
       setChallenge({
         requestId: res.requestId,
         expiresIn: res.expiresIn || 300,
-        resendAfter: res.resendAfter || 30,
+        resendAfter: res.resendAfter || DEFAULT_OTP_RESEND_AFTER_SECONDS,
         otpLength: res.otpLength || OTP_LENGTH,
       });
       transitionToOtp();
@@ -193,6 +193,12 @@ function AuthContent({ fontsReady }: { fontsReady: boolean }) {
   );
 }
 
+function extractOtpDigits(raw: string, length: number): string {
+  const exactMatch = raw.match(new RegExp(`\\b(\\d{${length}})\\b`));
+  if (exactMatch?.[1]) return exactMatch[1];
+  return raw.replace(/\D/g, "");
+}
+
 function OtpStep({
   fontsReady,
   phone,
@@ -220,8 +226,35 @@ function OtpStep({
   const busy = useRef(false);
   const mounted = useRef(true);
   const focusAfterResend = useRef(false);
+  const lastAutoSubmitted = useRef("");
   const [focused, setFocused] = useState(false);
+  const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const otpHeaderAnim = useRef(new Animated.Value(1)).current;
+  const shakeAnim = useRef(new Animated.Value(0)).current;
+  const boxScales = useRef<Animated.Value[]>(
+    Array.from({ length: challenge.otpLength }, () => new Animated.Value(1)),
+  ).current;
+
+  const triggerShake = () => {
+    shakeAnim.setValue(0);
+    Animated.sequence([
+      Animated.timing(shakeAnim, { toValue: -8, duration: 50, useNativeDriver: true }),
+      Animated.timing(shakeAnim, { toValue: 8, duration: 60, useNativeDriver: true }),
+      Animated.timing(shakeAnim, { toValue: -5, duration: 55, useNativeDriver: true }),
+      Animated.timing(shakeAnim, { toValue: 5, duration: 55, useNativeDriver: true }),
+      Animated.timing(shakeAnim, { toValue: 0, duration: 50, useNativeDriver: true }),
+    ]).start();
+  };
+
+  const popBox = (idx: number) => {
+    const scale = boxScales[idx];
+    if (!scale) return;
+    scale.setValue(1);
+    Animated.sequence([
+      Animated.timing(scale, { toValue: 1.08, duration: 75, easing: Easing.out(Easing.quad), useNativeDriver: true }),
+      Animated.timing(scale, { toValue: 1, duration: 110, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
+    ]).start();
+  };
 
   const auth = useAuth();
 
@@ -241,6 +274,7 @@ function OtpStep({
   useEffect(() => {
     const hideSub = Keyboard.addListener("keyboardDidHide", () => {
       setFocused(false);
+      setActiveIndex(null);
       inputs.current.forEach((input) => input?.blur());
     });
     return () => hideSub.remove();
@@ -312,7 +346,19 @@ function OtpStep({
         setOtp(Array(current.otpLength).fill(""));
       }
     } catch (failure) {
-      if (mounted.current) showFailure(failure);
+      if (mounted.current) {
+        showFailure(failure);
+        const code = (failure as { code?: string } | null)?.code;
+        if (code === "INVALID_OTP") {
+          triggerShake();
+          lastAutoSubmitted.current = "";
+          setTimeout(() => {
+            if (!mounted.current) return;
+            setOtp(Array(current.otpLength).fill(""));
+            inputs.current[0]?.focus();
+          }, 280);
+        }
+      }
     } finally {
       busy.current = false;
       onBusyChange(false);
@@ -343,12 +389,20 @@ function OtpStep({
         otpLength: res.otpLength || current.otpLength,
       });
       setOtp(Array(res.otpLength || current.otpLength).fill(""));
+      lastAutoSubmitted.current = "";
       setExpiresAt(Date.now() + (res.expiresIn || current.expiresIn) * 1000);
       setResendAt(Date.now() + (res.resendAfter || current.resendAfter) * 1000);
       setNotice(`New OTP sent to +91 ****** ${phone.slice(-4)}`);
       focusAfterResend.current = true;
     } catch (failure) {
-      if (mounted.current) showFailure(failure);
+      if (mounted.current) {
+        const retryAfter = (failure as { status?: number; retryAfter?: number } | null)?.retryAfter;
+        const status = (failure as { status?: number } | null)?.status;
+        if (status === 429 && typeof retryAfter === "number" && retryAfter > 0) {
+          setResendAt(Date.now() + retryAfter * 1000);
+        }
+        showFailure(failure);
+      }
     } finally {
       busy.current = false;
       onBusyChange(false);
@@ -358,7 +412,7 @@ function OtpStep({
 
   const onChange = (idx: number, value: string) => {
     if (busy.current) return;
-    const digits = value.replace(/\D/g, "");
+    const digits = extractOtpDigits(value, current.otpLength);
     const start = digits.length >= current.otpLength ? 0 : idx;
     setError("");
     setNotice("");
@@ -368,13 +422,21 @@ function OtpStep({
     } else {
       for (let offset = 0; offset < Math.min(digits.length, current.otpLength - start); offset++) {
         next[start + offset] = digits[offset]!;
+        popBox(start + offset);
       }
     }
     setOtp(next);
     if (next.every(Boolean)) {
-      void onVerify(next.join(""));
-    } else if (digits) {
-      inputs.current[Math.min(current.otpLength - 1, start + digits.length)]?.focus();
+      const code = next.join("");
+      if (code !== lastAutoSubmitted.current) {
+        lastAutoSubmitted.current = code;
+        void onVerify(code);
+      }
+    } else {
+      lastAutoSubmitted.current = "";
+      if (digits) {
+        inputs.current[Math.min(current.otpLength - 1, start + digits.length)]?.focus();
+      }
     }
   };
 
@@ -393,43 +455,57 @@ function OtpStep({
         <Text style={styles.compactHeading}>Enter {current.otpLength}-digit OTP</Text>
         <Text style={styles.compactSub}>Sent to +91 ****** {phone.slice(-4)}</Text>
       </Animated.View>
-      <View style={styles.otpRowCompact}>
-        {otp.map((digit, index) => (
-          <AppTextInput
-            key={index}
-            ref={(ref) => { inputs.current[index] = ref; }}
-            style={[styles.otpBoxCompact, { fontWeight: "bold" }]}
-            keyboardType="number-pad"
-            maxLength={current.otpLength}
-            value={digit}
-            editable={!loading && !expired}
-            selectTextOnFocus
-            selection={{ start: 0, end: digit.length }}
-            onFocus={() => {
-              setFocused(true);
-              revealInput(inputs.current[index] ?? null, { above: 12, below: verifyButtonHeight.current + 16 });
-            }}
-            onSelectionChange={({ nativeEvent }) => {
-              // Typing replaces the selected digit instead of appending to it.
-              if (digit && (nativeEvent.selection.start !== 0 || nativeEvent.selection.end !== digit.length)) {
-                inputs.current[index]?.setSelection(0, digit.length);
-              }
-            }}
-            onChangeText={(value) => onChange(index, value)}
-            onKeyPress={({ nativeEvent }) => { if (nativeEvent.key === "Backspace" && !digit && index > 0) inputs.current[index - 1]?.focus(); }}
-            autoComplete={index === 0 ? "sms-otp" : "off"}
-            importantForAutofill={index === 0 ? "yes" : "no"}
-            textContentType={index === 0 ? "oneTimeCode" : "none"}
-            accessibilityLabel={`OTP digit ${index + 1}`}
-            selectionColor={COLORS.green}
-            cursorColor={COLORS.green}
-            textAlign="center"
-          />
-        ))}
-      </View>
+      <Animated.View style={[styles.otpRowCompact, { transform: [{ translateX: shakeAnim }] }]}>
+        {otp.map((digit, index) => {
+          const isBoxFocused = activeIndex === index && !loading;
+          const isVerifying = loading === "verify";
+          const hasError = !!error && !isBoxFocused;
+          const boxScale = boxScales[index] ?? 1;
+          return (
+            <Animated.View key={index} style={{ flex: 1, maxWidth: 62, transform: [{ scale: boxScale }] }}>
+              <AppTextInput
+                ref={(ref) => { inputs.current[index] = ref; }}
+                style={[
+                  styles.otpBoxCompact,
+                  !!digit && styles.otpBoxFilled,
+                  isBoxFocused && styles.otpBoxFocused,
+                  isVerifying && styles.otpBoxVerifying,
+                  hasError && styles.otpBoxError,
+                ]}
+                keyboardType="number-pad"
+                maxLength={current.otpLength}
+                value={digit}
+                editable={!loading && !expired}
+                selectTextOnFocus
+                onFocus={() => {
+                  setFocused(true);
+                  setActiveIndex(index);
+                  revealInput(inputs.current[index] ?? null, { above: 12, below: verifyButtonHeight.current + 16 });
+                }}
+                onBlur={() => {
+                  setActiveIndex((prev) => (prev === index ? null : prev));
+                }}
+                onChangeText={(value) => onChange(index, value)}
+                onKeyPress={({ nativeEvent }) => {
+                  if (nativeEvent.key === "Backspace" && !digit && index > 0) {
+                    inputs.current[index - 1]?.focus();
+                  }
+                }}
+                autoComplete="sms-otp"
+                importantForAutofill="yes"
+                textContentType="oneTimeCode"
+                accessibilityLabel={`OTP digit ${index + 1}`}
+                selectionColor={COLORS.green}
+                cursorColor={COLORS.green}
+                textAlign="center"
+              />
+            </Animated.View>
+          );
+        })}
+      </Animated.View>
       <View style={styles.otpActionRow}>
         <TouchableOpacity disabled={!!loading || resendSeconds > 0} onPress={() => void onResend()}>
-          <Text style={styles.resendCompact}>
+          <Text style={[styles.resendCompact, (!!loading || resendSeconds > 0) && styles.resendDisabled]}>
             {loading === "resend" ? "Sending…" : resendSeconds > 0 ? `Resend in ${resendSeconds}s` : expired ? "Send new OTP" : "Resend OTP"}
           </Text>
         </TouchableOpacity>
@@ -449,8 +525,8 @@ function OtpStep({
         onPress={() => void onVerify()}
         disabled={!canVerify}
       >
-        <Text style={styles.btnText}>{loading === "verify" ? "Signing in…" : "Verify OTP"}</Text>
-        {loading === "verify" ? <ActivityIndicator color="#fff" size="small" /> : <Text style={styles.btnArrow}>→</Text>}
+        <Text style={[styles.btnText, !canVerify && styles.btnTextDisabled]}>{loading === "verify" ? "Signing in…" : "Verify OTP"}</Text>
+        {loading === "verify" ? <ActivityIndicator color="#fff" size="small" /> : <Text style={[styles.btnArrow, !canVerify && styles.btnTextDisabled]}>→</Text>}
       </TouchableOpacity>
     </View>
   );

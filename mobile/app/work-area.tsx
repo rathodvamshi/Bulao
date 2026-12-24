@@ -32,7 +32,7 @@ export default function WorkAreaScreen() {
   return (
     <SafeAreaView style={styles.screen}>
       <View style={styles.header}>
-        <Pressable accessibilityRole="button" accessibilityLabel="Back" onPress={() => router.back()} style={styles.iconButton}><Ionicons name="arrow-back" size={22} color="#176B58" /></Pressable>
+        <Pressable accessibilityRole="button" accessibilityLabel="Back" onPress={() => (router.canGoBack() ? router.back() : router.replace("/(tabs)"))} style={styles.iconButton}><Ionicons name="arrow-back" size={22} color="#176B58" /></Pressable>
         <Text accessibilityRole="header" style={styles.title}>Work area & alerts</Text>
       </View>
       <ScrollView contentContainerStyle={styles.content}>

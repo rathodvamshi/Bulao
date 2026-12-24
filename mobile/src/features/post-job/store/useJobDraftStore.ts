@@ -26,6 +26,7 @@ import {
   type ClassSchedule,
 } from "@bulao/domain";
 import { secureStorage } from "../../../store/secureStorage";
+import { toSafeSecureStoreKeySegment } from "../../../store/secureStorageKey";
 
 const DRAFT_KEY_PREFIX = "bulao_post_job_v2_draft_";
 const RECENT_KEY_PREFIX = "bulao_post_job_v2_recent_";
@@ -39,11 +40,11 @@ function generateSubmissionKey(): string {
 }
 
 function getDraftStorageKey(userId: string | null): string {
-  return `${DRAFT_KEY_PREFIX}${userId || "anon"}`;
+  return `${DRAFT_KEY_PREFIX}${toSafeSecureStoreKeySegment(userId || "anon")}`;
 }
 
 function getRecentStorageKey(userId: string | null): string {
-  return `${RECENT_KEY_PREFIX}${userId || "anon"}`;
+  return `${RECENT_KEY_PREFIX}${toSafeSecureStoreKeySegment(userId || "anon")}`;
 }
 
 type PersistedDraftEnvelope = {
@@ -99,7 +100,7 @@ export type PostJobStoreState = {
   setStage: (stage: PostJobStage) => void;
   setLanguage: (lang: SupportedLanguage) => void;
   saveDraftNow: () => Promise<void>;
-  clearSavedDraft: () => Promise<void>;
+  clearSavedDraft: (expectedUserId?: string) => Promise<void>;
   restoreSavedDraft: (userId: string | null) => Promise<boolean>;
 
   // Domain mutations
@@ -135,9 +136,9 @@ export type PostJobStoreState = {
   // Validation & submission helpers
   validateStage: (stage?: PostJobStage) => ValidationIssue[];
   validateAll: () => ReturnType<typeof validateJobDraftV2>;
-  setSubmitting: (submitting: boolean) => void;
-  setOfflinePendingRetry: (pending: boolean) => void;
-  rotateSubmissionKey: () => void;
+  setSubmitting: (submitting: boolean, expectedUserId?: string | null) => void;
+  setOfflinePendingRetry: (pending: boolean, expectedUserId?: string | null) => void;
+  rotateSubmissionKey: (expectedUserId?: string | null) => void;
   recordRecentSubcategory: (subcategoryId: SubcategoryId) => void;
 };
 
@@ -169,7 +170,8 @@ export const useJobDraftStore = create<PostJobStoreState>((set, get) => ({
   groupChangeNotice: null,
 
   setActiveUser: async (userId) => {
-    const prevUserId = get().activeUserId;
+    const currentState = get();
+    const prevUserId = currentState.activeUserId;
     if (prevUserId === userId) return;
     const opEpoch = ++draftOperationEpoch;
 
@@ -178,10 +180,30 @@ export const useJobDraftStore = create<PostJobStoreState>((set, get) => ({
       saveDebounceTimer = null;
     }
 
-    // Isolate drafts across user sessions
-    if (prevUserId && get().hasUnsavedChanges && get().mode === "create") {
-      await get().saveDraftNow();
-      if (opEpoch !== draftOperationEpoch) return;
+    // Snapshot previous user's create-mode draft synchronously, then immediately clear
+    // in-memory store state before any async storage I/O so logout / rapid switches never
+    // leave the previous user's draft or activeUserId visible in memory.
+    let pendingPrevWrite: { key: string; payload: string } | null = null;
+    if (prevUserId && currentState.hasUnsavedChanges && currentState.mode === "create") {
+      try {
+        const envelope: PersistedDraftEnvelope = {
+          version: 2,
+          savedAt: Date.now(),
+          stage: currentState.stage,
+          selectedSubcategoryId: currentState.selectedSubcategoryId,
+          submissionKey: currentState.submissionKey,
+          draft: currentState.draft,
+        };
+        const serialized = JSON.stringify(envelope);
+        if (serialized.length < 3800) {
+          pendingPrevWrite = {
+            key: getDraftStorageKey(prevUserId),
+            payload: serialized,
+          };
+        }
+      } catch {
+        // Ignore serialization failure
+      }
     }
 
     set({
@@ -193,7 +215,7 @@ export const useJobDraftStore = create<PostJobStoreState>((set, get) => ({
       repostingFromJobId: null,
       hiredCount: 0,
       lockedFields: [],
-      draft: createDefaultJobDraftV2({ language: get().draft.language }),
+      draft: createDefaultJobDraftV2({ language: currentState.draft.language }),
       recentSubcategories: [],
       errors: [],
       submissionKey: generateSubmissionKey(),
@@ -204,6 +226,15 @@ export const useJobDraftStore = create<PostJobStoreState>((set, get) => ({
       categoryNotice: null,
       groupChangeNotice: null,
     });
+
+    if (pendingPrevWrite) {
+      try {
+        await secureStorage.setItem(pendingPrevWrite.key, pendingPrevWrite.payload);
+      } catch {
+        // Safe fail if device storage full
+      }
+      if (get().activeUserId !== userId || opEpoch !== draftOperationEpoch) return;
+    }
 
     if (userId) {
       try {
@@ -389,7 +420,8 @@ export const useJobDraftStore = create<PostJobStoreState>((set, get) => ({
 
   saveDraftNow: async () => {
     const state = get();
-    if (state.mode !== "create" || !state.activeUserId) return;
+    const targetUserId = state.activeUserId;
+    if (state.mode !== "create" || !targetUserId) return;
     try {
       const envelope: PersistedDraftEnvelope = {
         version: 2,
@@ -402,23 +434,27 @@ export const useJobDraftStore = create<PostJobStoreState>((set, get) => ({
       const serialized = JSON.stringify(envelope);
       // Keep persisted payload compact for SecureStore key limits on mobile devices
       if (serialized.length < 3800) {
-        await secureStorage.setItem(getDraftStorageKey(state.activeUserId), serialized);
-        set({ lastSavedAt: envelope.savedAt });
+        await secureStorage.setItem(getDraftStorageKey(targetUserId), serialized);
+        if (get().activeUserId === targetUserId) {
+          set({ lastSavedAt: envelope.savedAt });
+        }
       }
     } catch {
       // Safe fail if device storage full
     }
   },
 
-  clearSavedDraft: async () => {
-    const userId = get().activeUserId;
+  clearSavedDraft: async (expectedUserId) => {
+    const userId = expectedUserId ?? get().activeUserId;
     if (!userId) return;
     try {
       await secureStorage.removeItem(getDraftStorageKey(userId));
     } catch {
       // Ignore storage error
     }
-    set({ lastSavedAt: null, hasUnsavedChanges: false });
+    if (get().activeUserId === userId) {
+      set({ lastSavedAt: null, hasUnsavedChanges: false });
+    }
   },
 
   restoreSavedDraft: async (userId) => {
@@ -691,9 +727,18 @@ export const useJobDraftStore = create<PostJobStoreState>((set, get) => ({
     return res;
   },
 
-  setSubmitting: (isSubmitting) => set({ isSubmitting }),
-  setOfflinePendingRetry: (offlinePendingRetry) => set({ offlinePendingRetry }),
-  rotateSubmissionKey: () => set({ submissionKey: generateSubmissionKey(), offlinePendingRetry: false }),
+  setSubmitting: (isSubmitting, expectedUserId) => {
+    if (expectedUserId !== undefined && get().activeUserId !== expectedUserId) return;
+    set({ isSubmitting });
+  },
+  setOfflinePendingRetry: (offlinePendingRetry, expectedUserId) => {
+    if (expectedUserId !== undefined && get().activeUserId !== expectedUserId) return;
+    set({ offlinePendingRetry });
+  },
+  rotateSubmissionKey: (expectedUserId) => {
+    if (expectedUserId !== undefined && get().activeUserId !== expectedUserId) return;
+    set({ submissionKey: generateSubmissionKey(), offlinePendingRetry: false });
+  },
 
   recordRecentSubcategory: (subcategoryId) => {
     const userId = get().activeUserId;

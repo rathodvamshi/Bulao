@@ -16,7 +16,7 @@ export const appAssets = sqliteTable('app_assets', {
 });
 export const uploadedImageAssets = sqliteTable('uploaded_image_assets', {
   id:text('id').primaryKey(), userId:text('user_id').notNull().references(()=>users.id),
-  purpose:text('purpose',{enum:['profile','service']}).notNull(),
+  purpose:text('purpose',{enum:['profile','service','organization_logo','organization_cover']}).notNull(),
   thumbnailUrl:text('thumbnail_url').notNull(),mediumUrl:text('medium_url').notNull(),fullUrl:text('full_url').notNull(),
   createdAt:integer('created_at').notNull(),
 },t=>[index('uploaded_image_assets_owner').on(t.userId,t.createdAt)]);
@@ -139,6 +139,8 @@ export const jobs = sqliteTable(
     createdAt: integer("created_at").notNull(),
     assignmentKey: text("assignment_key"),
     demoStatus: text("demo_status"),
+    organizationId: text("organization_id"),
+    postedAsName: text("posted_as_name"),
   },
   (t) => [index("jobs_discovery").on(t.status, t.categoryId, t.latitude)],
 );
@@ -188,6 +190,7 @@ export const serviceProfiles = sqliteTable(
       .$type<Record<string, unknown>>()
       .notNull()
       .default({}),
+    organizationId: text("organization_id"),
   },
   (t) => [
     index("service_user_category").on(t.userId, t.categoryId),
@@ -230,6 +233,8 @@ export const interactions = sqliteTable(
     createdAt: integer("created_at").notNull(),
     assignmentKey: text("assignment_key"),
     demoStatus: text("demo_status"),
+    organizationId: text("organization_id"),
+    postedAsName: text("posted_as_name"),
   },
   (t) => [
     uniqueIndex("application_unique").on(t.jobId, t.workerId).where(sql`${t.kind}='job' AND ${t.status} IN ('PENDING','ACCEPTED','IN_PROGRESS','COMPLETED')`),
@@ -260,6 +265,8 @@ export const notifications = sqliteTable(
     createdAt: integer("created_at").notNull(),
     assignmentKey: text("assignment_key"),
     demoStatus: text("demo_status"),
+    organizationId: text("organization_id"),
+    postedAsName: text("posted_as_name"),
   },
   (t) => [index("notifications_user_idx").on(t.userId, t.read, t.createdAt)],
 );
@@ -328,6 +335,8 @@ export const reviews = sqliteTable(
     createdAt: integer("created_at").notNull(),
     assignmentKey: text("assignment_key"),
     demoStatus: text("demo_status"),
+    organizationId: text("organization_id"),
+    postedAsName: text("posted_as_name"),
   },
   (t) => [
     uniqueIndex("review_once").on(t.interactionId, t.authorId),
@@ -694,3 +703,55 @@ export const jobReports = sqliteTable("job_reports", {
   status: text("status").notNull().default("OPEN"),
   createdAt: integer("created_at").notNull(),
 }, (t) => [uniqueIndex("idx_job_reports_unique").on(t.jobId, t.reporterId)]);
+
+export const organizations = sqliteTable("organizations", {
+  id: text("id").primaryKey(),
+  ownerUserId: text("owner_user_id").notNull().references(() => users.id),
+  handle: text("handle").notNull().unique(),
+  name: text("name").notNull(),
+  nameNormalized: text("name_normalized").notNull(),
+  orgType: text("org_type").notNull().default("other"),
+  customOrgType: text("custom_org_type"),
+  logoUrl: text("logo_url"),
+  coverUrl: text("cover_url"),
+  about: text("about").notNull().default(""),
+  area: text("area").notNull(),
+  coarseLat: real("coarse_lat").notNull(),
+  coarseLng: real("coarse_lng").notNull(),
+  usesJobs: integer("uses_jobs", { mode: "boolean" }).notNull().default(true),
+  usesServices: integer("uses_services", { mode: "boolean" }).notNull().default(false),
+  verificationStatus: text("verification_status").notNull().default("unverified"),
+  registrationId: text("registration_id"),
+  activeJobsCount: integer("active_jobs_count").notNull().default(0),
+  totalHiresCount: integer("total_hires_count").notNull().default(0),
+  reportCount: integer("report_count").notNull().default(0),
+  status: text("status").notNull().default("active"),
+  nameChangedAt: integer("name_changed_at"),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+  deletedAt: integer("deleted_at"),
+}, (t) => [
+  index("organizations_owner_idx").on(t.ownerUserId, t.deletedAt),
+  index("organizations_discovery_idx").on(t.status, t.verificationStatus, t.nameNormalized),
+  index("organizations_geo_idx").on(t.status, t.coarseLat, t.coarseLng),
+]);
+
+export const organizationFollowers = sqliteTable("organization_followers", {
+  organizationId: text("organization_id").notNull().references(() => organizations.id),
+  userId: text("user_id").notNull().references(() => users.id),
+  createdAt: integer("created_at").notNull(),
+}, (t) => [
+  primaryKey({ columns: [t.organizationId, t.userId] }),
+  index("org_followers_user_idx").on(t.userId),
+]);
+
+export const organizationReports = sqliteTable("organization_reports", {
+  id: text("id").primaryKey(),
+  organizationId: text("organization_id").notNull().references(() => organizations.id),
+  reporterUserId: text("reporter_user_id").notNull().references(() => users.id),
+  reason: text("reason").notNull(),
+  details: text("details").notNull().default(""),
+  createdAt: integer("created_at").notNull(),
+}, (t) => [
+  uniqueIndex("org_reports_unique_user").on(t.organizationId, t.reporterUserId),
+]);

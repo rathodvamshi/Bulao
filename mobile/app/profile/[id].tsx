@@ -16,11 +16,16 @@ import {
 import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
 import Ionicons from "@expo/vector-icons/Ionicons";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ORG_TYPE_LABELS, type OrgType } from "@bulao/domain";
 import { api } from "../../src/api/client";
+import { submitJobApplication } from "../../src/api/jobApplications";
+import { organizationApi } from "../../src/api/organizationApi";
 import { serviceApi } from "../../src/api/serviceApi";
+import { useLocation } from "../../src/store/location";
 import {
   CACHE_TIERS,
+  invalidateOrganizationQueries,
   queryScopeId,
 } from "../../src/api/queryConfig";
 import { useAuth } from "../../src/auth";
@@ -29,6 +34,18 @@ import { Skeleton, SkeletonCircle } from "../../src/components/SkeletonLoader";
 import { JobCard } from "../../src/components/JobCard";
 import type { Job } from "../../src/api/types";
 import { MyServiceCollection } from "../../src/features/profile/components/MyServiceCollection";
+
+const ORG_WATERMARK_ICONS: Record<OrgType, keyof typeof Ionicons.glyphMap> = {
+  retail: "cart",
+  food_hospitality: "restaurant",
+  education_tuition: "school",
+  construction_trade: "construct",
+  healthcare: "medkit",
+  logistics_warehouse: "cube",
+  home_services: "home",
+  corporate_office: "briefcase",
+  other: "business",
+};
 
 export type ActiveJobItem = {
   id: string;
@@ -57,7 +74,11 @@ export type ActiveJobItem = {
   details?: string;
   status: string;
   createdAt?: number;
+  applicantCount?: number;
+  myApplicationId?: string | null;
   myApplicationStatus?: string | null;
+  myApplicationAssignmentKey?: string | null;
+  v2?: Job["v2"];
 };
 
 type ReputationSummaryBlock = {
@@ -76,6 +97,8 @@ type ReputationSummaryBlock = {
     author: string;
     authorId?: string;
     authorPhotoUrl?: string | null;
+    authorOrgId?: string | null;
+    authorIdentity?: "business" | "personal";
     jobTitle?: string;
     createdAt?: number;
   }[];
@@ -86,6 +109,23 @@ type PublicProfileData = {
   name: string;
   area: string | null;
   photoUrl: string | null;
+  coverUrl?: string | null;
+  isBusiness?: boolean;
+  ownerPersonalRating?: number | null;
+  ownerPersonalReviewsCount?: number;
+  organization?: {
+    id: string;
+    handle: string;
+    orgType: string;
+    customOrgType?: string | null;
+    about: string;
+    area: string;
+    coverUrl?: string | null;
+    verificationStatus: string;
+    activeJobsCount: number;
+    followersCount: number;
+    isFollowing: boolean;
+  } | null;
   phone: string | null;
   contactUnlocked?: boolean;
   phoneVerified: number;
@@ -114,6 +154,8 @@ type PublicProfileData = {
     author: string;
     authorId?: string;
     authorPhotoUrl?: string | null;
+    authorOrgId?: string | null;
+    authorIdentity?: "business" | "personal";
     jobTitle?: string;
     createdAt?: number;
   }[];
@@ -143,13 +185,17 @@ function getInitials(name?: string | null): string {
 }
 
 export default function PublicProfile() {
-  const { id, serviceId, jobId, role: queryRole } = useLocalSearchParams<{
+  const { id, serviceId, jobId, role: queryRole, orgId, identity } = useLocalSearchParams<{
     id: string;
     serviceId?: string;
     jobId?: string;
     role?: string;
+    orgId?: string;
+    identity?: string;
   }>();
   const client = useQueryClient();
+  const [aboutExpanded, setAboutExpanded] = useState(false);
+  const [showAllActiveJobs, setShowAllActiveJobs] = useState(false);
   const { session, user } = useAuth();
   const isOwnProfile = user?.id === id;
   const [selectedPhoto, setSelectedPhoto] = useState<string | null>(null);
@@ -173,14 +219,25 @@ export default function PublicProfile() {
     jobId ? `jobId=${encodeURIComponent(jobId)}` : "",
     serviceId ? `serviceId=${encodeURIComponent(serviceId)}` : "",
     queryRole ? `role=${encodeURIComponent(queryRole)}` : "",
+    orgId ? `orgId=${encodeURIComponent(orgId)}` : "",
+    identity ? `identity=${encodeURIComponent(identity)}` : "",
   ]
     .filter(Boolean)
     .join("&");
 
   const scopeId = queryScopeId(user?.id || session?.userId, session?.token);
+  const activeScopeIdRef = useRef(scopeId);
+  activeScopeIdRef.current = scopeId;
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const profileQuery = useQuery({
-    queryKey: ["profile", id, scopeId, jobId, serviceId, queryRole],
+    queryKey: ["profile", id, scopeId, jobId, serviceId, queryRole, orgId || "", identity || ""],
     enabled: Boolean(id),
     queryFn: () =>
       api<PublicProfileData>(
@@ -199,6 +256,26 @@ export default function PublicProfile() {
   });
 
   const isSeekerContext = queryRole === "seeker";
+
+  const followOrgMutation = useMutation({
+    mutationFn: async () => {
+      const org = profileQuery.data?.organization;
+      if (!org) return null;
+      const authToken = session?.token;
+      if (!authToken) {
+        router.push("/auth");
+        return null;
+      }
+      return org.isFollowing
+        ? organizationApi.unfollow(authToken, org.id)
+        : organizationApi.follow(authToken, org.id);
+    },
+    onSuccess: async (res) => {
+      if (!res) return;
+      await invalidateOrganizationQueries(client);
+      await client.invalidateQueries({ queryKey: ["profile", id] });
+    },
+  });
 
   const activeJobsQuery = useQuery({
     queryKey: ["provider-active-jobs", id, scopeId],
@@ -334,7 +411,7 @@ export default function PublicProfile() {
     }).start();
   };
   const hasTrustHighlights =
-    completionRate != null ||
+    (completedJobs > 0 && completionRate != null) ||
     primaryService?.experienceYears != null ||
     completedJobs > 0;
 
@@ -447,10 +524,34 @@ export default function PublicProfile() {
   };
 
   const handleApplyJob = async (targetJob: Job) => {
+    const expectedScope = scopeId;
+    const expectedUserId = user?.id || session?.userId || null;
     try {
-      await api(`/jobs/${targetJob.id}/apply`, {});
-      Alert.alert("Application Sent", "Your application has been sent to the employer.");
-      void profileQuery.refetch();
+      const singleAssignmentKey =
+        targetJob.assignments && targetJob.assignments.length === 1
+          ? targetJob.assignments[0]!.assignmentKey
+          : undefined;
+      const result = await submitJobApplication({
+        queryClient: client,
+        scopeId: expectedScope,
+        expectedUserId,
+        getCurrentScopeId: () => activeScopeIdRef.current,
+        getCurrentUserId: () => useLocation.getState().activeUserId,
+        jobId: targetJob.id,
+        ownerId: targetJob.ownerId || data?.id,
+        jobSnapshot: targetJob,
+        input: {
+          assignmentIds: singleAssignmentKey ? [singleAssignmentKey] : undefined,
+          acknowledgedDemoTerms: Boolean(targetJob.v2?.demo?.offered),
+        },
+      });
+      if (!isMountedRef.current || activeScopeIdRef.current !== expectedScope) return;
+      Alert.alert(
+        "Application Sent",
+        result.recoveredFromTimeout
+          ? "Your application was confirmed on the server."
+          : "Your application has been sent to the employer.",
+      );
     } catch (err: any) {
       throw new Error(err?.message || "Failed to submit application.");
     }
@@ -463,7 +564,7 @@ export default function PublicProfile() {
           <View style={styles.coverContainer}>
             <Skeleton width="100%" height={205} borderRadius={0} />
             <SafeAreaView edges={["top"]} style={styles.navBarOverlay}>
-              <Pressable onPress={() => router.back()} style={styles.navCircleBtn} accessibilityLabel="Back">
+              <Pressable onPress={() => (router.canGoBack() ? router.back() : router.replace("/(tabs)"))} style={styles.navCircleBtn} accessibilityLabel="Back">
                 <Ionicons name="arrow-back" size={20} color={colors.marketplaceInk} />
               </Pressable>
               <Skeleton width={38} height={38} borderRadius={19} />
@@ -516,7 +617,7 @@ export default function PublicProfile() {
           Could not load provider profile details.
         </Text>
         <Pressable
-          onPress={() => router.back()}
+          onPress={() => (router.canGoBack() ? router.back() : router.replace("/(tabs)"))}
           style={styles.backButtonDefault}
         >
           <Text style={styles.backButtonDefaultText}>Go Back</Text>
@@ -524,6 +625,12 @@ export default function PublicProfile() {
       </SafeAreaView>
     );
   }
+
+  const heroCoverUrl = data?.isBusiness
+    ? (data?.coverUrl || data?.organization?.coverUrl || null)
+    : isServiceContext
+      ? (data?.coverUrl || workPhotos[0] || null)
+      : (data?.coverUrl || null);
 
   return (
     <View style={styles.container}>
@@ -535,7 +642,7 @@ export default function PublicProfile() {
         />
         <SafeAreaView edges={["top"]} style={styles.navBarOverlay} pointerEvents="box-none">
           <Pressable
-            onPress={() => router.back()}
+            onPress={() => (router.canGoBack() ? router.back() : router.replace("/(tabs)"))}
             style={styles.navCircleBtn}
             accessibilityLabel="Back"
           >
@@ -597,9 +704,9 @@ export default function PublicProfile() {
               />
             </View>
           </View>
-          {workPhotos[0] && (
+          {heroCoverUrl && (
             <AppImage
-              source={{ uri: workPhotos[0] }}
+              source={{ uri: heroCoverUrl }}
               style={StyleSheet.absoluteFill}
               resizeMode="cover"
             />
@@ -607,56 +714,208 @@ export default function PublicProfile() {
         </View>
 
         {/* ── Main Profile Card ── */}
-        <View style={styles.profileCard}>
-          {/* Avatar with Verified checkmark */}
-          <View style={styles.avatarRow}>
-            <Pressable
-              style={styles.avatarContainer}
-              disabled={!providerPhoto}
-              onPress={() => providerPhoto && setSelectedPhoto(providerPhoto)}
-              accessibilityRole={providerPhoto ? "button" : undefined}
-              accessibilityLabel={providerPhoto ? `View ${providerName}'s profile photo` : undefined}
-            >
-              {providerPhoto ? (
-                <AppImage
-                  source={{ uri: providerPhoto }}
-                  style={styles.avatar}
-                  resizeMode="cover"
+        {data?.isBusiness && data?.organization ? (
+          <>
+            <View style={styles.bizHeroCard}>
+              <View style={styles.bizHeroDecorClip} pointerEvents="none">
+                <Ionicons
+                  name={ORG_WATERMARK_ICONS[(data.organization.orgType as OrgType) || "other"] || "business"}
+                  size={56}
+                  color="rgba(255, 255, 255, 0.14)"
+                  style={styles.bizHeroWatermarkIcon}
                 />
-              ) : (
-                <View style={styles.avatarFallback}>
-                  <Text style={styles.avatarInitials}>
-                    {getInitials(providerName)}
+              </View>
+              <View style={styles.bizHeroTopRow}>
+                <View style={styles.bizLeftCol}>
+                  <Pressable
+                    style={styles.bizAvatarContainer}
+                    disabled={!providerPhoto}
+                    onPress={() => providerPhoto && setSelectedPhoto(providerPhoto)}
+                    accessibilityRole={providerPhoto ? "button" : undefined}
+                    accessibilityLabel={providerPhoto ? `View ${providerName}'s profile photo` : undefined}
+                  >
+                    {providerPhoto ? (
+                      <AppImage
+                        source={{ uri: providerPhoto }}
+                        style={styles.bizAvatar}
+                        resizeMode="cover"
+                      />
+                    ) : (
+                      <View style={styles.bizAvatarFallback}>
+                        <Text style={styles.avatarInitials}>
+                          {getInitials(providerName)}
+                        </Text>
+                      </View>
+                    )}
+                    {isVerified && (
+                      <View style={styles.verifiedBadge}>
+                        <Ionicons name="checkmark" size={12} color="#FFFFFF" />
+                      </View>
+                    )}
+                  </Pressable>
+
+                  <View style={styles.bizCategoryPill}>
+                    <Ionicons name="bag-handle" size={10} color="#FFFFFF" />
+                    <Text style={styles.bizCategoryPillText} numberOfLines={1}>
+                      {data.organization.orgType === "other" && data.organization.customOrgType
+                        ? data.organization.customOrgType
+                        : ORG_TYPE_LABELS[(data.organization.orgType as OrgType) || "other"] || "Business"}
+                    </Text>
+                  </View>
+                </View>
+
+                <View style={styles.bizHeroInfo}>
+                  <Text
+                    style={[
+                      styles.providerName,
+                      styles.bizProviderName,
+                      providerName.length > 24 && styles.bizProviderNameCompact,
+                    ]}
+                    numberOfLines={3}
+                  >
+                    {providerName}
+                    {isVerified ? (
+                      <>
+                        {" "}
+                        <Ionicons name="shield-checkmark" size={16} color="#6EE7B7" />
+                      </>
+                    ) : null}
                   </Text>
-                </View>
-              )}
 
-              {isVerified && (
-                <View style={styles.verifiedBadge}>
-                  <Ionicons name="checkmark" size={13} color="#FFFFFF" />
-                </View>
-              )}
-            </Pressable>
+                  {data?.area ? (
+                    <View style={styles.bizMetaLine}>
+                      <Ionicons name="location" size={13} color="rgba(255, 255, 255, 0.85)" />
+                      <Text style={styles.bizMetaText} numberOfLines={1}>
+                        {data.area}
+                      </Text>
+                    </View>
+                  ) : null}
 
-            <View style={styles.identityText}>
-              {/* Name & Title */}
-              <Text style={styles.providerName}>{providerName}</Text>
-              {!isServiceContext ? <Text style={styles.providerTitle}>{professionalTitle}</Text> : null}
-              <View style={styles.identityMetaRow}>
+                  {data.organization.verificationStatus === "verified" ? (
+                    <View style={[styles.bizVerifiedPill, { alignSelf: "flex-start", marginTop: 4 }]}>
+                      <Ionicons name="checkmark-circle" size={11} color="#FFFFFF" />
+                      <Text style={styles.bizVerifiedPillText}>Verified Business</Text>
+                    </View>
+                  ) : null}
+                </View>
+              </View>
+
+              {data.organization.about ? (
+                <View style={styles.bizBioWrap}>
+                  <Text
+                    style={styles.bizBioText}
+                    numberOfLines={aboutExpanded ? undefined : 2}
+                  >
+                    {data.organization.about}
+                  </Text>
+                  {data.organization.about.trim().length > 95 ? (
+                    <Pressable
+                      onPress={() => setAboutExpanded((prev) => !prev)}
+                      hitSlop={8}
+                      style={styles.bizBioToggle}
+                    >
+                      <Text style={styles.bizBioToggleText}>
+                        {aboutExpanded ? "Show less" : "Read more"}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              ) : null}
+            </View>
+
+            {!isOwnProfile ? (
+              <View style={styles.orgFollowWrap}>
+                <Pressable
+                  onPress={() => followOrgMutation.mutate()}
+                  disabled={followOrgMutation.isPending}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 6,
+                    paddingVertical: 11,
+                    borderRadius: 14,
+                    backgroundColor: data.organization.isFollowing ? "#E8F5EE" : "#075B43",
+                  }}
+                >
+                  <Ionicons
+                    name={data.organization.isFollowing ? "notifications" : "notifications-outline"}
+                    size={16}
+                    color={data.organization.isFollowing ? "#075B43" : "#FFFFFF"}
+                  />
+                  <Text
+                    style={{
+                      fontSize: 13,
+                      fontWeight: "700",
+                      color: data.organization.isFollowing ? "#075B43" : "#FFFFFF",
+                    }}
+                  >
+                    {data.organization.isFollowing
+                      ? `Following (${data.organization.followersCount})`
+                      : `Follow for Job Alerts (${data.organization.followersCount})`}
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
+          </>
+        ) : null}
+
+        <View style={[styles.profileCard, data?.isBusiness && data?.organization && styles.profileCardOrgBody]}>
+          {!(data?.isBusiness && data?.organization) ? (
+            <View style={styles.avatarRow}>
+              <View style={styles.personalAvatarCol}>
+                <Pressable
+                  style={styles.avatarContainer}
+                  disabled={!providerPhoto}
+                  onPress={() => providerPhoto && setSelectedPhoto(providerPhoto)}
+                  accessibilityRole={providerPhoto ? "button" : undefined}
+                  accessibilityLabel={providerPhoto ? `View ${providerName}'s profile photo` : undefined}
+                >
+                  {providerPhoto ? (
+                    <AppImage
+                      source={{ uri: providerPhoto }}
+                      style={styles.avatar}
+                      resizeMode="cover"
+                    />
+                  ) : (
+                    <View style={styles.avatarFallback}>
+                      <Text style={styles.avatarInitials}>
+                        {getInitials(providerName)}
+                      </Text>
+                    </View>
+                  )}
+
+                  {isVerified && (
+                    <View style={styles.verifiedBadge}>
+                      <Ionicons name="checkmark" size={13} color="#FFFFFF" />
+                    </View>
+                  )}
+                </Pressable>
+
+                {!isServiceContext ? (
+                  <View style={styles.personalRolePill}>
+                    <Ionicons name="briefcase-outline" size={9.5} color="#075B43" />
+                    <Text style={styles.personalRolePillText} numberOfLines={1}>
+                      {professionalTitle}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+
+              <View style={[styles.identityText, styles.personalIdentityText]}>
+                <Text style={styles.providerName} numberOfLines={2}>
+                  {providerName}
+                </Text>
+
                 {data?.area ? (
-                  <View style={styles.identityMetaItem}>
-                    <Ionicons name="location-outline" size={12} color="#647E72" />
+                  <View style={styles.personalLocationRow}>
+                    <Ionicons name="location-outline" size={12.5} color="#647E72" />
                     <Text style={styles.identityMetaText} numberOfLines={1}>{data.area}</Text>
                   </View>
                 ) : null}
-                {data?.area ? <Text style={styles.identityMetaDot}>•</Text> : null}
-                <View style={styles.identityMetaItem}>
-                  <Ionicons name="calendar-outline" size={12} color="#647E72" />
-                  <Text style={styles.identityMetaText}>Member since {memberSince}</Text>
-                </View>
               </View>
             </View>
-          </View>
+          ) : null}
 
           <View style={styles.overviewHeader}>
             <Text style={styles.overviewTitle}>{isServiceContext ? "Service overview" : "Hiring overview"}</Text>
@@ -795,22 +1054,12 @@ export default function PublicProfile() {
                       <>
                         <Text style={styles.trustHighlightsLabel}>TRUST HIGHLIGHTS</Text>
                         <View style={styles.trustHighlights}>
-                          {completionRate != null ? <View style={styles.trustHighlight}><Ionicons name="checkmark-circle" size={14} color="#0A9B71" /><Text style={styles.trustHighlightText}>{completionRate}% completion</Text></View> : null}
+                          {completedJobs > 0 && completionRate != null ? <View style={styles.trustHighlight}><Ionicons name="checkmark-circle" size={14} color="#0A9B71" /><Text style={styles.trustHighlightText}>{completionRate}% completion</Text></View> : null}
                           {primaryService?.experienceYears != null ? <View style={styles.trustHighlight}><Ionicons name="flash" size={14} color="#D69A19" /><Text style={styles.trustHighlightText}>{primaryService.experienceYears}+ years experience</Text></View> : null}
                           {completedJobs > 0 ? <View style={styles.trustHighlight}><Ionicons name="briefcase" size={14} color="#5B8C75" /><Text style={styles.trustHighlightText}>{completedJobs} jobs completed</Text></View> : null}
                         </View>
                       </>
                     ) : null}
-                    <Text style={[styles.trustHighlightsLabel, !hasTrustHighlights && { marginTop: 14 }]}>VERIFIED TRUST CREDENTIALS</Text>
-                    <View style={styles.credentialCard}>
-                      <View style={styles.credentialIcon}>
-                        <Ionicons name="shield-checkmark-outline" size={20} color={isVerified ? "#0A9B71" : "#8B9690"} />
-                      </View>
-                      <View style={styles.credentialCopy}>
-                        <Text style={styles.credentialTitle}>{isVerified ? "Phone verified" : "Phone not verified"}</Text>
-                        <Text style={styles.credentialCaption}>Phone number stays private until the job is accepted.</Text>
-                      </View>
-                    </View>
                   </View>
                 </View>
 
@@ -825,16 +1074,25 @@ export default function PublicProfile() {
                           : feedbackPanelCaption}
                     </Text>
                     {feedbackReviews.length > 0 ? (
-                      <ScrollView nestedScrollEnabled showsVerticalScrollIndicator style={styles.feedbackReviewScroll}>
+                      <ScrollView nestedScrollEnabled showsVerticalScrollIndicator={false} style={styles.feedbackReviewScroll}>
                         <View style={styles.feedbackReviewList}>
                           {feedbackReviews.map((rev) => (
-                            <View key={rev.id} style={[styles.reviewCard, styles.feedbackReviewItem]}>
+                            <View key={rev.id} style={styles.reviewCard}>
                               <Pressable
                                 disabled={!rev.authorId}
-                                onPress={() => rev.authorId && router.push({ pathname: "/profile/[id]", params: { id: rev.authorId } } as never)}
+                                onPress={() => {
+                                  if (!rev.authorId) return;
+                                  const params: Record<string, string> = { id: rev.authorId };
+                                  if (rev.authorOrgId) {
+                                    params.orgId = rev.authorOrgId;
+                                  } else {
+                                    params.identity = "personal";
+                                  }
+                                  router.push({ pathname: "/profile/[id]", params } as never);
+                                }}
                                 style={styles.reviewTopRow}
                               >
-                                <View style={[styles.reviewerAvatar, { overflow: "hidden" }]}>
+                                <View style={styles.reviewerAvatar}>
                                   {rev.authorPhotoUrl ? (
                                     <AppImage
                                       source={{ uri: rev.authorPhotoUrl }}
@@ -846,26 +1104,47 @@ export default function PublicProfile() {
                                   )}
                                 </View>
                                 <View style={styles.reviewerInfo}>
-                                  <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-                                    <Text style={styles.reviewerName} numberOfLines={1}>{rev.author || defaultReviewerName}</Text>
-                                    {rev.authorId ? <Ionicons name="chevron-forward" size={11} color="#8CA095" /> : null}
+                                  <View style={styles.reviewerNameRow}>
+                                    <Text style={styles.reviewerName} numberOfLines={1}>
+                                      {rev.author || defaultReviewerName}
+                                    </Text>
+                                    {rev.authorId ? <Ionicons name="chevron-forward" size={12} color="#8CA095" /> : null}
                                   </View>
-                                  <View style={styles.reviewStarsRow}>{[1, 2, 3, 4, 5].map((star) => <Ionicons key={star} name={star <= rev.stars ? "star" : "star-outline"} size={10} color="#F59E0B" />)}</View>
+                                  <Text style={styles.reviewDate}>{formatReviewDate(rev.createdAt)}</Text>
                                 </View>
-                                <Text style={styles.reviewDate}>{formatReviewDate(rev.createdAt)}</Text>
+                                <View style={styles.reviewStarPill}>
+                                  <Ionicons name="star" size={11} color="#F59E0B" />
+                                  <Text style={styles.reviewStarPillText}>{Number(rev.stars || 0).toFixed(1)}</Text>
+                                </View>
                               </Pressable>
-                              <Text style={styles.feedbackLabel}>{feedbackTagLabel}</Text>
-                              <Text style={styles.reviewBody} numberOfLines={6}>
-                                {rev.body?.trim() ? rev.body : "Rated without written comment."}
+
+                              <Text
+                                style={[
+                                  styles.reviewBody,
+                                  !rev.body?.trim() && styles.reviewBodyMuted,
+                                ]}
+                                numberOfLines={5}
+                              >
+                                {rev.body?.trim() ? rev.body.trim() : "Rated without written comment."}
                               </Text>
-                              {rev.jobTitle ? <Text style={styles.feedbackJob} numberOfLines={1}>{rev.jobTitle}</Text> : null}
+
+                              {rev.jobTitle ? (
+                                <View style={styles.feedbackJobChip}>
+                                  <Ionicons name="briefcase-outline" size={11} color="#075B43" />
+                                  <Text style={styles.feedbackJobText} numberOfLines={1}>
+                                    {rev.jobTitle}
+                                  </Text>
+                                </View>
+                              ) : null}
                             </View>
                           ))}
                         </View>
                       </ScrollView>
                     ) : (
                       <View style={[styles.feedbackEmpty, styles.feedbackEmptyFull]}>
-                        <Ionicons name="chatbubble-ellipses-outline" size={24} color="#93A79B" />
+                        <View style={styles.feedbackEmptyIconCircle}>
+                          <Ionicons name="chatbubble-ellipses-outline" size={20} color="#075B43" />
+                        </View>
                         <Text style={styles.feedbackEmptyTitle}>{emptyFeedbackTitle}</Text>
                         <Text style={styles.feedbackEmptyText}>{emptyFeedbackText}</Text>
                       </View>
@@ -891,32 +1170,27 @@ export default function PublicProfile() {
           {!isSeekerContext && (
             <View style={styles.section}>
               <View style={styles.activeJobsHeader}>
-                <View style={styles.activeJobsTitleGroup}>
-                  <View style={styles.activeJobsIconWrap}>
-                    <Ionicons name="briefcase" size={17} color="#087653" />
-                  </View>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.activeJobsHeading}>Active Job Openings</Text>
-                    <Text style={styles.activeJobsSubtitle}>
-                      {activeJobs.length > 0
-                        ? `Currently hiring for ${activeJobs.length} open position${activeJobs.length === 1 ? "" : "s"}`
-                        : "Current openings posted by this employer"}
-                    </Text>
-                  </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.activeJobsHeading}>Active openings</Text>
+                  <Text style={styles.activeJobsSubtitle}>
+                    {activeJobs.length > 0
+                      ? `${activeJobs.length} open ${activeJobs.length === 1 ? "position" : "positions"} available`
+                      : `Open roles posted by ${providerName}`}
+                  </Text>
                 </View>
-                {activeJobs.length > 0 && (
+                {activeJobs.length > 0 ? (
                   <View style={styles.activeJobsBadge}>
                     <View style={styles.activeDot} />
                     <Text style={styles.activeJobsBadgeText}>
-                      {activeJobs.length} {activeJobs.length === 1 ? "Job" : "Jobs"}
+                      {activeJobs.length} Live
                     </Text>
                   </View>
-                )}
+                ) : null}
               </View>
 
               {activeJobs.length > 0 ? (
                 <View style={styles.activeJobsList}>
-                  {activeJobs.map((item) => {
+                  {(showAllActiveJobs ? activeJobs : activeJobs.slice(0, 3)).map((item) => {
                     const isCurrentJob = jobId === item.id;
                     const jobItem: Job = {
                       id: item.id,
@@ -944,14 +1218,20 @@ export default function PublicProfile() {
                       details: item.details || "",
                       status: item.status,
                       createdAt: item.createdAt,
+                      applicantCount: item.applicantCount,
                       roleId: item.roleId,
                       roleName: item.roleName,
                       roleIcon: item.roleIcon,
                       categoryId: item.categoryId,
                       categoryName: item.categoryName,
                       categoryIcon: item.categoryIcon,
+                      v2: item.v2,
                       myApplication: item.myApplicationStatus
-                        ? { id: `app-${item.id}`, status: item.myApplicationStatus }
+                        ? {
+                            id: item.myApplicationId || item.id,
+                            status: item.myApplicationStatus,
+                            assignmentKey: item.myApplicationAssignmentKey ?? null,
+                          }
                         : null,
                     };
 
@@ -962,7 +1242,7 @@ export default function PublicProfile() {
                       >
                         {isCurrentJob && (
                           <View style={styles.currentJobBanner}>
-                            <Ionicons name="sparkles" size={12} color="#087653" />
+                            <Ionicons name="eye" size={12} color="#FFFFFF" />
                             <Text style={styles.currentJobBannerText}>
                               Currently Viewing This Job
                             </Text>
@@ -976,18 +1256,45 @@ export default function PublicProfile() {
                       </View>
                     );
                   })}
+                  {activeJobs.length > 3 ? (
+                    <Pressable
+                      onPress={() => setShowAllActiveJobs((prev) => !prev)}
+                      style={styles.showMoreJobsBtn}
+                    >
+                      <Text style={styles.showMoreJobsText}>
+                        {showAllActiveJobs
+                          ? "Show fewer openings"
+                          : `View all ${activeJobs.length} openings`}
+                      </Text>
+                      <Ionicons
+                        name={showAllActiveJobs ? "chevron-up" : "chevron-down"}
+                        size={14}
+                        color="#075B43"
+                      />
+                    </Pressable>
+                  ) : null}
                 </View>
               ) : (
                 <View style={styles.activeJobsEmpty}>
                   <View style={styles.activeJobsEmptyIconWrap}>
-                    <Ionicons name="briefcase-outline" size={24} color="#087653" />
+                    <Ionicons name="briefcase-outline" size={20} color="#075B43" />
                   </View>
-                  <Text style={styles.activeJobsEmptyTitle}>
-                    No active job openings right now
-                  </Text>
+                  <Text style={styles.activeJobsEmptyTitle}>No active openings right now</Text>
                   <Text style={styles.activeJobsEmptySubtitle}>
-                    All current job listings by {providerName} have been filled or completed.
+                    {data?.isBusiness && data?.organization && !isOwnProfile && !data.organization.isFollowing
+                      ? `Follow ${providerName} to get notified when new jobs are posted.`
+                      : `Check back soon for new openings from ${providerName}.`}
                   </Text>
+                  {data?.isBusiness && data?.organization && !isOwnProfile && !data.organization.isFollowing ? (
+                    <Pressable
+                      onPress={() => followOrgMutation.mutate()}
+                      disabled={followOrgMutation.isPending}
+                      style={styles.activeJobsFollowBtn}
+                    >
+                      <Ionicons name="notifications-outline" size={14} color="#075B43" />
+                      <Text style={styles.activeJobsFollowBtnText}>Follow for Alerts</Text>
+                    </Pressable>
+                  ) : null}
                 </View>
               )}
             </View>
@@ -1160,8 +1467,6 @@ const styles = StyleSheet.create({
   stickyNavBg: {
     ...StyleSheet.absoluteFillObject,
     backgroundColor: "rgba(255, 255, 255, 0.96)",
-    borderBottomWidth: 1,
-    borderBottomColor: "#E2E8F0",
   },
   navBarOverlay: {
     flexDirection: "row",
@@ -1212,20 +1517,255 @@ const styles = StyleSheet.create({
     paddingTop: 16,
     paddingBottom: 24,
   },
+  profileCardOrgBody: {
+    marginTop: 10,
+    borderTopLeftRadius: 0,
+    borderTopRightRadius: 0,
+    paddingTop: 12,
+  },
+  bizHeroCard: {
+    backgroundColor: "#075B43",
+    borderRadius: 24,
+    marginHorizontal: 14,
+    marginTop: -30,
+    padding: 16,
+    gap: 14,
+  },
+  bizHeroDecorClip: {
+    ...StyleSheet.absoluteFillObject,
+    borderRadius: 24,
+    overflow: "hidden",
+  },
+  bizHeroWatermarkIcon: {
+    position: "absolute",
+    right: 12,
+    bottom: -4,
+    transform: [{ rotate: "-10deg" }],
+  },
+  bizHeroTopRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 14,
+  },
+  bizLeftCol: {
+    alignItems: "center",
+    gap: 7,
+    marginTop: -34,
+  },
+  bizAvatarContainer: {
+    position: "relative",
+  },
+  bizAvatar: {
+    width: 86,
+    height: 86,
+    borderRadius: 43,
+    borderWidth: 3,
+    borderColor: "#FFFFFF",
+    backgroundColor: "#F1F5F9",
+  },
+  bizAvatarFallback: {
+    width: 86,
+    height: 86,
+    borderRadius: 43,
+    borderWidth: 3,
+    borderColor: "#FFFFFF",
+    backgroundColor: "#DCFCE7",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  bizHeroInfo: {
+    flex: 1,
+    minWidth: 0,
+    gap: 8,
+    paddingTop: 2,
+  },
+  bizBioWrap: {
+    borderTopWidth: 1,
+    borderTopColor: "rgba(255, 255, 255, 0.14)",
+    paddingTop: 10,
+    gap: 4,
+  },
+  bizBioText: {
+    fontSize: 13,
+    fontWeight: "500",
+    color: "rgba(255, 255, 255, 0.9)",
+    lineHeight: 19,
+  },
+  bizBioToggle: {
+    alignSelf: "flex-start",
+    paddingTop: 2,
+  },
+  bizBioToggleText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#6EE7B7",
+  },
+  bizNameRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 6,
+  },
+  bizProviderName: {
+    flexShrink: 1,
+    fontSize: 20,
+    lineHeight: 25,
+    color: "#FFFFFF",
+  },
+  bizProviderNameCompact: {
+    fontSize: 16.5,
+    lineHeight: 21,
+  },
+  bizMetaLine: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  bizMetaText: {
+    fontSize: 12.5,
+    fontWeight: "500",
+    color: "rgba(255, 255, 255, 0.85)",
+    flexShrink: 1,
+  },
+  bizCategoryPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    backgroundColor: "rgba(255, 255, 255, 0.16)",
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.22)",
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 999,
+    maxWidth: 102,
+  },
+  bizCategoryPillText: {
+    fontSize: 10,
+    fontWeight: "700",
+    color: "#FFFFFF",
+    flexShrink: 1,
+  },
+  bizVerifiedPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    backgroundColor: "rgba(255, 255, 255, 0.18)",
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  bizVerifiedPillText: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: "#FFFFFF",
+  },
+  bizOwnerRatingPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    backgroundColor: "#FEF3C7",
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 999,
+  },
+  bizOwnerRatingText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#92400E",
+  },
   avatarRow: {
     flexDirection: "row",
-    gap: 12,
-    alignItems: "flex-end",
-    marginTop: -58,
-    marginBottom: 16,
+    gap: 14,
+    alignItems: "flex-start",
+    marginTop: -2,
+    marginBottom: 14,
   },
   identityText: {
     flex: 1,
     minWidth: 0,
-    paddingBottom: 4,
+    paddingTop: 2,
+  },
+  personalAvatarCol: {
+    alignItems: "center",
+    gap: 6,
+  },
+  personalRolePill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3.5,
+    paddingHorizontal: 7,
+    paddingVertical: 2.5,
+    borderRadius: 999,
+    backgroundColor: "#E8F5EE",
+    borderWidth: 1,
+    borderColor: "#CBEAD9",
+  },
+  personalRolePillText: {
+    fontSize: 9.5,
+    fontWeight: "700",
+    color: "#075B43",
+  },
+  personalIdentityText: {
+    paddingTop: 6,
+  },
+  personalLocationRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    marginTop: 5,
   },
   avatarContainer: {
     position: "relative",
+    marginTop: -56,
+  },
+  orgAboutBox: {
+    backgroundColor: "#F4FAF6",
+    borderRadius: 16,
+    marginHorizontal: 14,
+    marginTop: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderWidth: 1,
+    borderColor: "#DCEAE2",
+    gap: 6,
+  },
+  orgAboutHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+  },
+  orgAboutIconBox: {
+    width: 26,
+    height: 26,
+    borderRadius: 8,
+    backgroundColor: "#DCFCE7",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  orgAboutLabel: {
+    fontSize: 11,
+    fontWeight: "800",
+    color: "#075B43",
+    textTransform: "uppercase",
+    letterSpacing: 0.6,
+  },
+  orgAboutText: {
+    fontSize: 13.5,
+    fontWeight: "500",
+    color: "#1E3A2F",
+    lineHeight: 20,
+  },
+  orgAboutToggle: {
+    alignSelf: "flex-start",
+    paddingTop: 2,
+  },
+  orgAboutToggleText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#075B43",
+  },
+  orgFollowWrap: {
+    marginHorizontal: 14,
+    marginTop: 12,
   },
   avatar: {
     width: 104,
@@ -1280,7 +1820,8 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     flexWrap: "wrap",
-    gap: 6,
+    columnGap: 12,
+    rowGap: 4,
     marginTop: 6,
   },
   identityMetaItem: {
@@ -1540,60 +2081,74 @@ const styles = StyleSheet.create({
   credentialCopy: { flex: 1 },
   credentialTitle: { color: colors.marketplaceInk, fontSize: 11, fontWeight: "700" },
   credentialCaption: { marginTop: 3, color: colors.marketplaceMuted, fontSize: 9, lineHeight: 13 },
-  feedbackReviewList: { gap: 9 },
-  feedbackReviewScroll: { maxHeight: 280 },
-  feedbackReviewItem: { width: "100%", backgroundColor: "#FAFBFA" },
+  feedbackReviewList: { gap: 10 },
+  feedbackReviewScroll: { maxHeight: 340 },
   feedbackEmpty: {
     flex: 1,
     minHeight: 166,
     alignItems: "center",
     justifyContent: "center",
-    paddingHorizontal: 12,
+    paddingHorizontal: 16,
   },
-  feedbackEmptyFull: { minHeight: 150, borderRadius: 14, backgroundColor: "#F8FAF8" },
-  feedbackEmptyTitle: { marginTop: 7, color: colors.marketplaceInk, fontSize: 11, fontWeight: "700", textAlign: "center" },
-  feedbackEmptyText: { marginTop: 4, color: colors.marketplaceMuted, fontSize: 9, lineHeight: 13, textAlign: "center" },
-  feedbackLabel: {
-    marginBottom: 5,
-    color: "#789085",
-    fontSize: 8,
-    fontWeight: "800",
-    letterSpacing: 0.7,
+  feedbackEmptyFull: { minHeight: 160, borderRadius: 14, backgroundColor: "#F6FAF7", borderWidth: 1, borderColor: "#E5EFE9" },
+  feedbackEmptyIconCircle: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    backgroundColor: "#E8F5EE",
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 8,
   },
-  feedbackJob: { marginTop: 7, color: "#648071", fontSize: 9, fontWeight: "600" },
+  feedbackEmptyTitle: { color: colors.marketplaceInk, fontSize: 13, fontWeight: "700", textAlign: "center" },
+  feedbackEmptyText: { marginTop: 4, color: colors.marketplaceMuted, fontSize: 11.5, lineHeight: 16, textAlign: "center" },
   reviewCard: {
-    backgroundColor: "#F9FAF8",
+    width: "100%",
+    backgroundColor: "#FFFFFF",
     borderRadius: 14,
-    padding: 14,
+    padding: 13,
     borderWidth: 1,
-    borderColor: "#EDF2EE",
+    borderColor: "#E6EFEA",
   },
   reviewTopRow: {
     flexDirection: "row",
     alignItems: "center",
-    marginBottom: 8,
+    marginBottom: 9,
   },
   reviewerAvatar: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    backgroundColor: "#6366F1",
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: "#E8F5EE",
     alignItems: "center",
     justifyContent: "center",
     marginRight: 10,
+    overflow: "hidden",
   },
   reviewerAvatarText: {
-    fontSize: 13,
-    fontWeight: "700",
-    color: "#FFFFFF",
+    fontSize: 12.5,
+    fontWeight: "800",
+    color: "#075B43",
   },
   reviewerInfo: {
     flex: 1,
+    minWidth: 0,
+  },
+  reviewerNameRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
   },
   reviewerName: {
-    fontSize: 13,
+    fontSize: 13.5,
     fontWeight: "700",
     color: colors.marketplaceInk,
+    flexShrink: 1,
+  },
+  reviewDate: {
+    fontSize: 11,
+    color: "#7C9186",
+    marginTop: 1,
   },
   reviewStarsRow: {
     flexDirection: "row",
@@ -1601,20 +2156,48 @@ const styles = StyleSheet.create({
     gap: 2,
     marginTop: 2,
   },
-  reviewStarsNum: {
-    fontSize: 11,
-    fontWeight: "700",
-    color: colors.marketplaceInk,
-    marginLeft: 4,
+  reviewStarPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 999,
+    backgroundColor: "#FFFBEB",
+    borderWidth: 1,
+    borderColor: "#FDE68A",
+    marginLeft: 8,
   },
-  reviewDate: {
-    fontSize: 11,
-    color: "#94A3B8",
+  reviewStarPillText: {
+    fontSize: 11.5,
+    fontWeight: "800",
+    color: "#92400E",
   },
   reviewBody: {
-    fontSize: 12.5,
-    lineHeight: 18,
-    color: colors.marketplaceMuted,
+    fontSize: 13,
+    lineHeight: 19,
+    color: "#1E293B",
+  },
+  reviewBodyMuted: {
+    color: "#7C9186",
+    fontStyle: "italic",
+  },
+  feedbackJobChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    alignSelf: "flex-start",
+    gap: 5,
+    marginTop: 9,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+    backgroundColor: "#EFF6F2",
+  },
+  feedbackJobText: {
+    fontSize: 11,
+    fontWeight: "600",
+    color: "#075B43",
+    maxWidth: 220,
   },
   emptyReviewsCard: {
     backgroundColor: "#F9FAF8",
@@ -1686,80 +2269,88 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     marginBottom: 12,
   },
-  activeJobsTitleGroup: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    flex: 1,
-  },
-  activeJobsIconWrap: {
-    width: 32,
-    height: 32,
-    borderRadius: 10,
-    backgroundColor: "#E8F5E9",
-    alignItems: "center",
-    justifyContent: "center",
-  },
   activeJobsHeading: {
-    fontSize: 15,
+    fontSize: 17,
     fontWeight: "800",
     color: colors.marketplaceInk,
-    letterSpacing: -0.2,
+    letterSpacing: -0.3,
   },
   activeJobsSubtitle: {
-    fontSize: 11,
+    fontSize: 12,
     color: colors.marketplaceMuted,
-    marginTop: 1,
+    marginTop: 2,
   },
   activeJobsBadge: {
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
-    backgroundColor: "#E8F5E9",
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 12,
+    backgroundColor: "#DCFCE7",
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
   },
   activeDot: {
     width: 6,
     height: 6,
     borderRadius: 3,
-    backgroundColor: "#087653",
+    backgroundColor: "#059669",
   },
   activeJobsBadgeText: {
     fontSize: 11,
-    fontWeight: "700",
-    color: "#087653",
+    fontWeight: "800",
+    color: "#065F46",
   },
   activeJobsList: {
-    gap: 10,
+    gap: 12,
+    marginHorizontal: -6,
+  },
+  showMoreJobsBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 5,
+    paddingVertical: 10,
+    borderRadius: 12,
+    backgroundColor: "#F2F8F4",
+    borderWidth: 1,
+    borderColor: "#D6EAE0",
+  },
+  showMoreJobsText: {
+    fontSize: 12.5,
+    fontWeight: "700",
+    color: "#075B43",
   },
   currentJobCardHighlight: {
-    borderWidth: 1.5,
-    borderColor: "#0A9B71",
+    borderWidth: 2,
+    borderColor: "#075B43",
     borderRadius: 22,
-    padding: 4,
-    backgroundColor: "#F0FDF4",
-    marginBottom: 10,
+    padding: 6,
+    backgroundColor: "#E6F6EE",
+    gap: 6,
   },
   currentJobBanner: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
+    alignSelf: "flex-start",
+    gap: 5,
+    backgroundColor: "#075B43",
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
+    marginLeft: 4,
   },
   currentJobBannerText: {
     fontSize: 11,
-    fontWeight: "700",
-    color: "#087653",
+    fontWeight: "800",
+    color: "#FFFFFF",
   },
   activeJobsEmpty: {
-    padding: 20,
-    borderRadius: 16,
-    backgroundColor: "#FFFFFF",
+    paddingVertical: 22,
+    paddingHorizontal: 18,
+    borderRadius: 18,
+    backgroundColor: "#F8FAF9",
     borderWidth: 1,
-    borderColor: "#E6ECE8",
+    borderColor: "#E2EBE6",
     alignItems: "center",
     justifyContent: "center",
     gap: 6,
@@ -1767,23 +2358,40 @@ const styles = StyleSheet.create({
   activeJobsEmptyIconWrap: {
     width: 44,
     height: 44,
-    borderRadius: 22,
-    backgroundColor: "#F0FDF4",
+    borderRadius: 14,
+    backgroundColor: "#E8F5EE",
     alignItems: "center",
     justifyContent: "center",
     marginBottom: 4,
   },
   activeJobsEmptyTitle: {
-    fontSize: 13,
-    fontWeight: "700",
+    fontSize: 14,
+    fontWeight: "800",
     color: colors.marketplaceInk,
     textAlign: "center",
   },
   activeJobsEmptySubtitle: {
-    fontSize: 11,
+    fontSize: 12,
     color: colors.marketplaceMuted,
     textAlign: "center",
-    lineHeight: 16,
-    maxWidth: 240,
+    lineHeight: 17,
+    maxWidth: 260,
+  },
+  activeJobsFollowBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    marginTop: 8,
+    backgroundColor: "#E8F5EE",
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: "#BFE3D0",
+  },
+  activeJobsFollowBtnText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#075B43",
   },
 });

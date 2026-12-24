@@ -45,7 +45,31 @@ import { colors } from "../src/components/ui";
 import { useLocation } from "../src/store/location";
 import { useAuth } from "../src/auth";
 import { jobApi, type SearchJobsResult } from "../src/api/jobApi";
+import { cancelJobApplication, submitJobApplication } from "../src/api/jobApplications";
 import { api } from "../src/api/client";
+import {
+  type AppStatusFilterId,
+  type SeekerApplicationCounts,
+  type SeekerApplicationsPage,
+  SEEKER_APPLICATIONS_PAGE_SIZE,
+  applyJobTimesToApplicationPages,
+  collectVisibleHistoryTimeGaps,
+  doesApplicationMatchFilter,
+  enrichMissingHistoryJobTimes,
+  fetchSeekerApplicationsPage,
+  fetchSeekerApplicationTarget,
+  getNotificationHighlightBanner,
+  getTotalForFilter,
+  mergeUniqueApplicationPages,
+  removeApplicationFromPages,
+  resolveDeepLinkedApplicationFilter,
+  updateApplicationInPages,
+} from "../src/api/seekerApplications";
+import { formatJobScheduleTime } from "../src/utils/jobTime";
+import {
+  removeCancelledApplicationIfSafe,
+  resolveJobReviewDestination,
+} from "../src/utils/interactionFlowGuards";
 import { getNotificationInbox } from "../src/api/notifications";
 import type { Job, ApplicationItem } from "../src/api/types";
 import { formatDirectPhone } from "../src/utils/phone";
@@ -53,6 +77,7 @@ import { formatJobTitle } from "../src/utils/jobTitle";
 import { AppImage } from "../src/components/AppImage";
 import { JobCard } from "../src/components/JobCard";
 import { BulaoWordmark } from "../src/components/BulaoWordmark";
+import { OrganizationDiscoveryView } from "../src/components/OrganizationDiscoveryView";
 import { JobDetailsSheet } from "../src/components/JobDetailsSheet";
 import { JobApplicationsModal } from "../src/components/JobApplicationsModal";
 import { CancellationModal } from "../src/components/CancellationModal";
@@ -343,17 +368,6 @@ function formatApplicationStart(startsAt?: number) {
   const date = new Date(startsAt * 1000);
   if (Number.isNaN(date.getTime())) return null;
   return date.toLocaleString("en-IN", { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
-}
-
-function formatClockTime(value?: string | null) {
-  if (!value || !/^\d{1,2}:\d{2}$/.test(value)) return null;
-  const [hourText, minuteText] = value.split(":");
-  const hour = Number(hourText);
-  const minute = Number(minuteText);
-  if (hour > 23 || minute > 59) return null;
-  const period = hour >= 12 ? "PM" : "AM";
-  const hour12 = hour % 12 || 12;
-  return `${hour12}:${minuteText} ${period}`;
 }
 
 interface CategoryRailProps {
@@ -755,6 +769,7 @@ export default function FindWork() {
   }, [params.tab]);
   const [radiusKm, setRadiusKm] = useState<number>(5);
   const [category, setCategory] = useState<string | null>(null);
+  const [discoveryMode, setDiscoveryMode] = useState<"jobs" | "organizations">("jobs");
   const [searchQuery, setSearchQuery] = useState("");
   const [debouncedSearchQuery, setDebouncedSearchQuery] = useState("");
   useEffect(() => {
@@ -768,15 +783,23 @@ export default function FindWork() {
   }, [searchQuery]);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const refreshInProgress = useRef(false);
-  const applyingJobIds = useRef(new Set<string>());
   const [selectedJob, setSelectedJob] = useState<Job | null>(null);
   const [appsModalJob, setAppsModalJob] = useState<Job | null>(null);
 
+  const [selectedAppFilter, setSelectedAppFilter] = useState<AppStatusFilterId>("all");
   const jobsQueryKey = useMemo(
     () => queryKeys.nearbyJobs(scopeId, locKey, radiusKm, category, debouncedSearchQuery),
     [scopeId, locKey, radiusKm, category, debouncedSearchQuery],
   );
-  const appsQueryKey = useMemo(() => queryKeys.seekerApplications(scopeId), [scopeId]);
+  const appsQueryKey = useMemo(
+    () => queryKeys.seekerApplications(scopeId, selectedAppFilter),
+    [scopeId, selectedAppFilter],
+  );
+  const appCountsQueryKey = useMemo(() => queryKeys.seekerApplicationCounts(scopeId), [scopeId]);
+  const appTargetQueryKey = useMemo(
+    () => queryKeys.seekerApplicationTarget(scopeId, notificationApplicationId || ""),
+    [scopeId, notificationApplicationId],
+  );
   const notificationsQueryKey = useMemo(
     () => queryKeys.notifications(scopeId, "seeker", "work"),
     [scopeId],
@@ -864,93 +887,174 @@ export default function FindWork() {
     [category],
   );
 
-  // Applications tab state
-  const appsQuery = useQuery({
-    queryKey: appsQueryKey,
-    enabled: Boolean(token && userId),
+  // Applications tab state: server-side keyset pagination + target deep-link lookup
+  const [appsRefreshing, setAppsRefreshing] = useState(false);
+  const attemptedHistoryJobIdsRef = useRef(new Set<string>());
+  const appliedNotificationFilterRef = useRef<string | null>(null);
+  const loadMorePendingRef = useRef(false);
+  const appsMutationEpochRef = useRef(0);
+  const completionActionLockRef = useRef<Set<string>>(new Set());
+  const cancelRemovalTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const cancelTransitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isMountedRef = useRef(true);
+  const [isScreenFocused, setIsScreenFocused] = useState(true);
+  const isScreenFocusedRef = useRef(true);
+  const activeScopeIdRef = useRef(scopeId);
+  activeScopeIdRef.current = scopeId;
+
+  const clearPendingCancelTimers = useCallback(() => {
+    for (const timer of cancelRemovalTimersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    cancelRemovalTimersRef.current.clear();
+    if (cancelTransitionTimerRef.current !== null) {
+      clearTimeout(cancelTransitionTimerRef.current);
+      cancelTransitionTimerRef.current = null;
+    }
+  }, []);
+  const appsFilterLoading = false;
+
+  const cachedTargetMatch = useMemo(() => {
+    if (!notificationApplicationId) return null;
+    const cachedGroups = queryClient.getQueriesData<InfiniteData<SeekerApplicationsPage, unknown>>({
+      queryKey: ["seeker-applications", scopeId],
+    });
+    for (const [, data] of cachedGroups) {
+      for (const page of data?.pages ?? []) {
+        const hit = page?.items?.find((item) => item.id === notificationApplicationId);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  }, [notificationApplicationId, queryClient, scopeId, selectedAppFilter]);
+
+  const appsTargetQuery = useQuery<ApplicationItem | null>({
+    queryKey: appTargetQueryKey,
+    enabled: Boolean(
+      token &&
+        userId &&
+        activeTab === "applications" &&
+        notificationApplicationId &&
+        !cachedTargetMatch,
+    ),
     staleTime: CACHE_TIERS.feed.staleTime,
     gcTime: CACHE_TIERS.feed.gcTime,
-    queryFn: async () => {
-      const res = await api<ApplicationItem[]>("/applications?role=seeker&kind=job");
-      const seen = new Set<string>();
-      return (res || []).filter((item) => {
-        if (!item.id || seen.has(item.id)) return false;
-        seen.add(item.id);
-        return true;
-      });
+    queryFn: async ({ signal }) => {
+      const res = await fetchSeekerApplicationTarget(notificationApplicationId!, signal);
+      if (res.counts) {
+        queryClient.setQueryData(appCountsQueryKey, res.counts);
+      }
+      return res.targetItem;
     },
   });
-  const applications = appsQuery.data ?? [];
-  const [historyLimit, setHistoryLimit] = useState(15);
-  const appsLoading = Boolean(token && userId) && shouldShowSkeleton(appsQuery.isPending, appsQuery.data);
-  const [appsRefreshing, setAppsRefreshing] = useState(false);
+
+  const resolvedNotificationTarget = cachedTargetMatch ?? appsTargetQuery.data ?? null;
+  const isResolvingNotificationTarget = Boolean(
+    notificationApplicationId &&
+      activeTab === "applications" &&
+      appliedNotificationFilterRef.current !== notificationApplicationId &&
+      !resolvedNotificationTarget &&
+      appsTargetQuery.isPending,
+  );
+
+  const appCountsQuery = useQuery<SeekerApplicationCounts>({
+    queryKey: appCountsQueryKey,
+    enabled: false,
+    staleTime: Infinity,
+    queryFn: () => {
+      throw new Error("Populated from paginated application responses");
+    },
+  });
+
+  const appsQuery = useInfiniteQuery<
+    SeekerApplicationsPage,
+    Error,
+    InfiniteData<SeekerApplicationsPage, string | undefined>,
+    ReturnType<typeof queryKeys.seekerApplications>,
+    string | undefined
+  >({
+    queryKey: appsQueryKey,
+    initialPageParam: undefined,
+    enabled: Boolean(
+      token && userId && activeTab === "applications" && !isResolvingNotificationTarget,
+    ),
+    staleTime: CACHE_TIERS.feed.staleTime,
+    gcTime: CACHE_TIERS.feed.gcTime,
+    queryFn: async ({ pageParam, signal }) => {
+      const page = await fetchSeekerApplicationsPage({
+        filter: selectedAppFilter,
+        cursor: pageParam,
+        limit: SEEKER_APPLICATIONS_PAGE_SIZE,
+        includeCounts: !pageParam,
+        signal,
+      });
+      if (page.counts) {
+        queryClient.setQueryData(appCountsQueryKey, page.counts);
+      }
+      return page;
+    },
+    getNextPageParam: (lastPage) =>
+      lastPage.hasMore && lastPage.nextCursor ? lastPage.nextCursor : undefined,
+  });
+
+  const serverCounts = appCountsQuery.data ?? appsQuery.data?.pages?.[0]?.counts;
+  const prioritizedNotificationTarget = useMemo(() => {
+    if (!notificationApplicationId || !resolvedNotificationTarget) return null;
+    return doesApplicationMatchFilter(resolvedNotificationTarget, selectedAppFilter)
+      ? resolvedNotificationTarget
+      : null;
+  }, [notificationApplicationId, resolvedNotificationTarget, selectedAppFilter]);
+
+  const applications = useMemo(
+    () => mergeUniqueApplicationPages(appsQuery.data?.pages, prioritizedNotificationTarget),
+    [appsQuery.data?.pages, prioritizedNotificationTarget],
+  );
+  const appsLoading =
+    Boolean(token && userId) &&
+    (isResolvingNotificationTarget || shouldShowSkeleton(appsQuery.isPending, appsQuery.data));
   const appsError = appsQuery.isError
     ? appsQuery.error instanceof Error
       ? appsQuery.error.message
       : "Could not load your applications."
     : null;
-  const [selectedAppFilter, setSelectedAppFilter] = useState<string>("all");
-  const enrichedJobTimesRef = useRef(new Set<string>());
-  useEffect(() => {
-    let cancelled = false;
-    const missingTimes = applications
-      .filter(
-        (item) =>
-          item.status === "COMPLETED" &&
-          item.jobId &&
-          (!item.startTime || !item.endTime) &&
-          !enrichedJobTimesRef.current.has(item.jobId),
-      )
-      .slice(0, historyLimit);
-    if (missingTimes.length === 0) return;
 
-    for (const item of missingTimes) {
-      if (item.jobId) enrichedJobTimesRef.current.add(item.jobId);
-    }
-
-    void Promise.allSettled(
-      missingTimes.map(async (item) => ({
-        itemId: item.id,
-        job: await api<Job>(`/jobs/${encodeURIComponent(item.jobId!)}`),
-      })),
-    ).then((results) => {
-      if (cancelled) return;
-      const timesByApplication = new Map<string, Pick<Job, "startTime" | "endTime">>();
-      for (const result of results) {
-        if (result.status === "fulfilled" && result.value.job.startTime && result.value.job.endTime) {
-          timesByApplication.set(result.value.itemId, {
-            startTime: result.value.job.startTime,
-            endTime: result.value.job.endTime,
-          });
-        }
-      }
-      if (timesByApplication.size === 0) return;
-      queryClient.setQueryData<ApplicationItem[]>(appsQueryKey, (current) => {
-        if (!current) return current;
-        let changed = false;
-        const updated = current.map((item) => {
-          const times = timesByApplication.get(item.id);
-          if (!times || (item.startTime === times.startTime && item.endTime === times.endTime)) return item;
-          changed = true;
-          return { ...item, ...times };
-        });
-        return changed ? updated : current;
-      });
-    });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [applications, historyLimit, appsQueryKey, queryClient]);
-  const appsFilterLoading = false;
   useEffect(() => {
     if (notificationApplicationId) {
       setActiveTab("applications");
-      setSelectedAppFilter("ACCEPTED");
-    } else if (notificationCompletionId) {
-      setActiveTab("applications");
+      if (appliedNotificationFilterRef.current !== notificationApplicationId) {
+        if (resolvedNotificationTarget) {
+          setSelectedAppFilter(
+            resolveDeepLinkedApplicationFilter([resolvedNotificationTarget], notificationApplicationId),
+          );
+          appliedNotificationFilterRef.current = notificationApplicationId;
+        } else if (!isResolvingNotificationTarget && !appsTargetQuery.isFetching) {
+          setSelectedAppFilter("ACCEPTED");
+          appliedNotificationFilterRef.current = notificationApplicationId;
+        }
+      }
+    } else {
+      appliedNotificationFilterRef.current = null;
+      if (notificationCompletionId) {
+        setActiveTab("applications");
+      }
     }
-  }, [notificationApplicationId, notificationCompletionId]);
+  }, [
+    notificationApplicationId,
+    notificationCompletionId,
+    resolvedNotificationTarget,
+    isResolvingNotificationTarget,
+    appsTargetQuery.isFetching,
+  ]);
+
+  const handleLoadMoreApplications = useCallback(() => {
+    if (!appsQuery.hasNextPage || appsQuery.isFetchingNextPage || loadMorePendingRef.current) {
+      return;
+    }
+    loadMorePendingRef.current = true;
+    void appsQuery.fetchNextPage().finally(() => {
+      loadMorePendingRef.current = false;
+    });
+  }, [appsQuery]);
   const [cancelConfirmApp, setCancelConfirmApp] = useState<ApplicationItem | null>(null);
   const [cancellingApp, setCancellingApp] = useState<ApplicationItem | null>(null);
   const [deletingApp, setDeletingApp] = useState<ApplicationItem | null>(null);
@@ -963,7 +1067,7 @@ export default function FindWork() {
 
   const completionActivityQuery = useQuery({
     queryKey: queryKeys.seekerCompletionActivity(scopeId),
-    queryFn: () => api<{ interactions: CompletionInteraction[] }>("/activity"),
+    queryFn: ({ signal }) => api<{ interactions: CompletionInteraction[] }>("/activity", undefined, "GET", undefined, { signal }),
     enabled: !!session?.token && !!userId,
     staleTime: CACHE_TIERS.feed.staleTime,
     gcTime: CACHE_TIERS.feed.gcTime,
@@ -992,6 +1096,9 @@ export default function FindWork() {
     const targetId = notificationCompletionId;
     const interactions = completionActivityQuery.data?.interactions;
     if (
+      !session?.token ||
+      !userId ||
+      !isScreenFocused ||
       !targetId ||
       !interactions ||
       completionActivityQuery.isFetching ||
@@ -1002,13 +1109,20 @@ export default function FindWork() {
       openedCompletionNotificationId.current = targetId;
       setCompletionPrompt(target);
     }
-  }, [notificationCompletionId, completionActivityQuery.data?.interactions, completionActivityQuery.isFetching]);
+  }, [session?.token, userId, isScreenFocused, notificationCompletionId, completionActivityQuery.data?.interactions, completionActivityQuery.isFetching]);
 
   useEffect(() => {
-    if (notificationCompletionId || completionPrompt || completionActivityQuery.isFetching) return;
+    if (
+      !session?.token ||
+      !userId ||
+      !isScreenFocused ||
+      notificationCompletionId ||
+      completionPrompt ||
+      completionActivityQuery.isFetching
+    ) return;
     const next = pendingCompletionPrompts.find((item) => !dismissedCompletionIds.current.has(item.id));
     if (next) setCompletionPrompt(next);
-  }, [notificationCompletionId, completionPrompt, pendingCompletionPrompts, completionActivityQuery.isFetching]);
+  }, [session?.token, userId, isScreenFocused, notificationCompletionId, completionPrompt, pendingCompletionPrompts, completionActivityQuery.isFetching]);
 
   const dismissCompletionPrompt = useCallback(() => {
     if (completionPrompt) dismissedCompletionIds.current.add(completionPrompt.id);
@@ -1026,8 +1140,6 @@ export default function FindWork() {
         dismissedCompletionIds.current.add(interaction.id);
         await Promise.allSettled([
           completionActivityQuery.refetch(),
-          queryClient.invalidateQueries({ queryKey: ["applications"] }),
-          queryClient.invalidateQueries({ queryKey: ["my-applications"] }),
           invalidateJobLifecycleQueries(queryClient),
         ]);
         return result;
@@ -1039,11 +1151,23 @@ export default function FindWork() {
   );
 
   useEffect(() => {
-    // Clear ephemeral prompt state immediately on account switch
-    enrichedJobTimesRef.current.clear();
+    // Clear ephemeral prompt, timers, and retry state immediately on account switch or logout
+    appsMutationEpochRef.current += 1;
+    clearPendingCancelTimers();
+    if (toastTimer.current) {
+      clearTimeout(toastTimer.current);
+      toastTimer.current = null;
+    }
+    attemptedHistoryJobIdsRef.current.clear();
+    appliedNotificationFilterRef.current = null;
+    loadMorePendingRef.current = false;
+    completionActionLockRef.current.clear();
     dismissedCompletionIds.current.clear();
+    openedCompletionNotificationId.current = null;
+    setCancelConfirmApp(null);
+    setCancellingApp(null);
     setCompletionPrompt(null);
-  }, [userId]);
+  }, [scopeId, session?.token, userId, clearPendingCancelTimers]);
 
 
   const [isDeleting, setIsDeleting] = useState(false);
@@ -1053,9 +1177,17 @@ export default function FindWork() {
   const toastOffset = useRef(new Animated.Value(-10)).current;
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  useEffect(() => () => {
-    if (toastTimer.current) clearTimeout(toastTimer.current);
-  }, []);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      clearPendingCancelTimers();
+      if (toastTimer.current) {
+        clearTimeout(toastTimer.current);
+        toastTimer.current = null;
+      }
+    };
+  }, [clearPendingCancelTimers]);
 
   const showToast = (message: string) => {
     if (toastTimer.current) clearTimeout(toastTimer.current);
@@ -1094,7 +1226,7 @@ export default function FindWork() {
           useNativeDriver: true,
         }),
       ]).start(({ finished: hidden }) => {
-        if (hidden) {
+        if (hidden && isMountedRef.current) {
           setToastVisible(false);
           setToastMessage(null);
         }
@@ -1142,12 +1274,21 @@ export default function FindWork() {
   }, [completionActivityQuery, jobsQuery, location, notificationsQuery, setLocationSheetVisible]);
 
   const fetchApplications = useCallback(async () => {
-    await appsQuery.refetch();
-  }, [appsQuery]);
+    appsMutationEpochRef.current += 1;
+    clearPendingCancelTimers();
+    attemptedHistoryJobIdsRef.current.clear();
+    loadMorePendingRef.current = false;
+    await Promise.all([
+      appsQuery.refetch(),
+      notificationApplicationId ? appsTargetQuery.refetch() : Promise.resolve(),
+    ]);
+  }, [appsQuery, appsTargetQuery, notificationApplicationId, clearPendingCancelTimers]);
 
   // Background SWR sync when returning to this screen (only if stale)
   useFocusEffect(
     useCallback(() => {
+      isScreenFocusedRef.current = true;
+      setIsScreenFocused(true);
       const refetches: Promise<unknown>[] = [];
       if (token && userId) {
         refetches.push(queryClient.refetchQueries({ queryKey: notificationsQueryKey, stale: true }));
@@ -1165,6 +1306,14 @@ export default function FindWork() {
         refetches.push(queryClient.refetchQueries({ queryKey: jobsQueryKey, stale: true }));
       }
       if (refetches.length > 0) void Promise.allSettled(refetches);
+      return () => {
+        isScreenFocusedRef.current = false;
+        setIsScreenFocused(false);
+        if (cancelTransitionTimerRef.current !== null) {
+          clearTimeout(cancelTransitionTimerRef.current);
+          cancelTransitionTimerRef.current = null;
+        }
+      };
     }, [
       activeTab,
       appsQueryKey,
@@ -1243,119 +1392,148 @@ export default function FindWork() {
     );
   };
 
-  // 1-Click apply handler with instant optimistic feedback
+  // Unified job apply handler with cross-screen deduplication & cache sync
   const handleApplyJob = async (job: Job) => {
-    if (job.myApplication || applyingJobIds.current.has(job.id)) return;
-    applyingJobIds.current.add(job.id);
-    const expectedScope = scopeId;
+    appsMutationEpochRef.current += 1;
+    clearPendingCancelTimers();
     const expectedUserId = userId ?? null;
-    const originalApplication = job.myApplication;
-    await queryClient.cancelQueries({ queryKey: ["jobs-nearby", expectedScope] });
-    patchNearbyJobCache(job.id, (j) => ({
-      ...j,
-      myApplication: { id: `optimistic-${job.id}`, status: "PENDING" },
-    }));
     try {
-      const created = await api<{ id?: string; status?: string; application?: { id: string; status: string } }>(
-        `/jobs/${job.id}/apply`,
-        {},
+      const singleAssignmentKey =
+        job.assignments && job.assignments.length === 1
+          ? job.assignments[0]!.assignmentKey
+          : undefined;
+      const result = await submitJobApplication({
+        queryClient,
+        scopeId,
+        expectedUserId,
+        getCurrentScopeId: () => activeScopeIdRef.current,
+        getCurrentUserId: () => useLocation.getState().activeUserId,
+        jobId: job.id,
+        ownerId: job.ownerId,
+        jobSnapshot: job,
+        input: {
+          assignmentIds: singleAssignmentKey ? [singleAssignmentKey] : undefined,
+          acknowledgedDemoTerms: Boolean(job.v2?.demo?.offered),
+        },
+      });
+      if (!isMountedRef.current || activeScopeIdRef.current !== scopeId || useLocation.getState().activeUserId !== expectedUserId) {
+        return;
+      }
+      showToast(
+        result.recoveredFromTimeout
+          ? "Application confirmed on server"
+          : "Application sent successfully",
       );
-      if (useLocation.getState().activeUserId !== expectedUserId) return;
-      const serverApp = created?.application ?? (created?.id ? { id: created.id, status: created.status || "PENDING" } : null);
-      if (serverApp) {
-        patchNearbyJobCache(job.id, (j) => ({ ...j, myApplication: serverApp }));
-      }
-      void invalidateJobLifecycleQueries(queryClient);
-      showToast("Application sent successfully");
     } catch (err: any) {
-      // Revert only if still on the same account and optimistic marker is intact
-      if (useLocation.getState().activeUserId === expectedUserId) {
-        patchNearbyJobCache(job.id, (j) =>
-          j.myApplication?.id === `optimistic-${job.id}`
-            ? { ...j, myApplication: originalApplication }
-            : j,
-        );
-      }
       throw new Error(err?.message || "Failed to submit application.");
-    } finally {
-      applyingJobIds.current.delete(job.id);
     }
   };
 
   // Delete cancelled application handler (available AFTER cancel only)
   const handleConfirmDelete = async () => {
     if (!deletingApp || isDeleting) return;
+    const expectedScopeId = scopeId;
+    const targetId = deletingApp.id;
+    const deletedStatus = deletingApp.status;
     try {
       setIsDeleting(true);
-      await api(`/applications/${deletingApp.id}/action`, { action: "delete" });
-      const targetId = deletingApp.id;
-      queryClient.setQueryData<ApplicationItem[]>(appsQueryKey, (prev) =>
-        (prev ?? []).filter((a) => a.id !== targetId),
+      await api(`/applications/${targetId}/action`, { action: "delete" });
+      if (!isMountedRef.current || activeScopeIdRef.current !== expectedScopeId) return;
+      appsMutationEpochRef.current += 1;
+      clearPendingCancelTimers();
+      queryClient.setQueriesData<InfiniteData<SeekerApplicationsPage, unknown>>(
+        { queryKey: ["seeker-applications", expectedScopeId] },
+        (prev) => removeApplicationFromPages(prev, targetId),
       );
+      queryClient.setQueryData<SeekerApplicationCounts>(appCountsQueryKey, (prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          ...(deletedStatus === "COMPLETED" ? { COMPLETED: Math.max(0, prev.COMPLETED - 1) } : {}),
+          ...(doesApplicationMatchFilter({ status: deletedStatus }, "CANCELLED")
+            ? { CANCELLED: Math.max(0, prev.CANCELLED - 1) }
+            : {}),
+        };
+      });
       void invalidateJobLifecycleQueries(queryClient);
       setDeletingApp(null);
       showToast("Removed from your history");
     } catch (err: any) {
+      if (!isMountedRef.current || activeScopeIdRef.current !== expectedScopeId) return;
       Alert.alert("Delete Failed", err?.message || "Could not delete application.");
     } finally {
-      setIsDeleting(false);
+      if (isMountedRef.current) setIsDeleting(false);
     }
   };
 
   // Seeker cancel application handler
   const handleCancelApplicationConfirm = async (reason: string) => {
     if (!cancellingApp) return;
+    const expectedScopeId = scopeId;
+    const expectedUserId = userId ?? null;
+    const targetId = cancellingApp.id;
+    const targetJobId = cancellingApp.jobId;
+    const previousStatus = cancellingApp.status;
     try {
-      const targetId = cancellingApp.id;
-      const targetJobId = cancellingApp.jobId;
-      await api(`/applications/${targetId}/action`, {
-        action: "cancel",
+      await cancelJobApplication({
+        queryClient,
+        scopeId: expectedScopeId,
+        expectedUserId,
+        getCurrentScopeId: () => activeScopeIdRef.current,
+        getCurrentUserId: () => useLocation.getState().activeUserId,
+        interactionId: targetId,
+        jobId: targetJobId,
+        previousStatus,
         reason,
       });
-      queryClient.setQueryData<ApplicationItem[]>(appsQueryKey, (prev) =>
-        (prev ?? []).map((a) =>
-          a.id === targetId
-            ? { ...a, status: "CANCELLED_BY_SEEKER", cancellationReason: reason }
-            : a,
-        ),
-      );
-      if (targetJobId) {
-        patchNearbyJobCache(targetJobId, (job) =>
-          job.myApplication?.id === targetId
-            ? { ...job, myApplication: { id: targetId, status: "CANCELLED_BY_SEEKER" } }
-            : job,
-        );
-      }
-      void invalidateJobLifecycleQueries(queryClient);
+      if (!isMountedRef.current || activeScopeIdRef.current !== expectedScopeId) return;
       showToast("Application cancelled");
-      // Auto-remove from the list after 7 seconds so seeker history stays clean
-      setTimeout(() => {
-        queryClient.setQueryData<ApplicationItem[]>(appsQueryKey, (prev) =>
-          (prev ?? []).filter((a) => a.id !== targetId),
+      // Auto-remove only if still cancelled under same epoch, account, and active screen
+      const scheduledEpoch = appsMutationEpochRef.current;
+      const existingTimer = cancelRemovalTimersRef.current.get(targetId);
+      if (existingTimer) clearTimeout(existingTimer);
+      const timerId = setTimeout(() => {
+        cancelRemovalTimersRef.current.delete(targetId);
+        if (!isMountedRef.current || activeScopeIdRef.current !== expectedScopeId) return;
+        queryClient.setQueriesData<InfiniteData<SeekerApplicationsPage, unknown>>(
+          { queryKey: ["seeker-applications", expectedScopeId] },
+          (prev) =>
+            removeCancelledApplicationIfSafe({
+              current: prev,
+              targetId,
+              expectedEpoch: scheduledEpoch,
+              getCurrentEpoch: () => appsMutationEpochRef.current,
+              expectedScopeId,
+              getCurrentScopeId: () => activeScopeIdRef.current,
+            }),
         );
       }, 7000);
+      cancelRemovalTimersRef.current.set(targetId, timerId);
     } catch (err: any) {
+      if (!isMountedRef.current || activeScopeIdRef.current !== expectedScopeId) return;
       throw new Error(err?.message || "Could not cancel application.");
     }
   };
 
   const submitCompletionConfirmation = async (item: ApplicationItem) => {
-    if (confirmingCompletionId) return;
+    if (completionActionLockRef.current.has(item.id) || confirmingCompletionId) return;
+    completionActionLockRef.current.add(item.id);
+    const expectedScopeId = scopeId;
     setConfirmingCompletionId(item.id);
     try {
       const result = await api<{ id: string; status: string }>(
         `/applications/${encodeURIComponent(item.id)}/action`,
         { action: "confirm" },
       );
-      await fetchApplications();
-      void queryClient.invalidateQueries({ queryKey: ["activity"] });
-      void queryClient.invalidateQueries({ queryKey: ["job", item.jobId] });
+      if (!isMountedRef.current || activeScopeIdRef.current !== expectedScopeId) return;
+      await invalidateJobLifecycleQueries(queryClient);
       showToast(
         result.status === "COMPLETED"
           ? "Job completed. You can now rate your provider."
           : "You marked the work complete. Waiting for the provider to confirm.",
       );
     } catch (err: any) {
+      if (!isMountedRef.current || activeScopeIdRef.current !== expectedScopeId) return;
       const stateConflict = err?.code === "INVALID_TRANSITION" || err?.code === "STATE_CHANGED";
       await fetchApplications();
       Alert.alert(
@@ -1365,26 +1543,31 @@ export default function FindWork() {
           : err?.message || "Your job was not marked complete. Refresh and try again.",
       );
     } finally {
-      setConfirmingCompletionId(null);
+      completionActionLockRef.current.delete(item.id);
+      if (isMountedRef.current) setConfirmingCompletionId(null);
     }
   };
 
   const rejectProviderCompletion = async (item: ApplicationItem) => {
-    if (confirmingCompletionId) return;
+    if (completionActionLockRef.current.has(item.id) || confirmingCompletionId) return;
+    completionActionLockRef.current.add(item.id);
+    const expectedScopeId = scopeId;
     setConfirmingCompletionId(item.id);
     try {
       await api(`/applications/${encodeURIComponent(item.id)}/action`, {
         action: "reject_completion",
         reason: "Work is not complete yet.",
       });
-      await fetchApplications();
-      void queryClient.invalidateQueries({ queryKey: ["activity"] });
+      if (!isMountedRef.current || activeScopeIdRef.current !== expectedScopeId) return;
+      await invalidateJobLifecycleQueries(queryClient);
       Alert.alert("Completion sent back", "The provider has been notified. You can review the job again when the work is finished.");
     } catch (err: any) {
+      if (!isMountedRef.current || activeScopeIdRef.current !== expectedScopeId) return;
       await fetchApplications();
       Alert.alert("Couldn’t update completion", err?.message || "Please refresh and try again.");
     } finally {
-      setConfirmingCompletionId(null);
+      completionActionLockRef.current.delete(item.id);
+      if (isMountedRef.current) setConfirmingCompletionId(null);
     }
   };
 
@@ -1408,68 +1591,83 @@ export default function FindWork() {
       : [{ kind: "empty" as const, id: "empty-state" as const }]),
   ];
   const getStatusCount = useCallback(
-    (statusId: string) => {
-      if (statusId === "all") {
-        // "All" reflects only active applications; completed jobs show ONLY in History
-        return applications.filter(
-          (a) => a.status === "PENDING" || a.status === "ACCEPTED" || a.status === "IN_PROGRESS"
-        ).length;
+    (statusId: AppStatusFilterId) => {
+      if (serverCounts && typeof serverCounts[statusId] === "number") {
+        return serverCounts[statusId];
       }
-      if (statusId === "ACCEPTED") {
-        return applications.filter((a) => a.status === "ACCEPTED" || a.status === "IN_PROGRESS").length;
-      }
-      if (statusId === "CANCELLED") {
-        return applications.filter(
-          (a) =>
-            a.status === "CANCELLED" ||
-            a.status === "CANCELLED_BY_SEEKER" ||
-            a.status === "CANCELLED_BY_PROVIDER" ||
-            a.status === "WITHDRAWN"
-        ).length;
-      }
-      return applications.filter((a) => a.status === statusId).length;
+      return applications.filter((a) => doesApplicationMatchFilter(a, statusId)).length;
     },
-    [applications]
+    [applications, serverCounts],
   );
 
-  const filteredApplications = useMemo(() => {
-    let list = applications.filter((app) => {
-      if (selectedAppFilter === "all") {
-        // Completed jobs show ONLY in History, not in All
-        return app.status === "PENDING" || app.status === "ACCEPTED" || app.status === "IN_PROGRESS";
-      }
-      if (selectedAppFilter === "ACCEPTED") {
-        return app.status === "ACCEPTED" || app.status === "IN_PROGRESS";
-      }
-      if (selectedAppFilter === "CANCELLED") {
-        return (
-          app.status === "CANCELLED" ||
-          app.status === "CANCELLED_BY_SEEKER" ||
-          app.status === "CANCELLED_BY_PROVIDER" ||
-          app.status === "WITHDRAWN" ||
-          app.status === "REJECTED"
-        );
-      }
-      return app.status === selectedAppFilter;
-    });
-    if (selectedAppFilter === "COMPLETED") {
-      list = [...list].sort(
-        (a, b) => (b.completedAt || b.createdAt || 0) - (a.completedAt || a.createdAt || 0)
-      );
-    }
-    return list;
-  }, [applications, selectedAppFilter]);
+  const displayedApplications = applications;
+  const filteredApplications = displayedApplications;
+  const totalForSelectedFilter = getTotalForFilter(
+    appsQuery.data?.pages,
+    serverCounts,
+    selectedAppFilter,
+    displayedApplications.length,
+  );
 
-  const displayedApplications = useMemo(() => {
-    let list = filteredApplications;
-    if (notificationApplicationId) {
-      list = [...list].sort((a, b) =>
-        a.id === notificationApplicationId ? -1 : b.id === notificationApplicationId ? 1 : 0,
+  useEffect(() => {
+    if (activeTab !== "applications" || selectedAppFilter !== "COMPLETED" || displayedApplications.length === 0) {
+      return;
+    }
+
+    const expectedScopeId = scopeId;
+    const cachedJobsById = new Map<string, Pick<Job, "startTime" | "endTime">>();
+    for (const j of jobs) {
+      if (j.id && (j.startTime || j.endTime)) {
+        cachedJobsById.set(j.id, j);
+      }
+    }
+    for (const item of displayedApplications) {
+      if (!item.jobId || cachedJobsById.has(item.jobId)) continue;
+      const detail = queryClient.getQueryData<Job>(queryKeys.jobDetail(item.jobId, expectedScopeId));
+      if (detail && (detail.startTime || detail.endTime)) {
+        cachedJobsById.set(item.jobId, detail);
+      }
+    }
+
+    const { fromCacheByJobId, fetchJobIds } = collectVisibleHistoryTimeGaps({
+      activeTab,
+      selectedAppFilter,
+      displayedApplications,
+      cachedJobsById,
+      attemptedJobIds: attemptedHistoryJobIdsRef.current,
+    });
+
+    if (fromCacheByJobId.size > 0) {
+      queryClient.setQueriesData<InfiniteData<SeekerApplicationsPage, unknown>>(
+        { queryKey: ["seeker-applications", expectedScopeId] },
+        (current) => applyJobTimesToApplicationPages(current, fromCacheByJobId),
       );
     }
-    if (selectedAppFilter === "COMPLETED") return list.slice(0, historyLimit);
-    return list;
-  }, [filteredApplications, selectedAppFilter, historyLimit, notificationApplicationId]);
+
+    if (fetchJobIds.length === 0) return;
+
+    const controller = new AbortController();
+    void enrichMissingHistoryJobTimes({
+      fetchJobIds,
+      signal: controller.signal,
+      attemptedJobIds: attemptedHistoryJobIdsRef.current,
+      isStillValid: () => activeScopeIdRef.current === expectedScopeId,
+      fetchJob: (jobId, signal) =>
+        api<Job>(`/jobs/${encodeURIComponent(jobId)}`, undefined, "GET", undefined, { signal }),
+    }).then((fetchedTimes) => {
+      if (fetchedTimes.size === 0 || controller.signal.aborted || activeScopeIdRef.current !== expectedScopeId) {
+        return;
+      }
+      queryClient.setQueriesData<InfiniteData<SeekerApplicationsPage, unknown>>(
+        { queryKey: ["seeker-applications", expectedScopeId] },
+        (current) => applyJobTimesToApplicationPages(current, fetchedTimes),
+      );
+    });
+
+    return () => {
+      controller.abort();
+    };
+  }, [activeTab, selectedAppFilter, displayedApplications, jobs, scopeId, appsQueryKey, queryClient]);
 
   const handleCallEmployer = async (phoneNumber?: string | null) => {
     if (!phoneNumber) {
@@ -1529,6 +1727,36 @@ export default function FindWork() {
     <View style={[styles.topBar, { paddingTop: 6 }]}>
       {brandNavigation}
       <WorkSearchBar query={searchQuery} setQuery={setSearchQuery} />
+      <View style={{ flexDirection: "row", gap: 8, paddingHorizontal: 16, paddingBottom: 8 }}>
+        <Pressable
+          onPress={() => setDiscoveryMode("jobs")}
+          style={{
+            flex: 1,
+            paddingVertical: 7,
+            borderRadius: 10,
+            alignItems: "center",
+            backgroundColor: discoveryMode === "jobs" ? "#075B43" : "#F1F5F9",
+          }}
+        >
+          <Text style={{ fontSize: 13, fontWeight: "700", color: discoveryMode === "jobs" ? "#FFFFFF" : "#334155" }}>
+            Jobs
+          </Text>
+        </Pressable>
+        <Pressable
+          onPress={() => setDiscoveryMode("organizations")}
+          style={{
+            flex: 1,
+            paddingVertical: 7,
+            borderRadius: 10,
+            alignItems: "center",
+            backgroundColor: discoveryMode === "organizations" ? "#075B43" : "#F1F5F9",
+          }}
+        >
+          <Text style={{ fontSize: 13, fontWeight: "700", color: discoveryMode === "organizations" ? "#FFFFFF" : "#334155" }}>
+            Organizations
+          </Text>
+        </Pressable>
+      </View>
     </View>
   );
 
@@ -1556,13 +1784,21 @@ export default function FindWork() {
       style={[styles.screen, activeTab === "jobs" && styles.jobsScreenSafeArea]}
       edges={activeTab === "jobs" ? ["top", "left", "right"] : ["left", "right"]}
     >
-      <StatusBar style="light" backgroundColor="#103F34" translucent={false} />
       {/* Main Tab Content */}
       <PageTransition skipAnimation={skipMountAnimation} style={{ flex: 1 }}>
       {activeTab !== "jobs" ? <View style={[styles.topBar, { paddingTop: insets.top + 6 }]}>{brandNavigation}</View> : null}
       {activeTab === "jobs" ? (
         <View style={styles.mainContent}>
           <View style={styles.content}>
+            {discoveryMode === "organizations" ? (
+              <View style={{ flex: 1 }}>
+                {jobTopHeader}
+                <OrganizationDiscoveryView
+                  searchQuery={searchQuery}
+                  onSwitchToJobs={() => setDiscoveryMode("jobs")}
+                />
+              </View>
+            ) : (
             <FlatList
               ref={feedListRef}
               style={styles.jobsList}
@@ -1665,6 +1901,7 @@ export default function FindWork() {
                 ) : null
               }
             />
+            )}
           </View>
         </View>
       ) : activeTab === "applications" ? (
@@ -1732,24 +1969,52 @@ export default function FindWork() {
                 keyExtractor={(item) => item.id}
                 ListHeaderComponent={appsError ? <View style={styles.errorBanner}><Ionicons name="cloud-offline-outline" size={17} color="#A64B35" /><Text style={styles.errorBannerText}>Couldn’t refresh applications. Showing the last results.</Text><Pressable onPress={() => void fetchApplications()}><Text style={styles.errorBannerAction}>Retry</Text></Pressable></View> : null}
                 ListFooterComponent={
-                  selectedAppFilter === "COMPLETED" && filteredApplications.length > historyLimit ? (
+                  appsQuery.isFetchNextPageError ? (
                     <View style={styles.loadMoreContainer}>
                       <Text style={styles.historyCounterText}>
-                        Showing {Math.min(historyLimit, filteredApplications.length)} of {filteredApplications.length} completed records
+                        Couldn’t load more {selectedAppFilter === "COMPLETED" ? "history" : "applications"}.
                       </Text>
                       <Pressable
                         style={styles.loadMoreBtn}
-                        onPress={() => setHistoryLimit((prev) => prev + 15)}
+                        onPress={handleLoadMoreApplications}
                         accessibilityRole="button"
                       >
-                        <Ionicons name="time-outline" size={15} color="#087653" />
-                        <Text style={styles.loadMoreBtnText}>Load more history</Text>
+                        <Ionicons name="refresh-outline" size={15} color="#087653" />
+                        <Text style={styles.loadMoreBtnText}>Retry</Text>
                       </Pressable>
                     </View>
-                  ) : selectedAppFilter === "COMPLETED" && filteredApplications.length > 0 ? (
+                  ) : appsQuery.hasNextPage ? (
                     <View style={styles.loadMoreContainer}>
                       <Text style={styles.historyCounterText}>
-                        Showing all {filteredApplications.length} completed records
+                        Showing {displayedApplications.length} of {totalForSelectedFilter}{" "}
+                        {selectedAppFilter === "COMPLETED" ? "completed records" : "applications"}
+                      </Text>
+                      <Pressable
+                        style={styles.loadMoreBtn}
+                        disabled={appsQuery.isFetchingNextPage}
+                        onPress={handleLoadMoreApplications}
+                        accessibilityRole="button"
+                        accessibilityState={{ busy: appsQuery.isFetchingNextPage, disabled: appsQuery.isFetchingNextPage }}
+                      >
+                        {appsQuery.isFetchingNextPage ? (
+                          <ActivityIndicator size="small" color="#087653" />
+                        ) : (
+                          <Ionicons name="time-outline" size={15} color="#087653" />
+                        )}
+                        <Text style={styles.loadMoreBtnText}>
+                          {appsQuery.isFetchingNextPage
+                            ? "Loading more..."
+                            : selectedAppFilter === "COMPLETED"
+                              ? "Load more history"
+                              : "Load more applications"}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  ) : (selectedAppFilter === "COMPLETED" || (appsQuery.data?.pages.length ?? 0) > 1) && displayedApplications.length > 0 ? (
+                    <View style={styles.loadMoreContainer}>
+                      <Text style={styles.historyCounterText}>
+                        Showing all {totalForSelectedFilter}{" "}
+                        {selectedAppFilter === "COMPLETED" ? "completed records" : "applications"}
                       </Text>
                     </View>
                   ) : null
@@ -1782,17 +2047,17 @@ export default function FindWork() {
                     item.status === "CANCELLED";
                   const isWithdrawn = item.status === "WITHDRAWN";
 
-                  // Extract date & time matching JobCard format
+                  const matchedJob = item.jobId ? jobs.find((j) => j.id === item.jobId) : undefined;
+                  // Extract date & time consistently via shared schedule formatter (never manufactures 09:00-17:00)
                   let dateDisplay = "Flexible";
-                  let timeDisplay = "Anytime";
-                  let historyTimeDisplay = "Anytime";
-                  const startTimeDisplay = formatClockTime(item.startTime);
-                  const endTimeDisplay = formatClockTime(item.endTime);
-                  if (startTimeDisplay && endTimeDisplay) {
-                    historyTimeDisplay = `${startTimeDisplay} – ${endTimeDisplay}`;
-                  } else if (startTimeDisplay) {
-                    historyTimeDisplay = startTimeDisplay;
-                  }
+                  const timeDisplay = formatJobScheduleTime({
+                    startTime: item.startTime ?? matchedJob?.startTime,
+                    endTime: item.endTime ?? matchedJob?.endTime,
+                    hours: item.hours ?? matchedJob?.hours,
+                    timingMode: matchedJob?.v2?.schedule?.timingMode,
+                    timeSlots: matchedJob?.v2?.schedule?.timeSlots,
+                  }).label;
+                  const historyTimeDisplay = timeDisplay;
                   if (item.startsAt && Number.isFinite(item.startsAt)) {
                     const d = new Date(item.startsAt * 1000);
                     if (!Number.isNaN(d.getTime())) {
@@ -1801,13 +2066,6 @@ export default function FindWork() {
                         day: "numeric",
                         month: "short",
                       });
-                      timeDisplay = d
-                        .toLocaleTimeString("en-IN", {
-                          hour: "numeric",
-                          minute: "2-digit",
-                          hour12: true,
-                        })
-                        .replace(/\b(am|pm)$/i, (p) => p.toUpperCase());
                     }
                   }
 
@@ -1849,7 +2107,6 @@ export default function FindWork() {
                                   ? "Withdrawn"
                                   : "Cancelled";
 
-                  const matchedJob = item.jobId ? jobs.find((j) => j.id === item.jobId) : undefined;
                   const jobForCard: Job = {
                     id: item.jobId || item.id,
                     ownerId: item.ownerId,
@@ -1867,8 +2124,9 @@ export default function FindWork() {
                         : item.scheduledAt && Number.isFinite(item.scheduledAt)
                           ? item.scheduledAt
                           : item.createdAt || Math.floor(Date.now() / 1000),
-                    startTime: item.startTime || matchedJob?.startTime,
-                    endTime: item.endTime || matchedJob?.endTime,
+                    hours: item.hours ?? matchedJob?.hours,
+                    startTime: item.startTime !== undefined ? (item.startTime ?? undefined) : matchedJob?.startTime,
+                    endTime: item.endTime !== undefined ? (item.endTime ?? undefined) : matchedJob?.endTime,
                     workers: matchedJob?.workers ?? 1,
                     acceptedCount: matchedJob?.acceptedCount,
                     remainingWorkers: matchedJob?.remainingWorkers,
@@ -1881,6 +2139,9 @@ export default function FindWork() {
                     v2: matchedJob?.v2,
                     myApplication: { id: item.id, status: item.status },
                   };
+                  const notificationBanner = openedFromNotification
+                    ? getNotificationHighlightBanner(item.status)
+                    : null;
 
                   return (
                     <JobCard
@@ -1888,10 +2149,10 @@ export default function FindWork() {
                       onViewDetails={(target) => router.push(`/jobs/${target.id}`)}
                       highlighted={openedFromNotification}
                       banner={
-                        openedFromNotification ? (
+                        notificationBanner ? (
                           <View style={styles.notificationTargetBadge}>
-                            <Ionicons name="checkmark-circle" size={14} color="#087653" />
-                            <Text style={styles.notificationTargetText}>Accepted application</Text>
+                            <Ionicons name={notificationBanner.icon} size={14} color="#087653" />
+                            <Text style={styles.notificationTargetText}>{notificationBanner.label}</Text>
                           </View>
                         ) : undefined
                       }
@@ -2241,8 +2502,23 @@ export default function FindWork() {
                   style={styles.cancelConfirmContinue}
                   onPress={() => {
                     const item = cancelConfirmApp;
+                    const expectedScope = activeScopeIdRef.current;
                     setCancelConfirmApp(null);
-                    if (item) setTimeout(() => setCancellingApp(item), 220);
+                    if (cancelTransitionTimerRef.current !== null) {
+                      clearTimeout(cancelTransitionTimerRef.current);
+                    }
+                    if (item) {
+                      cancelTransitionTimerRef.current = setTimeout(() => {
+                        cancelTransitionTimerRef.current = null;
+                        if (
+                          isMountedRef.current &&
+                          isScreenFocusedRef.current &&
+                          activeScopeIdRef.current === expectedScope
+                        ) {
+                          setCancellingApp(item);
+                        }
+                      }, 220);
+                    }
                   }}
                   accessibilityRole="button"
                 >
@@ -2368,9 +2644,8 @@ export default function FindWork() {
         onClose={dismissCompletionPrompt}
         onConfirm={handleConfirmCompletion}
         onReviewJob={(interaction) => {
-          if (interaction.jobId) {
-            router.push(`/jobs/${interaction.jobId}`);
-          }
+          const dest = resolveJobReviewDestination(interaction);
+          if (dest) router.push(dest as any);
         }}
       />
     </SafeAreaView>

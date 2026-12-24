@@ -29,9 +29,13 @@ export default function ServiceDetailsScreen() {
     gcTime: CACHE_TIERS.detail.gcTime,
   });
   const service = query.isError ? undefined : query.data;
+  const safeBack = () => {
+    if (router.canGoBack()) router.back();
+    else router.replace("/find-service");
+  };
   if (service)
     return (
-      <ServiceListingDetail key={service.id} service={service} isClientView={service.provider?.id !== user?.id} onClose={() => router.back()} />
+      <ServiceListingDetail key={service.id} service={service} isClientView={service.provider?.id !== user?.id} onClose={safeBack} />
     );
   return (
     <View
@@ -73,7 +77,7 @@ export default function ServiceDetailsScreen() {
           )}
         </>
       )}
-      <Pressable accessibilityRole="button" onPress={() => router.back()}>
+      <Pressable accessibilityRole="button" onPress={safeBack}>
         <Text style={{ color: serviceTheme.green, fontWeight: "700" }}>
           Go back
         </Text>

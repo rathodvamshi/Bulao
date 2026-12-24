@@ -40,14 +40,21 @@ export type UpdateJobResponseV2 = {
   isMaterial: boolean;
 };
 
-export async function publishJobV2(draft: JobDraftV2, submissionKey: string): Promise<PostJobResponseV2> {
+export async function publishJobV2(
+  draft: JobDraftV2,
+  submissionKey: string,
+  tokenOverride?: string | null,
+  organizationId?: string | null,
+): Promise<PostJobResponseV2> {
   return api<PostJobResponseV2>(
     "/jobs",
     {
       ...draft,
       submissionKey,
+      ...(organizationId !== undefined ? { organizationId } : {}),
     },
     "POST",
+    tokenOverride,
   );
 }
 
@@ -61,8 +68,9 @@ export async function fetchJobForEditV2(
 export async function updateJobV2(
   jobId: string,
   draft: JobDraftV2,
+  tokenOverride?: string | null,
 ): Promise<UpdateJobResponseV2> {
-  return api<UpdateJobResponseV2>(`/jobs/${jobId}`, draft, "PUT");
+  return api<UpdateJobResponseV2>(`/jobs/${jobId}`, draft, "PUT", tokenOverride);
 }
 
 export async function repostJobV2(
@@ -82,7 +90,13 @@ export async function closeJobV2(
 export async function applyToJobV2(
   jobId: string,
   input?: ApplyJobV2Input,
-): Promise<{ id: string; assignmentKey?: string | null; demoOffered?: boolean }> {
+): Promise<{
+  id: string;
+  status?: string;
+  jobId?: string;
+  assignmentKey?: string | null;
+  demoOffered?: boolean;
+}> {
   return api(`/jobs/${jobId}/apply`, input ?? {}, "POST");
 }
 

@@ -79,3 +79,6 @@ backend/secrets.json
 *firebase-adminsdk*.json
 google-services-key.json
 mobile/google-services-key.json
+
+# Local archives
+mobile.zip

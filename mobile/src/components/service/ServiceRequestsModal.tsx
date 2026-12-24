@@ -18,15 +18,22 @@ import { api } from "../../api/client";
 import { useAuth } from "../../auth";
 import {
   CACHE_TIERS,
+  queryKeys,
   queryScopeId,
   shouldShowSkeleton,
 } from "../../api/queryConfig";
+import {
+  applyOptimisticServiceRequestCaches,
+  executeServiceRequestAction,
+  fetchServiceRequests,
+  invalidateScopedServiceRequestCaches,
+  rollbackServiceRequestCaches,
+} from "../../api/serviceRequests";
 import type { ServiceRequestItem } from "../../api/types";
 import { CancellationModal } from "../CancellationModal";
 import { AppPressable as Pressable } from "../AppPressable";
 import { ServiceRequestCard } from "./ServiceRequestCard";
 import { ServiceCompletionConfirmationSheet } from "./ServiceCompletionConfirmationSheet";
-import { invalidateServiceQueries } from "../../api/serviceApi";
 
 const green = "#086649";
 const ink = "#182C25";
@@ -49,10 +56,15 @@ export function ServiceRequestsModal({
 }: ServiceRequestsModalProps) {
   const insets = useSafeAreaInsets();
   const { session, user } = useAuth();
-  const scopeId = queryScopeId(user?.id || session?.userId, session?.token);
+  const token = session?.token || null;
+  const userId = user?.id || session?.userId || null;
+  const scopeId = queryScopeId(userId, token);
   const queryClient = useQueryClient();
   const [filter, setFilter] = useState("All");
-  const [actionId, setActionId] = useState<string | null>(null);
+  const [actingIds, setActingIds] = useState<string[]>([]);
+  const actingIdsRef = useRef(new Set<string>());
+  const scopeIdentityRef = useRef({ scopeId, token, userId, serviceId });
+  scopeIdentityRef.current = { scopeId, token, userId, serviceId };
   const [cancellingRequest, setCancellingRequest] = useState<ServiceRequestItem | null>(null);
   const [completionRequest, setCompletionRequest] = useState<ServiceRequestItem | null>(null);
   const scope = useRef(0);
@@ -60,18 +72,21 @@ export function ServiceRequestsModal({
   useEffect(() => {
     scope.current++;
     setFilter("All");
-    setActionId(null);
+    actingIdsRef.current.clear();
+    setActingIds([]);
     setCancellingRequest(null);
     setCompletionRequest(null);
-  }, [visible, serviceId, session?.token]);
+  }, [visible, serviceId, scopeId]);
 
   const requestsQuery = useQuery({
-    queryKey: ["service-requests", serviceId, scopeId],
-    queryFn: () =>
-      api<ServiceRequestItem[]>(
-        `/applications?kind=service&role=provider&serviceId=${encodeURIComponent(serviceId!)}`,
-      ),
-    enabled: visible && !!serviceId && !!session?.token,
+    queryKey: queryKeys.serviceRequestsForListing(scopeId, serviceId || ""),
+    queryFn: ({ signal }) =>
+      fetchServiceRequests({
+        role: "provider",
+        serviceId: serviceId!,
+        signal,
+      }),
+    enabled: visible && !!serviceId && !!token,
     staleTime: CACHE_TIERS.feed.staleTime,
     gcTime: CACHE_TIERS.feed.gcTime,
   });
@@ -116,77 +131,130 @@ export function ServiceRequestsModal({
     });
   }, [requests, filter]);
 
-  // Action Mutation
+  // Action Mutation (scoped cache, per-record optimistic update & rollback, zero raw token keys)
   const actionMutation = useMutation({
     mutationFn: async ({
       id,
       action,
       reason,
+      expectedScopeId,
+      expectedToken,
     }: {
       id: string;
       action: string;
       reason?: string;
+      expectedScopeId: string;
+      expectedToken: string | null;
+      expectedServiceId?: string;
     }) => {
-      setActionId(id);
-      return api(`/applications/${id}/action`, { action, reason });
+      if (actingIdsRef.current.has(id)) return null;
+      actingIdsRef.current.add(id);
+      setActingIds(Array.from(actingIdsRef.current));
+      try {
+        return await executeServiceRequestAction({
+          id,
+          action,
+          reason,
+          token: expectedToken,
+          scopeId: expectedScopeId,
+        });
+      } finally {
+        actingIdsRef.current.delete(id);
+        setActingIds(Array.from(actingIdsRef.current));
+      }
     },
-    onMutate: async ({ id, action, reason }) => {
-      queryClient.setQueryData(
-        ["service-requests", serviceId, session?.token],
-        (old: ServiceRequestItem[] | undefined) => {
-          if (!old) return [];
-          return old.map((item) => {
-            if (item.id !== id) return item;
-            let nextStatus = item.status;
-            if (action === "accept") nextStatus = "ACCEPTED";
-            else if (action === "reject") nextStatus = "REJECTED";
-            else if (action === "cancel") nextStatus = "CANCELLED_BY_PROVIDER";
-            return {
-              ...item,
-              status: nextStatus,
-              ...(reason ? { cancellationReason: reason } : {}),
-            };
-          });
-        },
+    onMutate: async ({ id, action, reason, expectedScopeId, expectedServiceId }) => {
+      const snapshot = applyOptimisticServiceRequestCaches(
+        queryClient,
+        expectedScopeId,
+        { id, action, reason, isProvider: true, serviceId: expectedServiceId },
+      );
+      return {
+        expectedScopeId,
+        expectedServiceId,
+        previousItem: snapshot.previousItem,
+        previousDetail: snapshot.previousDetail,
+        affectedListingKeys: snapshot.affectedListingKeys,
+        mutationSeq: snapshot.mutationSeq,
+      };
+    },
+    onSuccess: (res, variables) => {
+      if (!res) return;
+      if (scopeIdentityRef.current.scopeId !== variables.expectedScopeId) return;
+      void invalidateScopedServiceRequestCaches(
+        queryClient,
+        variables.expectedScopeId,
+        { serviceId: variables.expectedServiceId, connectionId: variables.id },
       );
     },
-    onSuccess: () => {
-      void invalidateServiceQueries(queryClient);
-      void queryClient.invalidateQueries({ queryKey: ["activity"] });
-      void queryClient.invalidateQueries({ queryKey: ["activity-interactions"] });
-      void queryClient.invalidateQueries({ queryKey: ["service-requests", serviceId] });
-    },
-    onError: (err: any) => {
-      void queryClient.invalidateQueries({ queryKey: ["service-requests", serviceId] });
+    onError: (err: any, variables, context) => {
+      if (
+        context &&
+        scopeIdentityRef.current.scopeId === context.expectedScopeId
+      ) {
+        rollbackServiceRequestCaches(
+          queryClient,
+          context.expectedScopeId,
+          context.previousItem,
+          context.affectedListingKeys,
+          {
+            mutationSeq: context.mutationSeq,
+            previousDetail: context.previousDetail,
+            recordId: variables.id,
+          },
+        );
+      } else if (scopeIdentityRef.current.scopeId === variables.expectedScopeId) {
+        void invalidateScopedServiceRequestCaches(
+          queryClient,
+          variables.expectedScopeId,
+          { serviceId: variables.expectedServiceId, connectionId: variables.id },
+        );
+      }
       Alert.alert("Action Failed", err?.message || "Could not update request status.");
-    },
-    onSettled: () => {
-      setActionId(null);
     },
   });
 
   const handleAccept = async (req: ServiceRequestItem) => {
-    if (actionId) return;
-    await actionMutation.mutateAsync({ id: req.id, action: "accept" });
+    if (actingIdsRef.current.has(req.id)) return;
+    await actionMutation.mutateAsync({
+      id: req.id,
+      action: "accept",
+      expectedScopeId: scopeIdentityRef.current.scopeId,
+      expectedToken: scopeIdentityRef.current.token,
+      expectedServiceId: scopeIdentityRef.current.serviceId,
+    });
   };
 
   const handleDecline = async (req: ServiceRequestItem) => {
-    if (actionId) return;
-    await actionMutation.mutateAsync({ id: req.id, action: "reject" });
+    if (actingIdsRef.current.has(req.id)) return;
+    await actionMutation.mutateAsync({
+      id: req.id,
+      action: "reject",
+      expectedScopeId: scopeIdentityRef.current.scopeId,
+      expectedToken: scopeIdentityRef.current.token,
+      expectedServiceId: scopeIdentityRef.current.serviceId,
+    });
   };
 
   const handleCancelConfirm = async (reason: string) => {
-    if (!cancellingRequest) return;
+    if (!cancellingRequest || actingIdsRef.current.has(cancellingRequest.id)) return;
     const req = cancellingRequest;
     setCancellingRequest(null);
-    await actionMutation.mutateAsync({ id: req.id, action: "cancel", reason });
+    await actionMutation.mutateAsync({
+      id: req.id,
+      action: "cancel",
+      reason,
+      expectedScopeId: scopeIdentityRef.current.scopeId,
+      expectedToken: scopeIdentityRef.current.token,
+      expectedServiceId: scopeIdentityRef.current.serviceId,
+    });
   };
 
   const handleDetails = (req: ServiceRequestItem) => {
     onClose();
     router.push({
       pathname: "/requests/[id]",
-      params: { id: req.id },
+      params: { id: req.id, kind: "service" },
     });
   };
 
@@ -327,7 +395,7 @@ export function ServiceRequestsModal({
                 onCompleteWork={(req) => setCompletionRequest(req)}
                 onRateCustomer={(req) => setCompletionRequest(req)}
                 isProvider={true}
-                isActing={actionId === item.id}
+                isActing={actingIds.includes(item.id)}
                 showServiceTitle={false}
               />
             )}
@@ -351,8 +419,9 @@ export function ServiceRequestsModal({
         isProvider={true}
         onClose={() => {
           setCompletionRequest(null);
-          void requestsQuery.refetch();
-          void invalidateServiceQueries(queryClient);
+          void invalidateScopedServiceRequestCaches(queryClient, scopeId, {
+            serviceId,
+          });
         }}
       />
     </Modal>

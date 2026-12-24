@@ -2,7 +2,11 @@ import React, { useEffect, useRef, useState } from "react";
 import { AccessibilityInfo, Animated, BackHandler, Easing, Modal, StyleSheet, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useLocalSearchParams, useRouter } from "expo-router";
+import { useQuery } from "@tanstack/react-query";
 import { SUBCATEGORY_BY_ID, type SubcategoryId } from "@bulao/domain";
+import { useAuth } from "../../src/auth";
+import { organizationApi } from "../../src/api/organizationApi";
+import { CACHE_TIERS, queryKeys, queryScopeId } from "../../src/api/queryConfig";
 import { usePostJobStrings } from "../../src/i18n";
 import { AnimatedPressable } from "../../src/features/post-job/components/AnimatedPressable";
 import { PostingHeader } from "../../src/features/post-job/components/PostingHeader";
@@ -21,6 +25,25 @@ import { POST_JOB_COLORS } from "../../src/features/post-job/tokens";
 
 export default function PostJobWizardScreen() {
   const router = useRouter();
+  const auth = useAuth();
+  const token = auth.session?.token || null;
+  const userId = auth.user?.id || auth.session?.userId || null;
+  const scopeId = queryScopeId(userId, token);
+  const myOrgQuery = useQuery({
+    queryKey: queryKeys.myOrganization(scopeId),
+    enabled: Boolean(token),
+    queryFn: ({ signal }) => organizationApi.getMine(token!, signal),
+    staleTime: CACHE_TIERS.user.staleTime,
+  });
+  const activeOrg = myOrgQuery.data?.active ?? null;
+  const orgItems = myOrgQuery.data?.items ?? [];
+  const activeJobOrg = activeOrg && activeOrg.usesJobs ? activeOrg : null;
+  // Pass explicit organizationId (null -> Personal Account, string -> active job org) so delayed/background mode switches never cross-attribute a post.
+  const postingOrganizationId: string | null | undefined = activeJobOrg
+    ? activeJobOrg.id
+    : myOrgQuery.data !== undefined
+      ? null
+      : undefined;
   const params = useLocalSearchParams<{
     stage?: string;
     title?: string;
@@ -214,6 +237,32 @@ export default function PostJobWizardScreen() {
         />
       ) : null}
 
+      {!isSuccessView && (activeOrg || orgItems.length > 0) ? (
+        <AnimatedPressable
+          onPress={() => router.push("/provider-profile")}
+          style={styles.postingAsBanner}
+        >
+          <View style={styles.postingAsIconBadge}>
+            <Ionicons name={activeJobOrg ? "storefront" : "person"} size={13} color="#FFFFFF" />
+          </View>
+          <Text style={styles.postingAsText} numberOfLines={1}>
+            {activeJobOrg ? (
+              <>
+                Posting as <Text style={styles.postingAsBold}>{activeJobOrg.name}</Text> · {activeJobOrg.area}
+              </>
+            ) : (
+              <>
+                Posting as <Text style={styles.postingAsBold}>Personal Account</Text>
+              </>
+            )}
+          </Text>
+          <View style={styles.postingAsSwitchRow}>
+            <Text style={styles.postingAsSwitch}>Switch</Text>
+            <Ionicons name="chevron-forward" size={13} color="#075B43" />
+          </View>
+        </AnimatedPressable>
+      ) : null}
+
       <Animated.View
         style={[
           styles.stageContainer,
@@ -338,6 +387,7 @@ export default function PostJobWizardScreen() {
           />
         ) : stage === 8 && isSchoolTuition ? (
           <SchoolReviewScreen
+            organizationId={postingOrganizationId}
             onBack={() => setStage(7)}
             onEditStage={(targetStage) => {
               setEditingFromReview(true);
@@ -360,6 +410,7 @@ export default function PostJobWizardScreen() {
           />
         ) : (
           <ArrangementsScreen
+            organizationId={postingOrganizationId}
             onBack={() => setStage(isSchoolTuition ? 7 : 2)}
             onViewJob={(jobId) => router.replace(`/jobs/${jobId}`)}
             onGoDashboard={() => router.replace("/(tabs)/activity")}
@@ -423,6 +474,46 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     backgroundColor: POST_JOB_COLORS.background,
+  },
+  postingAsBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    marginHorizontal: 16,
+    marginTop: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 12,
+    backgroundColor: "#E8F5EE",
+    borderWidth: 1,
+    borderColor: "#C8D8CE",
+  },
+  postingAsIconBadge: {
+    width: 24,
+    height: 24,
+    borderRadius: 8,
+    backgroundColor: "#075B43",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  postingAsText: {
+    flex: 1,
+    fontSize: 12,
+    color: "#0D2318",
+  },
+  postingAsBold: {
+    fontWeight: "700",
+    color: "#075B43",
+  },
+  postingAsSwitchRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+  },
+  postingAsSwitch: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: "#075B43",
   },
   stageContainer: {
     flex: 1,

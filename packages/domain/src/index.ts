@@ -1,5 +1,6 @@
 import { z } from "zod";
 export * from "./jobs/index";
+export * from "./organizations";
 export const locationSchema = z.object({
   latitude: z.number().min(-90).max(90),
   longitude: z.number().min(-180).max(180),
@@ -24,6 +25,7 @@ export const jobSchema = locationSchema.extend({
   paidWhen: z.enum(["after", "daily", "weekly", "monthly"]).default("after"),
   extras: z.array(z.string().trim().min(1).max(60)).max(10).default([]),
   repostedFromJobId: z.string().min(1).max(100).optional(),
+  organizationId: z.string().min(1).max(100).nullable().optional(),
   formData: z.record(z.string(), z.unknown()).optional(),
 });
 export const savedPlaceSchema = locationSchema.extend({

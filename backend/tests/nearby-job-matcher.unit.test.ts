@@ -21,10 +21,17 @@ describe("nearby job alerts", () => {
     expect(await matchAndNotifyNearbyWorkers({ ...job, latitude: NaN }, env)).toBe(0);
     expect(prepare).not.toHaveBeenCalled();
   });
-  it("enforces coverage even for a strong category match", async () => {
+  it("enforces coverage even for a strong category match and targets seeker work inbox", async () => {
     const { env } = setup([[candidate("far", { latitude: 17.54, radiusKm: 3 }), candidate("near")]]);
     expect(await matchAndNotifyNearbyWorkers(job, env)).toBe(1);
-    expect(vi.mocked(createNotification).mock.calls[0]?.[1].userId).toBe("near");
+    const notifArgs = vi.mocked(createNotification).mock.calls[0]?.[1];
+    expect(notifArgs?.userId).toBe("near");
+    expect(notifArgs?.recipientRole).toBe("seeker");
+    expect(notifArgs?.data).toMatchObject({
+      jobId: "job",
+      role: "seeker",
+      context: "work",
+    });
   });
   it("never substitutes missing work coordinates with an area-name match", async () => {
     const { env } = setup([[candidate("missing", { latitude: null, longitude: null })]]);

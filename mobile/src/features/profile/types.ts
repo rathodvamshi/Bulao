@@ -32,6 +32,8 @@ export type ReviewItem = {
   author: string;
   authorId?: string;
   authorPhotoUrl?: string | null;
+  authorOrgId?: string | null;
+  authorIdentity?: "business" | "personal";
   createdAt?: number | string;
   jobTitle?: string;
 };
@@ -76,6 +78,8 @@ export type ServiceFeedbackReview = {
   authorName: string;
   authorId?: string;
   authorPhoto?: string | null;
+  authorOrgId?: string | null;
+  authorIdentity?: "business" | "personal";
   images?: string[];
 };
 

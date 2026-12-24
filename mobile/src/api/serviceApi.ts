@@ -92,6 +92,6 @@ export const serviceApi = {
     ),
 };
 
-export async function invalidateServiceQueries(client: QueryClient) {
-  await invalidateServiceDomainQueries(client);
+export async function invalidateServiceQueries(client: QueryClient, scopeId?: string) {
+  await invalidateServiceDomainQueries(client, scopeId);
 }

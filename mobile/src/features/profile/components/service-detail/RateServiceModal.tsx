@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   View,
   Text,
@@ -33,6 +33,7 @@ const STAR_LABELS: Record<number, string> = {
 
 export function RateServiceModal({
   visible,
+  serviceId,
   serviceTitle,
   onClose,
   onSubmit,
@@ -43,6 +44,8 @@ export function RateServiceModal({
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const submitLockRef = useRef(false);
+  const activeServiceIdRef = useRef<string | null>(null);
 
   const resetForm = () => {
     setStars(5);
@@ -50,6 +53,15 @@ export function RateServiceModal({
     setWorkImages([]);
     setValidationError(null);
   };
+
+  useEffect(() => {
+    if (visible && serviceId && activeServiceIdRef.current !== serviceId) {
+      activeServiceIdRef.current = serviceId;
+      resetForm();
+    } else if (!visible) {
+      activeServiceIdRef.current = null;
+    }
+  }, [visible, serviceId]);
 
   const handleClose = () => {
     if (submitting) return;
@@ -96,6 +108,7 @@ export function RateServiceModal({
   };
 
   const handleSubmit = async () => {
+    if (submitLockRef.current || submitting) return;
     if (!stars || stars < 1 || stars > 5) {
       setValidationError("Please select a star rating (1 to 5).");
       return;
@@ -106,15 +119,18 @@ export function RateServiceModal({
       return;
     }
 
+    submitLockRef.current = true;
     setValidationError(null);
     setSubmitting(true);
     try {
       await onSubmit(stars, feedback.trim(), workImages);
       resetForm();
+      activeServiceIdRef.current = null;
       onClose();
     } catch (err: any) {
       setValidationError(err?.message || "Failed to submit rating. Please try again.");
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };

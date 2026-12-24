@@ -103,9 +103,9 @@ describe("Production OTP System — Crypto, Lifecycle, Resend, Security & MSG91"
     expect(await verifyOtpHmac(hmacKey, mac, "challenge-1", "login", "phonehash-1", "9999")).toBe(false);
   });
 
-  it("reuses active challenge and decrypts the exact same OTP across progressive cooldowns (30s -> 45s -> 60s)", async () => {
-    expect(progressiveResendCooldown(0)).toBe(30);
-    expect(progressiveResendCooldown(1)).toBe(45);
+  it("reuses active challenge and decrypts the exact same OTP with a 60s resend cooldown", async () => {
+    expect(progressiveResendCooldown(0)).toBe(60);
+    expect(progressiveResendCooldown(1)).toBe(60);
     expect(progressiveResendCooldown(2)).toBe(60);
     expect(progressiveResendCooldown(5)).toBe(60);
 
@@ -122,24 +122,29 @@ describe("Production OTP System — Crypto, Lifecycle, Resend, Security & MSG91"
       };
     });
 
-    // 1. Initial send -> fresh OTP, 30s cooldown, 5m expiry
+    // 1. Initial send -> fresh OTP, 60s cooldown, 5m expiry
     const first = await requestOtp(env, { phone, purpose: "login", ip: "192.0.2.1", installationId });
-    expect(first.resendAfter).toBe(30);
+    expect(first.resendAfter).toBe(60);
     expect(first.expiresIn).toBe(300);
     const sentUrl1 = new URL(vi.mocked(fetch).mock.calls[0]![0] as URL | string);
     const sentOtp1 = sentUrl1.searchParams.get("otp");
     expect(sentOtp1).toMatch(/^\d{4}$/);
     expect(sentUrl1.searchParams.get("template_id")).toBe("6a9e95cd898618ba1a007d22");
 
-    // 2. Resend before 30s cooldown -> rejected 429 without sending SMS
+    // 2. Resend before 60s cooldown (at 30s and 59s) -> rejected 429 without sending SMS
     repo.findActiveOtpChallenge.mockImplementation(async () => storedChallenge);
+    vi.setSystemTime((1_800_000_000 + 30) * 1000);
     await expect(
       requestOtp(env, { phone, purpose: "login", ip: "192.0.2.1", installationId }),
-    ).rejects.toMatchObject({ status: 429, code: "OTP_RATE_LIMITED" });
+    ).rejects.toMatchObject({ status: 429, code: "OTP_RATE_LIMITED", retryAfter: 30 });
+    vi.setSystemTime((1_800_000_000 + 59) * 1000);
+    await expect(
+      requestOtp(env, { phone, purpose: "login", ip: "192.0.2.1", installationId }),
+    ).rejects.toMatchObject({ status: 429, code: "OTP_RATE_LIMITED", retryAfter: 1 });
     expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
 
-    // 3. Advance 30s -> Resend #1 sends EXACT SAME OTP and applies 45s cooldown without resetting expiry
-    vi.setSystemTime((1_800_000_000 + 30) * 1000);
+    // 3. Advance to 60s -> Resend #1 sends EXACT SAME OTP and applies 60s cooldown without resetting expiry
+    vi.setSystemTime((1_800_000_000 + 60) * 1000);
     repo.claimOtpResend.mockImplementation(async (_db, _id, nextCooldownUntil) => {
       storedChallenge.resendCount += 1;
       storedChallenge.cooldownUntil = nextCooldownUntil;
@@ -152,13 +157,13 @@ describe("Production OTP System — Crypto, Lifecycle, Resend, Security & MSG91"
 
     const second = await requestOtp(env, { phone, purpose: "login", ip: "192.0.2.1", installationId });
     expect(second.requestId).toBe(first.requestId);
-    expect(second.resendAfter).toBe(45);
-    expect(second.expiresIn).toBe(270); // Original 300s expiry preserved!
+    expect(second.resendAfter).toBe(60);
+    expect(second.expiresIn).toBe(240); // Original 300s expiry preserved!
     const sentOtp2 = new URL(vi.mocked(fetch).mock.calls[1]![0] as URL | string).searchParams.get("otp");
     expect(sentOtp2).toBe(sentOtp1);
 
-    // 4. Advance 45s -> Resend #2 applies 60s cooldown and keeps same OTP
-    vi.setSystemTime((1_800_000_000 + 75) * 1000);
+    // 4. Advance another 60s -> Resend #2 applies 60s cooldown and keeps same OTP
+    vi.setSystemTime((1_800_000_000 + 120) * 1000);
     const third = await requestOtp(env, { phone, purpose: "login", ip: "192.0.2.1", installationId });
     expect(third.resendAfter).toBe(60);
     const sentOtp3 = new URL(vi.mocked(fetch).mock.calls[2]![0] as URL | string).searchParams.get("otp");
@@ -191,7 +196,7 @@ describe("Production OTP System — Crypto, Lifecycle, Resend, Security & MSG91"
       status: "PENDING",
       resendCount: 0,
       lastSentAt: 1_800_000_000,
-      cooldownUntil: 1_800_000_030,
+      cooldownUntil: 1_800_000_060,
       idempotencyKey: "idem-12345678",
       expiresAt: 1_800_000_300,
       attempts: 0,
@@ -211,7 +216,7 @@ describe("Production OTP System — Crypto, Lifecycle, Resend, Security & MSG91"
     expect(vi.mocked(fetch)).not.toHaveBeenCalled();
 
     // Concurrent resend where atomic claim returns null -> rejected 429, no duplicate SMS
-    vi.setSystemTime((1_800_000_000 + 35) * 1000);
+    vi.setSystemTime((1_800_000_000 + 65) * 1000);
     repo.findOtpChallengeByIdempotency.mockResolvedValue(null);
     repo.findActiveOtpChallenge.mockResolvedValue(challenge);
     repo.claimOtpResend.mockResolvedValue(null);
@@ -466,7 +471,7 @@ describe("Production OTP System — Crypto, Lifecycle, Resend, Security & MSG91"
     );
 
     // 2. Resend after cooldown -> calls /widget/retryOtp with decrypted widget-req-1
-    vi.advanceTimersByTime(31_000);
+    vi.advanceTimersByTime(61_000);
     await requestOtp(env, { phone, purpose: "login", ip: "192.0.2.10", installationId });
     expect(String(vi.mocked(fetch).mock.calls[1]![0])).toContain("/widget/retryOtp");
     const retryBody = JSON.parse(String((vi.mocked(fetch).mock.calls[1]![1] as RequestInit).body));

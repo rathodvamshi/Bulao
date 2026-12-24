@@ -5,7 +5,7 @@ Run the deterministic migration check against a disposable SQLite database:
 ```bash
 node scripts/check-migrations.mjs
 ```
-This verifies all 44 migrations (`0000`–`0039`) apply cleanly and confirms all Job Posting V2 tables, columns, and seeded categories exist.
+This verifies all forward migrations (`0000`–`0044`, 49 files total) apply cleanly and confirms all Job Posting V2 tables, columns, indexes, and seeded categories exist.
 
 ## 2. Historical Baseline Note (`0000`–`0026` → `0027`)
 In staging D1, `interactions` received 5 lifecycle columns (`cancelled_by`, `cancellation_reason`, `cancelled_at`, `accepted_at`, `rejected_at`) prior to `0027_permanent_job_history_and_snapshots.sql`.

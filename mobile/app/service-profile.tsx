@@ -12,6 +12,7 @@ import Ionicons from "@expo/vector-icons/Ionicons";
 import { StatusBar } from "expo-status-bar";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { api, ApiError } from "../src/api/client";
+import { fetchServiceRequests, type ServiceConnection } from "../src/api/serviceRequests";
 import { useAuth } from "../src/auth";
 import {
   CACHE_TIERS,
@@ -78,28 +79,10 @@ export default function ServiceProfileScreen() {
       }>("/services/provider/stats?period=all"),
   });
 
-  const activityQuery = useQuery({
+  const activityQuery = useQuery<ServiceConnection[]>({
     queryKey: queryKeys.serviceActivitySummary(resolvedScopeId),
     enabled: !!token,
-    queryFn: async () => {
-      try {
-        const recent = await api<any[]>("/services/provider/recent");
-        if (Array.isArray(recent)) {
-          const currentId = me.data?.id;
-          const reqItems = recent
-            .filter((r) => r.applicantCount === 1 || !["PUBLISHED", "PAUSED"].includes(r.status))
-            .map((r) => ({
-              ...r,
-              kind: "service",
-              ownerId: currentId,
-            }));
-          return { interactions: reqItems };
-        }
-      } catch {
-        // safe fallback
-      }
-      return { interactions: [] };
-    },
+    queryFn: ({ signal }) => fetchServiceRequests({ role: "provider", signal }),
     staleTime: CACHE_TIERS.feed.staleTime,
     gcTime: CACHE_TIERS.feed.gcTime,
   });
@@ -137,7 +120,9 @@ export default function ServiceProfileScreen() {
 
   const serviceData: ServiceRoleData = useMemo(() => {
     const servicesList = services.data || [];
-    const interactions = activityQuery.data?.interactions || [];
+    const interactions = Array.isArray(activityQuery.data)
+      ? activityQuery.data
+      : [];
     const userId = me.data?.id;
 
     // Requests for my services

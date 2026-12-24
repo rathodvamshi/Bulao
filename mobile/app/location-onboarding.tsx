@@ -13,7 +13,17 @@ export default function LocationOnboarding() {
   const [handoffPending, setHandoffPending] = useState(false);
   const saveInFlight = useRef(false);
   const handoffDispatched = useRef(false);
+  const handoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (handoffTimerRef.current) {
+        clearTimeout(handoffTimerRef.current);
+        handoffTimerRef.current = null;
+      }
+    };
+  }, []);
   const activeUserId = useLocation((state) => state.activeUserId);
   const location = useLocation((state) => state.location);
 
@@ -38,7 +48,11 @@ export default function LocationOnboarding() {
       store.setLocationForUser(user.id, saved);
       store.setPendingLocation(null);
       store.confirmForLaunch(user.id);
-      setTimeout(() => setHandoffPending(true), 240);
+      if (handoffTimerRef.current) clearTimeout(handoffTimerRef.current);
+      handoffTimerRef.current = setTimeout(() => {
+        handoffTimerRef.current = null;
+        setHandoffPending(true);
+      }, 240);
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : "Could not save your location. Please retry.");
     } finally {

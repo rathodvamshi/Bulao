@@ -383,6 +383,8 @@ export function ServiceProfileView({
           authorName: r.authorName,
           authorId: r.authorId,
           authorPhotoUrl: r.authorPhoto,
+          authorOrgId: r.authorOrgId,
+          authorIdentity: r.authorIdentity,
           jobTitle: r.serviceTitle,
           createdAt: r.createdAt,
         }))}

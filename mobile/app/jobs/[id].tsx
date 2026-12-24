@@ -25,8 +25,10 @@ import { StatusBar } from "expo-status-bar";
 import { LinearGradient } from "expo-linear-gradient";
 import { UniversalMap, UniversalMapHandle } from "../../src/components/map/UniversalMap";
 import { api } from "../../src/api/client";
+import { cancelJobApplication, isJobApplicationPending, submitJobApplication } from "../../src/api/jobApplications";
 import { apiBaseUrl } from "../../src/api/config";
 import { locationApi } from "../../src/api/locationApi";
+import { useLocation } from "../../src/store/location";
 import {
   CACHE_TIERS,
   queryKeys,
@@ -36,6 +38,8 @@ import {
 import type { Job } from "../../src/api/types";
 import { formatDirectPhone } from "../../src/utils/phone";
 import { formatJobTitle } from "../../src/utils/jobTitle";
+import { formatClockTime12h, formatJobScheduleTime } from "../../src/utils/jobTime";
+import { classifyJobLookupFailure } from "../../src/features/provider/activityNotification";
 import { useAuth } from "../../src/auth";
 import {
   formatCompensationLabel,
@@ -45,7 +49,6 @@ import {
   getSubcategoryDefinition,
 } from "@bulao/domain";
 import {
-  applyToJobV2,
   reportJobV2,
   useJobDraftStore,
 } from "../../src/features/post-job";
@@ -103,18 +106,8 @@ function formatRelativeTime(timestamp?: string | number): string {
   });
 }
 
-function formatClockTime(timeStr?: string, fallback = "09:00 AM"): string {
-  if (!timeStr) return fallback;
-  const parts = timeStr.trim().split(":");
-  const p0 = parts[0];
-  const p1 = parts[1];
-  if (!p0 || !p1) return timeStr;
-  const hour = parseInt(p0, 10);
-  const min = p1.slice(0, 2);
-  if (isNaN(hour)) return timeStr;
-  const ampm = hour >= 12 ? "PM" : "AM";
-  const displayHour = hour > 12 ? hour - 12 : hour === 0 ? 12 : hour;
-  return `${displayHour}:${min} ${ampm}`;
+function formatScheduleClock(timeStr?: string | null): string | null {
+  return formatClockTime12h(timeStr);
 }
 
 function getDateDetails(d?: Date | string | number | null) {
@@ -396,6 +389,16 @@ export default function JobDetailScreen() {
 
   const scopeId = queryScopeId(currentUserId, token);
   const jobQueryKey = queryKeys.jobDetail(id || "", scopeId);
+  const activeScopeIdRef = useRef(scopeId);
+  activeScopeIdRef.current = scopeId;
+  const isMountedRef = useRef(true);
+  const applySubmitLockRef = useRef(false);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
   const skipMountAnimation = useRef(client.getQueryData(jobQueryKey) !== undefined).current;
 
   const me = useQuery({
@@ -468,59 +471,70 @@ export default function JobDetailScreen() {
     String(effectiveUserId).trim().toLowerCase() === String(job.ownerId).trim().toLowerCase()
   );
 
-  // Apply mutation for workers
+  // Apply mutation for workers (unified pipeline + cross-screen lock)
   const applyMutation = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
+      const expectedScope = scopeId;
+      const expectedUserId = currentUserId;
       if (isOwner) {
         throw new Error("You are the owner of this job posting and cannot apply to it.");
       }
+      const openAssignments = job?.assignments?.filter((a) => a.remainingTutors > 0) ?? [];
       const chosenKey =
-        selectedAssignmentKey ||
-        job?.assignments?.find((a) => a.remainingTutors > 0)?.assignmentKey;
-      return applyToJobV2(String(id), {
-        assignmentIds: chosenKey ? [chosenKey] : undefined,
-        acknowledgedDemoTerms: Boolean(job?.v2?.demo?.offered),
+        selectedAssignmentKey ??
+        (openAssignments.length === 1
+          ? openAssignments[0]!.assignmentKey
+          : openAssignments[0]?.assignmentKey);
+      const result = await submitJobApplication({
+        queryClient: client,
+        scopeId: expectedScope,
+        expectedUserId,
+        getCurrentScopeId: () => activeScopeIdRef.current,
+        getCurrentUserId: () => useLocation.getState().activeUserId,
+        jobId: String(id),
+        ownerId: job?.ownerId,
+        jobSnapshot: job,
+        input: {
+          assignmentIds: chosenKey ? [chosenKey] : undefined,
+          acknowledgedDemoTerms: Boolean(job?.v2?.demo?.offered),
+        },
       });
+      return { ...result, expectedScope };
     },
-    onMutate: async () => {
-      await client.cancelQueries({ queryKey: ["job", id] });
-      const previousJob = client.getQueryData<Job>(jobQueryKey);
-      client.setQueryData(jobQueryKey, (old: any) => {
-        if (!old) return old;
-        return {
-          ...old,
-          myApplication: { id: "temp", status: "PENDING" },
-          applicantCount: (old.applicantCount || 0) + (old.myApplication ? 0 : 1),
-        };
-      });
-      return { previousJob };
-    },
-    onSuccess: () => {
+    onSuccess: (result) => {
+      applySubmitLockRef.current = false;
+      if (!isMountedRef.current || activeScopeIdRef.current !== result.expectedScope) {
+        return;
+      }
       setApplyModalVisible(false);
-      void client.invalidateQueries({ queryKey: ["activity"] });
-      void client.invalidateQueries({ queryKey: ["job", id] });
-      void client.invalidateQueries({ queryKey: ["nearby"] });
-      void client.invalidateQueries({ queryKey: ["provider-recent-jobs"] });
-      showToast("Application submitted successfully!");
+      showToast(
+        result.recoveredFromTimeout
+          ? "Application confirmed on server!"
+          : "Application submitted successfully!",
+      );
     },
-    onError: (err: any, _variables, context) => {
-      if (context?.previousJob) {
-        client.setQueryData(jobQueryKey, context.previousJob);
+    onError: (err: any) => {
+      applySubmitLockRef.current = false;
+      if (!isMountedRef.current || activeScopeIdRef.current !== scopeId) {
+        return;
       }
       setApplyModalVisible(false);
       Alert.alert(
         "Application Restricted",
-        err?.message || "Could not apply for this position."
+        err?.message || "Could not apply for this position.",
       );
     },
   });
 
   const handleInitiateApply = () => {
+    if (applyMutation.isPending || applySubmitLockRef.current || isJobApplicationPending(scopeId, String(id || ""))) {
+      return;
+    }
     if (isOwner) {
       Alert.alert(
         "Action Restricted",
         "You created this job posting. Employers cannot apply to their own job postings.",
-        [{ text: "OK" }]
+        [{ text: "OK" }],
       );
       return;
     }
@@ -529,17 +543,25 @@ export default function JobDetailScreen() {
 
   const handleCancelApplication = async (reason: string) => {
     if (!job?.myApplication?.id) return;
+    const expectedScope = scopeId;
+    const expectedUserId = currentUserId;
     try {
-      await api(`/applications/${job.myApplication.id}/action`, {
-        action: "cancel",
+      await cancelJobApplication({
+        queryClient: client,
+        scopeId: expectedScope,
+        expectedUserId,
+        getCurrentScopeId: () => activeScopeIdRef.current,
+        getCurrentUserId: () => useLocation.getState().activeUserId,
+        interactionId: job.myApplication.id,
+        jobId: job.id,
+        ownerId: job.ownerId,
+        previousStatus: job.myApplication.status,
         reason,
       });
-      void client.invalidateQueries({ queryKey: ["job", id] });
-      void client.invalidateQueries({ queryKey: ["activity"] });
-      void client.invalidateQueries({ queryKey: ["nearby"] });
-      void client.invalidateQueries({ queryKey: ["provider-recent-jobs"] });
+      if (!isMountedRef.current || activeScopeIdRef.current !== expectedScope) return;
       showToast("Job application cancelled.");
     } catch (err: any) {
+      if (!isMountedRef.current || activeScopeIdRef.current !== expectedScope) return;
       Alert.alert("Cancellation Failed", err?.message || "Could not cancel application.");
     }
   };
@@ -651,22 +673,44 @@ export default function JobDetailScreen() {
   if (authStatus === "bootstrapping" || waitingForIdentity || shouldShowSkeleton(jobQuery.isPending, job)) {
     return (
       <SafeAreaView style={{ flex: 1, backgroundColor: theme.emeraldDark }} edges={["top"]}>
-        <StatusBar style="light" />
         <JobDetailSkeleton bottomInset={insets.bottom} />
       </SafeAreaView>
     );
   }
 
   if (jobQuery.isError || !job) {
+    const failure = jobQuery.isError
+      ? classifyJobLookupFailure(jobQuery.error)
+      : { kind: "deleted" as const, message: "This job was deleted and is no longer available." };
+    const isRetryable = failure?.kind === "network" || failure?.kind === "server";
+    const heading =
+      failure?.kind === "network"
+        ? "Connection Error"
+        : failure?.kind === "unauthorized"
+          ? "Access Restricted"
+          : failure?.kind === "server"
+            ? "Could Not Load Job"
+            : "Job Unavailable";
     return (
       <SafeAreaView style={styles.stateCenter}>
-        <Ionicons name="alert-circle-outline" size={56} color="#DC2626" />
-        <Text style={styles.errorHeading}>Job Unavailable</Text>
+        <Ionicons
+          name={failure?.kind === "network" ? "cloud-offline-outline" : "alert-circle-outline"}
+          size={56}
+          color="#DC2626"
+        />
+        <Text style={styles.errorHeading}>{heading}</Text>
         <Text style={styles.errorSubtext}>
-          {jobQuery.error instanceof Error && jobQuery.error.message
-            ? jobQuery.error.message
-            : "This job was deleted and is no longer available."}
+          {failure?.message || "This job was deleted and is no longer available."}
         </Text>
+        {isRetryable ? (
+          <Pressable
+            style={[styles.errorBackBtn, { marginBottom: 8 }]}
+            onPress={() => void jobQuery.refetch()}
+          >
+            <Ionicons name="refresh" size={18} color="#FFFFFF" />
+            <Text style={styles.errorBackBtnText}>Try Again</Text>
+          </Pressable>
+        ) : null}
         <Pressable
           style={styles.errorBackBtn}
           onPress={() => {
@@ -739,9 +783,14 @@ export default function JobDetailScreen() {
   const endDateDetails = job.endsAt ? getDateDetails(job.endsAt) : null;
   const isMultiDay = Boolean(job.duration === "few" && job.endsAt);
 
-  // Timing Formatting
-  const startClock = formatClockTime(job.startTime, "09:00 AM");
-  const endClock = formatClockTime(job.endTime, "06:00 PM");
+  // Timing Formatting (uses authoritative stored times without fabricated fallbacks)
+  const scheduleDisplay = formatJobScheduleTime({
+    startTime: job.startTime,
+    endTime: job.endTime,
+    hours: job.hours,
+    timingMode: v2?.schedule?.timingMode,
+    timeSlots: v2?.schedule?.timeSlots,
+  });
   // Experience level
   const matchedExp =
     dynamicExperienceOptions.find((o) => o.value === job.experience) ||
@@ -834,20 +883,14 @@ export default function JobDetailScreen() {
     };
     const startText = startMap[s.startPolicy] || startDateDetails.fullDate;
 
-    let timeText = "Flexible timing";
-    if (s.timingMode === "time_slot" && s.timeSlots?.length) {
-      const slotLabels: Record<string, string> = {
-        early_morning: "Early morning",
-        morning: "Morning",
-        afternoon: "Afternoon",
-        evening: "Evening",
-        night: "Night",
-        flexible: "Flexible timing",
-      };
-      timeText = s.timeSlots.map((slot) => slotLabels[slot] || slot).join(", ");
-    } else if (s.timingMode !== "flexible" && s.startTime && s.endTime) {
-      timeText = `${formatClockTime(s.startTime)} – ${formatClockTime(s.endTime)}`;
-    }
+    const scheduleText = formatJobScheduleTime({
+      startTime: s.startTime ?? job.startTime,
+      endTime: s.endTime ?? job.endTime,
+      hours: job.hours,
+      timingMode: s.timingMode,
+      timeSlots: s.timeSlots,
+    });
+    const timeText = scheduleText.label;
 
     const isOneTime = s.durationType === "one_time" || s.daysMode === "single_session";
     const frequencyText = isOneTime
@@ -944,7 +987,6 @@ export default function JobDetailScreen() {
         style={[styles.topPageGradient, { height: Math.round(windowHeight * 0.3) }]}
       />
       <View style={{ height: insets.top, backgroundColor: "transparent" }} />
-      <StatusBar style="light" />
       <PageTransition skipAnimation={skipMountAnimation} style={{ flex: 1 }}>
         {/* ── 1. CLEAN APP HEADER ── */}
         <View style={styles.topNav}>
@@ -1516,7 +1558,7 @@ export default function JobDetailScreen() {
                     <View style={styles.scheduleGridCell}>
                       <Text style={styles.scheduleCellLabel}>TIMING</Text>
                       <Text style={styles.scheduleCellValue}>
-                        {startClock}{endClock ? ` – ${endClock}` : ""}
+                        {scheduleDisplay.label}
                       </Text>
                     </View>
                   </View>
@@ -1876,7 +1918,6 @@ export default function JobDetailScreen() {
           onRequestClose={() => setMapFullScreenOpen(false)}
         >
           <SafeAreaView style={styles.fullMapScreen} edges={["top", "bottom"]}>
-            <StatusBar style="light" />
             <View style={styles.fullMapHeader}>
               <Pressable
                 style={styles.fullMapCloseButton}
@@ -2009,7 +2050,11 @@ export default function JobDetailScreen() {
                 </Pressable>
                 <Pressable
                   style={styles.applyPromptConfirmBtn}
-                  onPress={() => applyMutation.mutate()}
+                  onPress={() => {
+                    if (applySubmitLockRef.current || applyMutation.isPending) return;
+                    applySubmitLockRef.current = true;
+                    applyMutation.mutate();
+                  }}
                   disabled={applyMutation.isPending}
                 >
                   {applyMutation.isPending ? (
