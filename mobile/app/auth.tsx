@@ -8,17 +8,17 @@ import { LoginFontContext, LoginText as Text } from "../src/features/auth/LoginT
 import { AppTextInput } from "../src/components/AppTextInput";
 import { LoginScreenLayout, useLoginInputFocus } from "../src/features/auth/LoginScreenLayout";
 import { PhoneStep } from "../src/features/auth/LoginPhoneForm";
-import { BulaoWordmark } from "../src/components/BulaoWordmark";
+import { NameStepScreen } from "../src/features/auth/NameStepScreen";
 import { loginStyles as styles } from "../src/features/auth/loginStyles";
 import { loginTheme, loginError, OTP_LENGTH } from "../src/features/auth/loginTheme";
 import { dismissLoginKeyboard, traceLogin } from "../src/features/auth/loginDiagnostics";
 import { useRouter, useLocalSearchParams } from "expo-router";
-import Ionicons from "@expo/vector-icons/Ionicons";
 import { useAuth } from "../src/auth";
 import type { SessionData } from "../src/auth";
 import { saveSession } from "../src/auth/authStorage";
-import { api } from "../src/api/client";
 import { DEFAULT_OTP_RESEND_AFTER_SECONDS, resendOtp, sendOtp, verifyLoginOtp } from "../src/features/auth/otp";
+import { requestPhoneNumberHint } from "../src/features/auth/phoneNumberHint";
+import { stopSmsOtpListener, waitForSmsOtp } from "../src/features/auth/smsOtpAutoRead";
 import { newRequestIdempotencyKey } from "../src/utils/installationId";
 
 type OtpChallenge = {
@@ -60,6 +60,7 @@ function AuthContent({ fontsReady }: { fontsReady: boolean }) {
   });
   const [challenge, setChallenge] = useState<OtpChallenge | null>(null);
   const lastActiveChallengeRef = useRef<{ phone: string; challenge: OtpChallenge; expiresAt: number; resendAt: number } | null>(null);
+  const phoneHintAttemptedRef = useRef(false);
   const sending = useRef(false);
   const verifying = useRef(false);
   const mounted = useRef(true);
@@ -74,6 +75,27 @@ function AuthContent({ fontsReady }: { fontsReady: boolean }) {
   }, []);
 
   useEffect(() => { traceLogin(`step:${step}`); }, [step]);
+
+  // Show Android Google Phone Number Hint picker once when opening the login screen.
+  // Populate-only: NEVER auto-sends OTP or advances past the phone step.
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
+    if (auth.status === "authenticated") return;
+    if (step !== "phone") return;
+    if (phoneHintAttemptedRef.current || phone.length > 0) return;
+
+    phoneHintAttemptedRef.current = true;
+    const timer = setTimeout(() => {
+      if (!mounted.current || sending.current) return;
+      void requestPhoneNumberHint().then((selectedDigits) => {
+        if (!selectedDigits || !mounted.current) return;
+        setPhone((current) => (current.length > 0 ? current : selectedDigits));
+        setError("");
+      });
+    }, 450);
+
+    return () => clearTimeout(timer);
+  }, [auth.status, step, phone.length]);
 
   // Redirect if already authenticated with a completed name; or enforce name step if missing
   useEffect(() => {
@@ -197,10 +219,14 @@ function AuthContent({ fontsReady }: { fontsReady: boolean }) {
     </Text>
   );
 
+  if (step === "name") {
+    return <NameStepScreen />;
+  }
+
   return (
     <LoginScreenLayout
       step={step}
-      showHero={step === "phone" || step === "otp"}
+      showHero
       footer={step === "phone" ? termsFooter : null}
     >
       {step === "phone" ? (
@@ -219,7 +245,7 @@ function AuthContent({ fontsReady }: { fontsReady: boolean }) {
             };
           }}
           onChangePhone={() => { dismissLoginKeyboard("change-phone"); setChallenge(null); setStep("phone"); }} />
-      ) : <NameStep fontsReady={fontsReady} />}
+      ) : null}
     </LoginScreenLayout>
   );
 }
@@ -260,6 +286,10 @@ function OtpStep({
   const mounted = useRef(true);
   const focusAfterResend = useRef(false);
   const lastAutoSubmitted = useRef("");
+  const smsListenSeq = useRef(0);
+  const expiresAtRef = useRef(expiresAt);
+  expiresAtRef.current = expiresAt;
+  const onVerifyRef = useRef<(manualCode?: string) => Promise<void>>(async () => {});
   const [focused, setFocused] = useState(false);
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const otpHeaderAnim = useRef(new Animated.Value(1)).current;
@@ -291,9 +321,28 @@ function OtpStep({
 
   const auth = useAuth();
 
+  const startSmsAutoDetect = (otpLen: number) => {
+    if (Platform.OS !== "android") return;
+    const seq = ++smsListenSeq.current;
+    void waitForSmsOtp(otpLen).then((code) => {
+      if (!code || !mounted.current || seq !== smsListenSeq.current) return;
+      if (busy.current || code === lastAutoSubmitted.current) return;
+      if (Date.now() >= expiresAtRef.current) return;
+      const next = code.split("").slice(0, otpLen);
+      next.forEach((_, idx) => popBox(idx));
+      setError("");
+      setNotice("OTP detected — verifying…");
+      setOtp(next);
+      lastAutoSubmitted.current = code;
+      void onVerifyRef.current(code);
+    });
+  };
+
   useEffect(() => {
     mounted.current = true;
     const timer = setInterval(() => setClock(Date.now()), 1000);
+    // Start Android zero-permission OTP auto-detection immediately
+    startSmsAutoDetect(current.otpLength);
     // Automatically focus first empty OTP box when screen transition is ready
     const focusTimer = setTimeout(() => {
       if (!mounted.current) return;
@@ -301,7 +350,13 @@ function OtpStep({
       const targetIndex = firstEmptyIndex !== -1 ? firstEmptyIndex : 0;
       inputs.current[targetIndex]?.focus();
     }, 200);
-    return () => { mounted.current = false; clearInterval(timer); clearTimeout(focusTimer); };
+    return () => {
+      mounted.current = false;
+      smsListenSeq.current += 1;
+      stopSmsOtpListener();
+      clearInterval(timer);
+      clearTimeout(focusTimer);
+    };
   }, []);
 
   useEffect(() => {
@@ -375,6 +430,8 @@ function OtpStep({
       };
       await saveSession(session);
       if (mounted.current) {
+        smsListenSeq.current += 1;
+        stopSmsOtpListener();
         auth.login({ ...result.user, phone: result.user.phone || ("+91" + phone) }, session);
         setOtp(Array(current.otpLength).fill(""));
       }
@@ -385,6 +442,9 @@ function OtpStep({
         if (code === "INVALID_OTP") {
           triggerShake();
           lastAutoSubmitted.current = "";
+          if (Date.now() < expiresAtRef.current) {
+            startSmsAutoDetect(current.otpLength);
+          }
           setTimeout(() => {
             if (!mounted.current) return;
             setOtp(Array(current.otpLength).fill(""));
@@ -398,6 +458,7 @@ function OtpStep({
       if (mounted.current) setLoading(null);
     }
   };
+  onVerifyRef.current = onVerify;
 
   // Resend active OTP (or start fresh after expiry) via centralized backend OtpService
   const onResend = async () => {
@@ -432,6 +493,7 @@ function OtpStep({
       onChallengeUpdate?.(nextChallenge, nextExpiresAt, nextResendAt);
       setNotice(`New OTP sent to +91 ****** ${phone.slice(-4)}`);
       focusAfterResend.current = true;
+      startSmsAutoDetect(nextChallenge.otpLength);
     } catch (failure) {
       if (mounted.current) {
         const retryAfter = (failure as { status?: number; retryAfter?: number } | null)?.retryAfter;
@@ -566,114 +628,6 @@ function OtpStep({
         <Text style={[styles.btnText, !canVerify && styles.btnTextDisabled]}>{loading === "verify" ? "Signing in…" : "Verify OTP"}</Text>
         {loading === "verify" ? <ActivityIndicator color="#fff" size="small" /> : <Text style={[styles.btnArrow, !canVerify && styles.btnTextDisabled]}>→</Text>}
       </TouchableOpacity>
-    </View>
-  );
-}
-
-function NameStep({ fontsReady }: { fontsReady: boolean }) {
-  const inputRef = useRef<TextInput>(null);
-  const revealInput = useLoginInputFocus();
-  const [name, setName] = useState("");
-  const [focused, setFocused] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState("");
-  const auth = useAuth();
-
-  const sanitize = (val: string) => val.trim().replace(/\s+/g, " ");
-  const cleaned = sanitize(name);
-  const isValid = cleaned.length >= 2 && cleaned.length <= 60;
-
-  const onSubmit = async () => {
-    if (submitting) return;
-    setError("");
-
-    if (cleaned.length < 2) {
-      setError("Please enter at least 2 characters.");
-      return;
-    }
-    if (cleaned.length > 60) {
-      setError("Name cannot exceed 60 characters.");
-      return;
-    }
-    // Unicode letter validation with spaces, dots, and hyphens (supports all Indian & international scripts)
-    if (!/^[\p{L}\s.'-]+$/u.test(cleaned)) {
-      setError("Please enter a valid name (letters only).");
-      return;
-    }
-
-    setSubmitting(true);
-
-    try {
-      await api("/users/me", { name: cleaned }, "PATCH");
-      auth.updateUser({ name: cleaned });
-    } catch (err: any) {
-      console.error("Save name error:", err);
-      setError(err?.message || "Could not save your name. Please try again.");
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  return (
-    <View style={styles.authCard}>
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", marginBottom: 12 }}>
-        <Text style={[styles.heading, { marginBottom: 0 }]}>Welcome to </Text>
-        <BulaoWordmark size={24} color={styles.heading.color} />
-        <Text style={[styles.heading, { marginBottom: 0 }]}>!</Text>
-      </View>
-      <Text style={styles.sub}>What should we call you?</Text>
-
-      <View style={[styles.nameInputWrap, focused && styles.inputWrapFocused, !!error && styles.inputWrapError]}>
-        <AppTextInput
-          style={styles.nameInput}
-          placeholder="Enter your full name"
-          ref={inputRef}
-          placeholderTextColor={COLORS.muted}
-          value={name}
-          onChangeText={(t) => { setName(t); setError(""); }}
-          onFocus={() => { setFocused(true); revealInput(inputRef.current); }}
-          onBlur={() => setFocused(false)}
-          onSubmitEditing={onSubmit}
-          returnKeyType="done"
-          autoCapitalize="words"
-          autoCorrect={false}
-          maxLength={60}
-          editable={!submitting}
-          selectionColor={COLORS.green}
-          cursorColor={COLORS.green}
-        />
-      </View>
-
-      <View style={styles.errorWrap}>
-        {error ? (
-          <View style={styles.errorRow}>
-            <Text style={styles.errorIcon}>⚠</Text>
-            <Text style={styles.errorText}>{error}</Text>
-          </View>
-        ) : null}
-      </View>
-
-      <TouchableOpacity
-        activeOpacity={0.85}
-        onPress={onSubmit}
-        disabled={submitting || !isValid}
-        style={[styles.btn, (!isValid || submitting) && styles.btnDisabled, submitting && styles.btnLoading]}
-      >
-        {submitting ? (
-          <>
-            <Text style={styles.btnText}>Saving Name</Text>
-            <ActivityIndicator color="#fff" size="small" style={{ marginLeft: 6 }} />
-          </>
-        ) : (
-          <Text style={styles.btnText}>Continue</Text>
-        )}
-        {!submitting && <Text style={styles.btnArrow}>→</Text>}
-      </TouchableOpacity>
-
-      <View style={styles.security}>
-        <Text style={styles.lockIcon}>✨</Text>
-        <Text style={styles.securityText}>This is how other members will see you</Text>
-      </View>
     </View>
   );
 }
