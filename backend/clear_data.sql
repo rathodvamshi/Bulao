@@ -1,12 +1,14 @@
 -- ============================================================
 -- Bulao Database Complete Clean & Fresh Start Script
--- Removes all user accounts, personal data, sessions, jobs,
+-- Removes all user accounts, personal data, organizations,
+-- sessions, jobs (including Job Posting V2 child tables),
 -- interactions, reviews, ratings, push devices, notifications,
 -- and operational/auth history.
 --
--- Preserves system catalog data:
+-- Preserves system catalog & cache data:
 -- categories, roles, locations, app_assets,
--- story_collections, story_images, service_category_schemas.
+-- story_collections, story_images, service_category_schemas,
+-- geo_cache.
 -- ============================================================
 
 PRAGMA foreign_keys = OFF;
@@ -17,7 +19,12 @@ DELETE FROM notification_push_outbox;
 DELETE FROM push_devices;
 DELETE FROM notifications;
 
--- 2. Reviews, ratings, disputes & reports
+-- 2. Organizations
+DELETE FROM organization_reports;
+DELETE FROM organization_followers;
+DELETE FROM organizations;
+
+-- 3. Reviews, ratings, disputes & reports
 DELETE FROM service_review_images;
 DELETE FROM service_review_reports;
 DELETE FROM service_ratings;
@@ -25,37 +32,44 @@ DELETE FROM reviews;
 DELETE FROM reports;
 DELETE FROM blocks;
 DELETE FROM app_feedback;
+DELETE FROM job_reports;
 
--- 3. Interactions, messages & offline payments
+-- 4. Job Posting V2 child tables
+DELETE FROM job_notification_outbox;
+DELETE FROM job_idempotency;
+DELETE FROM job_moderation;
+DELETE FROM job_revisions;
+DELETE FROM job_demos;
+DELETE FROM job_hires;
+DELETE FROM job_assignments;
+DELETE FROM job_requirements;
+
+-- 5. Interactions & offline payments
 DELETE FROM service_offline_payments;
 DELETE FROM user_hidden_interaction_history;
-DELETE FROM interaction_messages;
 DELETE FROM interactions;
 
--- 4. Services & offerings
+-- 6. Services & offerings
 DELETE FROM service_offerings;
 DELETE FROM service_profiles;
 DELETE FROM provider_common_profiles;
 
--- 5. Jobs & job history
+-- 7. Jobs & job history
 DELETE FROM user_hidden_job_history;
-DELETE FROM job_uploads;
 DELETE FROM jobs;
 
--- 6. User locations & saved places
+-- 8. User locations & saved places
 DELETE FROM saved_places;
 DELETE FROM user_locations;
-DELETE FROM user_saved_locations;
-DELETE FROM user_contact_phones;
+DELETE FROM worker_location_preferences;
 
--- 7. User uploaded media & intents
+-- 9. User uploaded media & intents
 DELETE FROM uploaded_image_assets;
 DELETE FROM image_intents;
 
--- 8. Auth, sessions, challenges, devices & rate limits
+-- 10. Auth, sessions, challenges, devices & rate limits
 DELETE FROM sessions;
 DELETE FROM auth_events;
-DELETE FROM phone_change_requests;
 DELETE FROM otp_deliveries;
 DELETE FROM otp_devices;
 DELETE FROM otp_challenges;
@@ -63,7 +77,7 @@ DELETE FROM otp_cooldowns;
 DELETE FROM rate_limits;
 DELETE FROM provider_usage;
 
--- 9. Purge all user accounts
+-- 11. Purge all user accounts
 DELETE FROM users;
 
 PRAGMA foreign_keys = ON;

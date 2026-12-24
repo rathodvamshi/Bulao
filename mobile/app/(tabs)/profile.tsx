@@ -202,10 +202,8 @@ export default function Profile() {
   useEffect(() => {
     if (params.role) {
       setRole(params.role);
-    } else if (myServicesQuery.data && myServicesQuery.data.length > 0) {
-      setRole("service");
     }
-  }, [params.role, myServicesQuery.data]);
+  }, [params.role]);
 
   const isRefreshing =
     meQuery.isRefetching ||

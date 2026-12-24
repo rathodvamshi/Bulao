@@ -22,9 +22,12 @@ export function loginError(failure: unknown): string {
   const message = typeof item?.message === "string" ? item.message : "";
   const detail = String(item?.code ?? "") + " " + message;
   if (item?.status === 429 || /429|rate.?limit|too many|limit exceeded/i.test(detail)) {
+    if (/^please wait\b/i.test(message.trim())) {
+      return message.trim();
+    }
     if (typeof item?.retryAfter === "number" && item.retryAfter > 0) {
       if (item.retryAfter < 60) {
-        return `Too many attempts. Please wait ${item.retryAfter} seconds and try again.`;
+        return `Please wait ${item.retryAfter} ${item.retryAfter === 1 ? "second" : "seconds"} and try again.`;
       }
       if (item.retryAfter >= 3600) {
         const hours = Math.floor(item.retryAfter / 3600);

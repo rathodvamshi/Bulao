@@ -133,11 +133,12 @@ export async function requestOtp(env: Env, input: RequestOtpInput): Promise<Requ
   // 3. Check existing active challenge before creating another or hitting provider
   const active = await findActiveOtpChallenge(db, phoneHash, input.purpose, at);
   if (active && active.cooldownUntil && at < active.cooldownUntil) {
+    const waitSeconds = Math.max(1, active.cooldownUntil - at);
     throw new ApiError(
       "OTP_RATE_LIMITED",
       429,
-      "Too many attempts. Please try again later.",
-      Math.max(1, active.cooldownUntil - at),
+      `Please wait ${waitSeconds} ${waitSeconds === 1 ? "second" : "seconds"} before requesting another OTP.`,
+      waitSeconds,
     );
   }
 
@@ -248,7 +249,12 @@ export async function requestOtp(env: Env, input: RequestOtpInput): Promise<Requ
 
     const claimed = await claimOtpResend(db, active.id, nextCooldownUntil, at);
     if (!claimed || !claimed.otpEncrypted) {
-      throw new ApiError("OTP_RATE_LIMITED", 429, "Too many attempts. Please try again later.", nextCooldown);
+      throw new ApiError(
+        "OTP_RATE_LIMITED",
+        429,
+        `Please wait ${nextCooldown} ${nextCooldown === 1 ? "second" : "seconds"} before requesting another OTP.`,
+        nextCooldown,
+      );
     }
 
     const aadContext = `${active.id}:${input.purpose}:${phoneHash}`;

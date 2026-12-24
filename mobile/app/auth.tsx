@@ -59,6 +59,7 @@ function AuthContent({ fontsReady }: { fontsReady: boolean }) {
     return "phone";
   });
   const [challenge, setChallenge] = useState<OtpChallenge | null>(null);
+  const lastActiveChallengeRef = useRef<{ phone: string; challenge: OtpChallenge; expiresAt: number; resendAt: number } | null>(null);
   const sending = useRef(false);
   const verifying = useRef(false);
   const mounted = useRef(true);
@@ -127,6 +128,20 @@ function AuthContent({ fontsReady }: { fontsReady: boolean }) {
     setLoading(true);
 
     const fullPhone = "+91" + phone;
+    const nowMs = Date.now();
+    const cached = lastActiveChallengeRef.current;
+    if (cached && cached.phone === fullPhone && cached.expiresAt > nowMs && cached.resendAt > nowMs) {
+      setChallenge({
+        ...cached.challenge,
+        expiresIn: Math.max(1, Math.ceil((cached.expiresAt - nowMs) / 1000)),
+        resendAfter: Math.max(1, Math.ceil((cached.resendAt - nowMs) / 1000)),
+      });
+      sending.current = false;
+      setLoading(false);
+      transitionToOtp();
+      return;
+    }
+
     const idempotencyKey = newRequestIdempotencyKey();
 
     try {
@@ -136,12 +151,20 @@ function AuthContent({ fontsReady }: { fontsReady: boolean }) {
       if (!res?.requestId || res.deliveryConfirmed !== true) {
         throw new Error("We couldn't confirm your OTP was sent. Please try again.");
       }
-      setChallenge({
+      const nextChallenge: OtpChallenge = {
         requestId: res.requestId,
         expiresIn: res.expiresIn || 300,
         resendAfter: res.resendAfter || DEFAULT_OTP_RESEND_AFTER_SECONDS,
         otpLength: res.otpLength || OTP_LENGTH,
-      });
+      };
+      const issuedAt = Date.now();
+      lastActiveChallengeRef.current = {
+        phone: fullPhone,
+        challenge: nextChallenge,
+        expiresAt: issuedAt + nextChallenge.expiresIn * 1000,
+        resendAt: issuedAt + nextChallenge.resendAfter * 1000,
+      };
+      setChallenge(nextChallenge);
       transitionToOtp();
     } catch (failure) {
       if (!mounted.current) return;
@@ -187,6 +210,14 @@ function AuthContent({ fontsReady }: { fontsReady: boolean }) {
       ) : step === "otp" && challenge ? (
         <OtpStep fontsReady={fontsReady} phone={phone} challenge={challenge}
           onBusyChange={(busy) => { verifying.current = busy; }}
+          onChallengeUpdate={(next, nextExpiresAt, nextResendAt) => {
+            lastActiveChallengeRef.current = {
+              phone: "+91" + phone,
+              challenge: next,
+              expiresAt: nextExpiresAt,
+              resendAt: nextResendAt,
+            };
+          }}
           onChangePhone={() => { dismissLoginKeyboard("change-phone"); setChallenge(null); setStep("phone"); }} />
       ) : <NameStep fontsReady={fontsReady} />}
     </LoginScreenLayout>
@@ -205,12 +236,14 @@ function OtpStep({
   challenge,
   onChangePhone,
   onBusyChange,
+  onChallengeUpdate,
 }: {
   fontsReady: boolean;
   phone: string;
   challenge: OtpChallenge;
   onChangePhone: () => void;
   onBusyChange: (busy: boolean) => void;
+  onChallengeUpdate?: (next: OtpChallenge, expiresAt: number, resendAt: number) => void;
 }) {
   const [current, setCurrent] = useState(challenge);
   const [otp, setOtp] = useState<string[]>(() => Array(challenge.otpLength).fill(""));
@@ -382,16 +415,21 @@ function OtpStep({
         throw new Error("We couldn't confirm your OTP was resent. Please try again.");
       }
 
-      setCurrent({
+      const nextChallenge: OtpChallenge = {
         requestId: res.requestId || current.requestId,
         expiresIn: res.expiresIn || current.expiresIn,
         resendAfter: res.resendAfter || current.resendAfter,
         otpLength: res.otpLength || current.otpLength,
-      });
+      };
+      const updatedAt = Date.now();
+      const nextExpiresAt = updatedAt + nextChallenge.expiresIn * 1000;
+      const nextResendAt = updatedAt + nextChallenge.resendAfter * 1000;
+      setCurrent(nextChallenge);
       setOtp(Array(res.otpLength || current.otpLength).fill(""));
       lastAutoSubmitted.current = "";
-      setExpiresAt(Date.now() + (res.expiresIn || current.expiresIn) * 1000);
-      setResendAt(Date.now() + (res.resendAfter || current.resendAfter) * 1000);
+      setExpiresAt(nextExpiresAt);
+      setResendAt(nextResendAt);
+      onChallengeUpdate?.(nextChallenge, nextExpiresAt, nextResendAt);
       setNotice(`New OTP sent to +91 ****** ${phone.slice(-4)}`);
       focusAfterResend.current = true;
     } catch (failure) {

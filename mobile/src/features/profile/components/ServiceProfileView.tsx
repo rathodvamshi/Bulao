@@ -210,8 +210,8 @@ export function ServiceProfileView({
         id: "add_portfolio_photos",
         icon: "images",
         title: "Add real photos of work",
-        desc: "Listings with real photos get 3x more bookings",
-        tag: "3x Leads",
+        desc: "Help customers see examples of your work before they send a request.",
+        tag: "Trust",
         priority: 3,
       });
     }
@@ -224,8 +224,8 @@ export function ServiceProfileView({
         id: "add_pricing_tiers",
         icon: "pricetag",
         title: "Add package pricing",
-        desc: "Clear prices reduce customer hesitation by 70%",
-        tag: "High Impact",
+        desc: "Show what each package includes and how you price the work.",
+        tag: "Pricing",
         priority: 4,
       });
     }
@@ -273,8 +273,8 @@ export function ServiceProfileView({
         id: "expand_radius",
         icon: "navigate-circle",
         title: "Expand coverage to 20+ km",
-        desc: "Wider radius connects you with 2x more clients",
-        tag: "2x Reach",
+        desc: "A wider radius can make your service available in more nearby areas.",
+        tag: "Coverage",
         priority: 8,
       });
     }
@@ -284,8 +284,8 @@ export function ServiceProfileView({
       id: "fast_response",
       icon: "flash",
       title: "Reply within 15 minutes",
-      desc: "Prompt replies convert 80% more inquiries",
-      tag: "+80% Jobs",
+      desc: "A timely reply helps customers understand the next step.",
+      tag: "Requests",
       priority: 9,
     });
 
@@ -326,6 +326,35 @@ export function ServiceProfileView({
 
   return (
     <View style={styles.container}>
+      {isOwner && (
+        <View style={styles.ownerActions}>
+          <View style={styles.ownerIntro}>
+            <Text style={styles.ownerEyebrow}>PROVIDER MODE</Text>
+            <Text style={styles.ownerTitle}>Manage your services</Text>
+            <Text style={styles.ownerSubtitle}>Your customer account still works as usual. Switch back whenever you want to find a service.</Text>
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => router.replace({ pathname: "/(tabs)/profile", params: { role: "seeker" } })}
+            style={styles.modeButton}
+          >
+            <Ionicons name="search-outline" size={17} color="#075B43" />
+            <Text style={styles.modeButtonText}>Find a service</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => router.push("/service-requests")}
+            style={[styles.requestsButton, pendingRequests > 0 && styles.requestsButtonAttention]}
+          >
+            <View style={styles.requestsIcon}><Ionicons name="chatbubbles-outline" size={19} color="#075B43" /></View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.requestsTitle}>{pendingRequests > 0 ? `${pendingRequests} request${pendingRequests === 1 ? "" : "s"} need${pendingRequests === 1 ? "s" : ""} a reply` : "Service requests"}</Text>
+              <Text style={styles.requestsSubtitle}>{activeRequests > 0 ? `${activeRequests} accepted or in progress` : "Review customer requests and updates"}</Text>
+            </View>
+            <Ionicons name="arrow-forward" size={18} color="#075B43" />
+          </Pressable>
+        </View>
+      )}
       {/* ── 1. Live Service Business Performance Dashboard ────────────────── */}
       <View style={styles.perfCard}>
         {/* Header: Title + Live Status */}
@@ -421,7 +450,7 @@ export function ServiceProfileView({
                 <Text style={styles.growSubtitle} numberOfLines={1}>
                   {growExpanded
                     ? "Tap recommendations below to optimize listings"
-                    : `${suggestions.length} recommendations to boost your ranking`}
+                    : `${suggestions.length} listing details you can improve`}
                 </Text>
               </View>
 
@@ -458,12 +487,6 @@ export function ServiceProfileView({
                 ))}
               </View>
 
-              <View style={styles.growTipBanner}>
-                <Ionicons name="bulb-outline" size={16} color="#047857" />
-                <Text style={styles.growTipText}>
-                  Active providers with verified ratings and transparent pricing convert 4x more customer bookings.
-                </Text>
-              </View>
             </Animated.View>
           )}
         </View>
@@ -480,6 +503,33 @@ export function ServiceProfileView({
 }
 
 const styles = StyleSheet.create({
+  ownerActions: {
+    backgroundColor: "#F5FAF7",
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: "#DCEBE2",
+    padding: 16,
+    gap: 12,
+  },
+  ownerIntro: { gap: 3 },
+  ownerEyebrow: { color: "#047857", fontSize: 10, fontWeight: "800", letterSpacing: 1.1 },
+  ownerTitle: { color: "#10271D", fontSize: 20, fontWeight: "800", letterSpacing: -0.4 },
+  ownerSubtitle: { color: "#617369", fontSize: 12, lineHeight: 18 },
+  modeButton: {
+    alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 7,
+    paddingHorizontal: 12, paddingVertical: 9, borderRadius: 12,
+    backgroundColor: "#FFFFFF", borderWidth: 1, borderColor: "#DCEBE2",
+  },
+  modeButtonText: { color: "#075B43", fontSize: 12, fontWeight: "700" },
+  requestsButton: {
+    minHeight: 62, borderRadius: 15, paddingHorizontal: 12, paddingVertical: 10,
+    flexDirection: "row", alignItems: "center", gap: 10,
+    backgroundColor: "#FFFFFF", borderWidth: 1, borderColor: "#DCEBE2",
+  },
+  requestsButtonAttention: { backgroundColor: "#F0FDF4", borderColor: "#A7D9BB" },
+  requestsIcon: { width: 38, height: 38, borderRadius: 12, backgroundColor: "#E5F4EA", alignItems: "center", justifyContent: "center" },
+  requestsTitle: { color: "#10271D", fontSize: 14, fontWeight: "800" },
+  requestsSubtitle: { color: "#617369", fontSize: 11, marginTop: 2 },
   container: {
     gap: 16,
   },
